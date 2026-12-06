@@ -135,6 +135,7 @@ http://127.0.0.1:8792 を開く。消すときは `terraform destroy`。
 - 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。
 - Sonic は相手の声で話を止める。止めるのを弱める設定はないので、`--sonic-asides over` では届いている分を最後まで流す。
 - 実運用（Cognito のトークンでブラウザーから Runtime に直接つなぐ形）はまだ試していない。案は [docs/cognito.md](docs/cognito.md)。
+- 同時にいくつもの会話や、1 つの会話に何人も入る形は、まだ作っていない。案は [docs/rooms.md](docs/rooms.md)。
 
 ## ファイル
 
