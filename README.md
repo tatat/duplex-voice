@@ -14,6 +14,50 @@
 
 ## しくみ（Nova Sonic × VOICEVOX）
 
+```mermaid
+flowchart LR
+    subgraph Browser["ブラウザー"]
+        Mic["マイク<br/>(AudioWorklet)"]
+        Spk["スピーカー<br/>(AudioWorklet)"]
+    end
+
+    subgraph Server["duplex_voice サーバー (aiohttp)"]
+        WS["WebSocket"]
+        Nova["nova.py<br/>会話の制御・つなぎ直し<br/>会議モード・相づち・履歴"]
+        Asides["待つ間の一言<br/>(合成済み)"]
+    end
+
+    subgraph AWS["AWS (東京)"]
+        Sonic["Nova 2.5 Sonic<br/>(Bedrock 双方向ストリーム)"]
+        Transcribe["Amazon Transcribe"]
+        Search["AgentCore Web Search"]
+    end
+
+    subgraph Claude["Claude"]
+        Opus["Claude Opus<br/>(裏で考える係)"]
+        Haiku["Claude Haiku<br/>(履歴の要約)"]
+    end
+
+    VV["VOICEVOX エンジン"]
+
+    Mic -- 音声 --> WS
+    WS --> Nova
+    Nova -- 音声 --> Sonic
+    Nova -- 音声 --> Transcribe
+    Transcribe -- "名前 / 別の聞き取り" --> Nova
+    Sonic -- 返事の文 --> Nova
+    Sonic -- "ask_expert" --> Nova
+    Nova -- "質問 + 会話の記録" --> Opus
+    Opus -- 答え --> Nova
+    Nova -. "web_search" .-> Search
+    Nova -- 長くなった履歴 --> Haiku
+    Nova -- 文 --> VV
+    VV -- "音声 (少しずつ)" --> Nova
+    Asides --> Nova
+    Nova -- 音声 --> WS
+    WS --> Spk
+```
+
 - **Nova Sonic** がマイクの音を聞き、返事を文字で書く。雑談や相づちは自分で返す。
 - 知識や調べものは、Sonic がツール `ask_expert` で **Claude Opus** に任せる。待つ間は用意しておいた一言（「ちょっと待つのだ」など）を流す。Opus は必要なら Web 検索（Bedrock AgentCore）を使う。
 - **VOICEVOX** が Sonic の書いた文を読む。0.26 以降のエンジンなら、できた分から少しずつ受け取って流す（`--tts-segment`）。
@@ -39,11 +83,28 @@ http://127.0.0.1:8787 を開く。
 
 ## AWS で動かす
 
-```
-ブラウザー ─ 中継（手元、--remote）─ AgentCore Runtime（アプリ本体）─┬─ Nova Sonic
-                                                                    ├─ Transcribe
-                                                                    ├─ Claude（Bedrock）＋ Web 検索
-                                                                    └─ Lambda（VOICEVOX）
+```mermaid
+flowchart LR
+    Browser["ブラウザー"] -- "HTTP / WebSocket" --> Relay["中継（手元）<br/>--remote"]
+    Relay -- "SigV4 署名付き WebSocket" --> Runtime
+
+    subgraph AWS["AWS"]
+        Runtime["AgentCore Runtime<br/>アプリ本体<br/>(Dockerfile.slim)"]
+        Sonic["Nova 2.5 Sonic"]
+        Transcribe["Transcribe"]
+        Bedrock["Claude (Bedrock)"]
+        Search["AgentCore Web Search"]
+        Lambda["Lambda: VOICEVOX<br/>関数 URL (AWS_IAM)"]
+        ECR["ECR"]
+    end
+
+    Runtime --> Sonic
+    Runtime --> Transcribe
+    Runtime --> Bedrock
+    Runtime -.-> Search
+    Runtime -- "署名付きで呼ぶ" --> Lambda
+    ECR -. イメージ .-> Runtime
+    ECR -. イメージ .-> Lambda
 ```
 
 - **AgentCore Runtime**：アプリ本体のコンテナ（`deploy/Dockerfile.slim`）。`--runtime` で Runtime の決まりの形（8080、`/ping`、`/invocations`、`/ws`）になる。
