@@ -1,0 +1,307 @@
+"""The web server: the page, and one conversation per WebSocket.
+
+    python -m duplex_voice [--port 8787] [--engine PATH/TO/voicevox/run]
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import subprocess
+import time
+from pathlib import Path
+
+from aiohttp import web
+
+from . import live, llm, nova, probe, remote, websearch
+from .asr import DEFAULT_MODEL, Transcriber
+from .conversation import Conversation, Options, make_clips
+from .recognizers import TranscribeSession, WhisperSession
+from .tts import Polly, Voicevox
+
+WEB = Path(__file__).parent / "web"
+
+
+async def _start(app: web.Application) -> None:
+    args = app["args"]
+    if args.sonic:
+        if "tts" in app:
+            async def engine() -> None:
+                # Beside this in a container it may still be starting, and the Runtime asks /ping meanwhile.
+                for _ in range(240):
+                    try:
+                        print(f"VOICEVOX {await app['tts'].version()} reads what Nova Sonic writes", flush=True)
+                        # The first reading of a voice loads it, which takes seconds: now, not in a conversation.
+                        await app["tts"].synthesize("あ", 3 if args.speaker is None else args.speaker)
+                        return app["ready"].set()
+                    except Exception:  # noqa: BLE001 - not yet
+                        await asyncio.sleep(0.5)
+                print(f"VOICEVOX does not answer at {args.tts_url}", flush=True)
+
+            if args.runtime:
+                app["engine_wait"] = asyncio.ensure_future(engine())
+                print(f"Nova Sonic ({nova.MODEL}, {args.aws_region}), {llm.DEEP} behind it, as an AgentCore Runtime on :{args.port}", flush=True)
+                return
+            try:
+                print(f"VOICEVOX {await app['tts'].version()} reads what Nova Sonic writes", flush=True)
+                app["ready"].set()
+            except Exception:  # noqa: BLE001 - not running
+                raise SystemExit(f"VOICEVOX does not answer at {args.tts_url}: start it first") from None
+        print(f"Nova Sonic ({nova.MODEL}, {args.aws_region}), {llm.DEEP} behind it{' with web search' if args.web_search else ''}"
+              f"{', Amazon Transcribe listening alongside' if args.sonic_transcribe else ''}", flush=True)
+        print(f"listening on http://{args.host}:{args.port}", flush=True)
+        return
+    if args.live:
+        if not await live.api_key():
+            print(f"no OpenAI key: set OPENAI_API_KEY, or the keychain item {live.KEYCHAIN}", flush=True)
+        print(f"GPT-Live ({args.live_model}), {llm.DEEP} behind it{' with web search' if args.web_search else ''}", flush=True)
+        print(f"listening on http://{args.host}:{args.port}", flush=True)
+        return
+    tts = app["tts"]
+    if args.tts == "polly":
+        print(await tts.version(), flush=True)
+    else:
+        try:
+            version = await tts.version()
+        except Exception:  # noqa: BLE001 - not running
+            if not args.engine:
+                raise SystemExit(f"VOICEVOX does not answer at {args.tts_url}: start it, or pass --engine PATH") from None
+            host, port = args.tts_url.rsplit("//", 1)[1].split(":")
+            app["engine"] = subprocess.Popen(
+                [args.engine, "--host", host, "--port", port], cwd=Path(args.engine).parent,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            for _ in range(120):
+                await asyncio.sleep(0.5)
+                try:
+                    version = await tts.version()
+                    break
+                except Exception:  # noqa: BLE001, S112 - still starting
+                    continue
+            else:
+                raise SystemExit("VOICEVOX did not start") from None
+        print(f"VOICEVOX {version}", flush=True)
+    if args.asr == "transcribe":
+        app["recognizer"] = lambda: TranscribeSession(args.aws_region, args.aws_profile, vocabulary=args.transcribe_vocabulary)
+        print(f"speech recognition: Amazon Transcribe ({args.aws_region})", flush=True)
+    else:
+        app["asr"] = await asyncio.get_running_loop().run_in_executor(None, Transcriber, args.asr_model)
+        app["recognizer"] = lambda: WhisperSession(app["asr"])
+        print(f"speech recognition: {args.asr_model}", flush=True)
+    print(f"listening on http://{args.host}:{args.port}", flush=True)
+
+
+async def _stop(app: web.Application) -> None:
+    if "asr" in app:
+        app["asr"].close()
+    if "tts" in app:
+        await app["tts"].close()
+    if "engine" in app:
+        app["engine"].terminate()
+
+
+async def _clips(app: web.Application, speaker: int):
+    if speaker not in app["clips"]:
+        app["clips"][speaker] = await make_clips(app["tts"], speaker)
+    return app["clips"][speaker]
+
+
+async def _index(request: web.Request) -> web.FileResponse:
+    return web.FileResponse(WEB / "index.html")
+
+
+async def _speakers(request: web.Request) -> web.Response:
+    if request.app["args"].sonic and "tts" in request.app:
+        speaker = request.app["args"].speaker
+        return web.json_response(
+            {
+                "speakers": await request.app["tts"].speakers(), "default": 3 if speaker is None else speaker,
+                "engine": "nova-sonic-voicevox", "persona": request.app["args"].persona or llm.DEFAULT_PERSONA, "gate": _gate(request.app["args"]),
+            }
+        )
+    if request.app["args"].sonic:
+        return web.json_response(
+            {
+                "speakers": [{"id": voice, "name": name} for voice, name in nova.VOICES], "default": nova.VOICES[0][0],
+                "engine": "nova-sonic", "persona": request.app["args"].persona or live.PERSONA, "gate": _gate(request.app["args"]),
+            }
+        )
+    if request.app["args"].live:
+        return web.json_response(
+            {
+                "speakers": [{"id": voice, "name": name} for voice, name in live.VOICES], "default": live.VOICES[0][0],
+                "engine": "gpt-live", "persona": request.app["args"].persona or live.PERSONA,
+            }
+        )
+    return web.json_response(
+        {
+            "speakers": await request.app["tts"].speakers(), "default": request.app["options"].speaker,
+            "engine": request.app["args"].tts, "persona": request.app["options"].persona,
+        }
+    )
+
+
+def _gate(args) -> dict | None:
+    """Whether a page may make the conversation a meeting, by what name the model is then called, and how it begins."""
+    if not (args.sonic_gate and args.sonic_transcribe):
+        return None
+    return {"name": args.sonic_gate.split(",")[0], "on": args.sonic_gate_start == "on"}
+
+
+async def _ping(request: web.Request) -> web.Response:
+    """AgentCore Runtime asks this to know the container lives; busy while someone is talking, so it is not put to sleep."""
+    return web.json_response({"status": "HealthyBusy" if request.app["talking"] else "Healthy", "time_of_last_update": int(time.time())})
+
+
+async def _invocations(request: web.Request) -> web.Response:
+    """AgentCore Runtime's one HTTP door: what a page would otherwise ask with a GET."""
+    asked = await request.json() if request.can_read_body else {}
+    if asked.get("op") == "speakers":
+        if "tts" in request.app:
+            await asyncio.wait_for(request.app["ready"].wait(), 120)
+        return await _speakers(request)
+    if asked.get("op") == "probe":
+        return web.json_response(await probe.run(asked, request.app["args"].tts_url))
+    return web.json_response({"error": f"unknown op: {asked.get('op')!r}"}, status=400)
+
+
+async def _runtime_socket(request: web.Request) -> web.WebSocketResponse:
+    request.app["talking"] += 1
+    try:
+        if "tts" in request.app:
+            await asyncio.wait_for(request.app["ready"].wait(), 120)
+        return await nova._socket(request)
+    finally:
+        request.app["talking"] -= 1
+
+
+async def _socket(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+    await ws.prepare(request)
+    app = request.app
+    conversation = Conversation(ws, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
+    await conversation.run()
+    return ws
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="duplex_voice", description=__doc__.splitlines()[0])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--tts-url", default="http://127.0.0.1:50021", help="the VOICEVOX engine")
+    parser.add_argument("--tts-segment", type=float, default=0.7, metavar="SECONDS",
+                        help="VOICEVOX 0.26 on: the voice is played as it is made, this much at a time (0: a phrase whole, as older engines do)")
+    parser.add_argument("--engine", help="the VOICEVOX engine's `run`, started if nothing answers at --tts-url")
+    parser.add_argument("--tts", choices=("voicevox", "polly"), default="voicevox",
+                        help="voicevox: the engine at --tts-url; polly: Amazon Polly's Japanese voices")
+    parser.add_argument("--speaker", type=int, help="the voice a page starts with (default: 3, ずんだもん; polly: 0)")
+    parser.add_argument("--speed", type=float, help="how fast the voice speaks (default: 1.25; polly: 1.1; with --sonic: 1.0, and more shortens the model's voice as it arrives)")
+    parser.add_argument("--persona", help="who the voice is when the page leaves it empty")
+    parser.add_argument("--asr", choices=("whisper", "transcribe"), default="whisper",
+                        help="whisper: on this machine; transcribe: Amazon Transcribe, streamed")
+    parser.add_argument("--asr-model", default=DEFAULT_MODEL, help="the Whisper model")
+    parser.add_argument("--aws-profile", help="for --asr transcribe and --tts polly (default: the AWS CLI's)")
+    parser.add_argument("--aws-region", default="ap-northeast-1")
+    parser.add_argument("--filler-ms", type=int, default=500, help="quiet after a turn before a filler is said; 0: never")
+    parser.add_argument("--opener", choices=("clip", "any", "model", "off"), default="clip",
+                        help="the first word of a reply: a prepared sound picked from what was said, one that says nothing picked at random (the model then reacts in its own words), one the fast model writes while the user speaks, or none")
+    parser.add_argument("--body", choices=("haiku", "opus"), default="haiku",
+                        help="who writes the reply: haiku (which hands hard questions to opus), or opus, after a word from haiku that takes what was said")
+    parser.add_argument("--stream", action="store_true",
+                        help="send a phrase on while it is still being synthesized (polly; at 16 kHz, which is what it streams)")
+    parser.add_argument("--live", action="store_true",
+                        help="GPT-Live does the listening and the speaking (OpenAI, full duplex); opus answers what it hands over")
+    parser.add_argument("--sonic", action="store_true",
+                        help="Amazon Nova 2.5 Sonic does the listening and the speaking (Bedrock, at --aws-region); opus answers what it asks")
+    parser.add_argument("--sonic-voice", choices=("nova", "voicevox"), default="nova",
+                        help="with --sonic: its own voice, or VOICEVOX at --tts-url reading out what it writes")
+    parser.add_argument("--sonic-transcribe", action="store_true",
+                        help="with --sonic: Amazon Transcribe listens alongside, and what it hears is what opus, the summary and the page are given")
+    parser.add_argument("--transcribe-vocabulary", metavar="NAME",
+                        help="a custom vocabulary of the AWS account's that Transcribe is to use (names it would otherwise mishear)")
+    parser.add_argument("--sonic-gate", metavar="NAME[,NAME...]",
+                        help="with --sonic-transcribe: Nova Sonic is given the microphone only from an utterance in which Transcribe hears one of these names, until the exchange is over; the rest is only transcribed (a meeting)")
+    parser.add_argument("--sonic-gate-start", choices=("on", "off"), default="on",
+                        help="with --sonic-gate: whether a conversation begins as a meeting; the page can switch at any time")
+    parser.add_argument("--sonic-gate-linger", type=float, default=4.0, metavar="SECONDS",
+                        help="with --sonic-gate: without a word for this long after an exchange, the gate closes (if the model has not stepped back by itself)")
+    parser.add_argument("--sonic-gate-spare", action="store_true",
+                        help="with --sonic-gate: in pauses, a stream that has been told the talk so far is opened ahead of being called")
+    parser.add_argument("--sonic-asides", choices=("keep", "pass", "over"), default="keep",
+                        help="with --sonic: the user's short sounds while the voice is playing are kept from the model (which stops speaking at any sound); passed to it like everything else; or passed to it, while what it had begun to say is said to the end over them")
+    parser.add_argument("--sonic-history", choices=("events", "reminder", "script"), default="reminder",
+                        help="with --sonic: how a new stream is told the conversation so far: as the API's own history (what each side said, and nothing of the expert having been asked); the same, with a note after each question the expert was asked; or as one script in the instructions, the expert's part included")
+    parser.add_argument("--sonic-endpointing", choices=("HIGH", "MEDIUM", "LOW"), default="LOW",
+                        help="how soon Nova Sonic takes a pause for the end of a turn (HIGH: soonest)")
+    parser.add_argument("--claude", choices=("anthropic", "bedrock"), default="anthropic",
+                        help="where Claude is asked: Anthropic's API, or Amazon Bedrock in --aws-region (signed as the AWS account)")
+    parser.add_argument("--claude-deep", metavar="MODEL", help="with --claude bedrock: the model that thinks (default: %s)" % llm.BEDROCK_DEEP)
+    parser.add_argument("--claude-fast", metavar="MODEL", help="with --claude bedrock: the model that summarizes (default: %s)" % llm.BEDROCK_FAST)
+    parser.add_argument("--runtime", action="store_true",
+                        help="with --sonic: serve as Amazon Bedrock AgentCore Runtime asks of a container (0.0.0.0:8080, /ping, /invocations, /ws)")
+    parser.add_argument("--remote", metavar="ARN",
+                        help="only serve the page, and pass its conversation to the app running as this AgentCore Runtime (see deploy/)")
+    parser.add_argument("--web-search", action="store_true",
+                        help="with --live or --sonic: opus may search the web (Amazon Bedrock AgentCore, at --aws-region)")
+    parser.add_argument("--pace", choices=tuple(live.PACES), default="normal",
+                        help="with --live or --sonic: how fast the voice is asked to speak (there is no dial; the model is told)")
+    parser.add_argument("--live-model", default="gpt-live-1.1")
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--record-dir", help="keep the user's utterances here (WAV and recognized text)")
+    args = parser.parse_args()
+
+    if args.sonic_gate and not args.sonic_transcribe:
+        parser.error("--sonic-gate needs --sonic-transcribe: the names are heard by Transcribe")
+    if args.remote:
+        app = web.Application()
+        app["args"] = args
+
+        async def unkept(request: web.Request, response: web.StreamResponse) -> None:
+            response.headers.setdefault("Cache-Control", "no-cache")
+
+        app.on_response_prepare.append(unkept)
+        app.add_routes(remote.routes() + [web.get("/", _index)])
+        app.router.add_static("/", WEB)
+        print(f"the page for the Runtime {args.remote.rsplit('/', 1)[-1]} ({args.aws_region})\nlistening on http://{args.host}:{args.port}", flush=True)
+        return web.run_app(app, host=args.host, port=args.port, print=None)
+    if args.runtime:
+        if not args.sonic:
+            parser.error("--runtime needs --sonic")
+        args.host, args.port = "0.0.0.0", 8080  # noqa: S104 - the address the Runtime calls
+    if args.claude == "bedrock":
+        llm.bedrock(args.aws_region, args.aws_profile, args.claude_deep, args.claude_fast)
+    if args.web_search:
+        websearch.enable(args.aws_region, args.aws_profile)
+    app = web.Application()
+    app["args"] = args
+    if args.sonic and args.sonic_voice == "voicevox":
+        app["tts"] = Voicevox(args.tts_url, speed=args.speed or 1.25, profile=args.aws_profile, segment=args.tts_segment)
+    elif args.live or args.sonic:
+        pass
+    elif args.tts == "polly":
+        app["tts"] = Polly(args.aws_region, args.aws_profile, speed=args.speed or 1.1)
+        speaker, persona = args.speaker or 0, args.persona or llm.PLAIN_PERSONA
+    else:
+        app["tts"] = Voicevox(args.tts_url, speed=args.speed or 1.25, profile=args.aws_profile, segment=args.tts_segment)
+        speaker, persona = 3 if args.speaker is None else args.speaker, args.persona or llm.DEFAULT_PERSONA
+    if not (args.live or args.sonic):
+        app["options"] = Options(speaker=speaker, persona=persona, filler_ms=args.filler_ms, record_dir=args.record_dir, opener=args.opener, body=args.body, stream=args.stream, verbose=args.verbose)
+    app["clips"] = {}
+    app["talking"] = 0
+    app["ready"] = asyncio.Event()  # with --runtime: VOICEVOX answers
+
+    async def fresh(request: web.Request, response: web.StreamResponse) -> None:
+        # The page and its scripts change between runs: a browser must ask each time whether its copy still holds.
+        response.headers.setdefault("Cache-Control", "no-cache")
+
+    app.on_response_prepare.append(fresh)
+    app.on_startup.append(_start)
+    app.on_cleanup.append(_stop)
+    app.add_routes(live.routes() + nova.routes())
+    if args.runtime:
+        app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations), web.get("/ws", _runtime_socket)])
+    else:
+        app.add_routes([web.get("/ws", _socket)])
+    app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])
+    app.router.add_static("/", WEB)
+    web.run_app(app, host=args.host, port=args.port, print=None)

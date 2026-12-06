@@ -1,0 +1,16 @@
+# The server alone, for Amazon Bedrock AgentCore Runtime (arm64, :8080): VOICEVOX is elsewhere,
+# at DUPLEX_TTS_URL (the Lambda function of Dockerfile.voicevox-lambda).
+# Build from the project's root:  docker build --platform linux/arm64 -f deploy/Dockerfile.slim -t duplex-voice:slim .
+FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+
+# The model that thinks is told the date: the people who talk to this are in Japan.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
+ENV UV_PROJECT_ENVIRONMENT=/opt/duplex-voice/.venv UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 PYTHONUNBUFFERED=1 TZ=Asia/Tokyo
+WORKDIR /opt/duplex-voice
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project && rm -rf /root/.cache
+COPY duplex_voice ./duplex_voice
+COPY deploy/entrypoint.sh /duplex-entrypoint.sh
+
+EXPOSE 8080
+ENTRYPOINT ["/duplex-entrypoint.sh"]

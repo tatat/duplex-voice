@@ -1,0 +1,1039 @@
+"""Amazon Nova 2.5 Sonic: a speech-to-speech model on Bedrock talks, Claude Opus thinks behind it.
+
+The page sends its microphone over a WebSocket and plays what comes back, as
+it does for GPT-Live over WebSockets; this module speaks Bedrock's
+bidirectional stream on the other side and tells the page what happened in
+the events the page already knows. What the model wants looked up it asks for
+as a tool call, which Opus answers from the transcript.
+
+Japanese is not on the model's list of languages; it speaks it all the same.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import random
+import re
+import shutil
+import time
+import uuid
+from collections import deque
+from types import SimpleNamespace
+
+import aiohttp
+import numpy as np
+from aiohttp import web
+
+from . import aws, live, llm
+from .recognizers import TranscribeSession
+from .stretch import Stretch
+
+MODEL = "amazon.nova-2-5-sonic"
+# The first two are the voices said to speak several languages.
+VOICES = [("tiffany", "tiffany（女性・多言語）"), ("matthew", "matthew（男性・多言語）")] + [
+    (name, f"{name}（{locale}）")
+    for name, locale in (
+        ("amy", "英"), ("olivia", "豪"), ("kiara", "印・女性"), ("arjun", "印・男性"), ("ambre", "仏・女性"),
+        ("florian", "仏・男性"), ("beatrice", "伊・女性"), ("lorenzo", "伊・男性"), ("tina", "独・女性"),
+        ("lennart", "独・男性"), ("lupe", "西・女性"), ("carlos", "西・男性"), ("carolina", "葡・女性"), ("leo", "葡・男性"),
+    )
+]
+TOOL = "ask_expert"
+LEAVE = "step_back"
+
+_INSTRUCTIONS = """{persona}
+
+- 日本語で話す。
+- 話し言葉で、短く答える。会話のキャッチボールなので、一度にたくさん話さない。
+- {pace}
+- 知識、計算、調べもの、考える必要のある質問は、自分で答えずに ask_expert で裏の係に聞く。雑談や相づちは自分で返す。
+- 裏の係に聞くときは、何も言わずに、すぐ ask_expert を呼ぶ。呼ぶと、あなたの声で「ちょっと待ってね」という一言が相手に自動で流れるので、自分では言わない。
+- ask_expert の答えが届くまで数秒かかる。そのあいだの相手の「はい」「うん」は、待ってねへの返事。聞き返さずに、もう少し待ってほしいと、自分の口調でひとことだけ言う。別の話をされたら、ふつうに返す。自分で答えを作らない。
+- 話すのは相手に向けた言葉だけ。JSON、かっこ、記号の並びは決して口にしない。
+- 裏の係の答えが届いたら、言い足さずに、自分の口調で短く伝える。"""
+
+_DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
+_AUDIO = {"mediaType": "audio/lpcm", "sampleRateHertz": 24000, "sampleSizeBits": 16, "channelCount": 1, "audioType": "SPEECH", "encoding": "base64"}
+
+async def client(region: str, profile: str | None):
+    """A Bedrock client signed in as the AWS CLI is. One per conversation: a connection kept
+    from an earlier one may have died meanwhile (the machine slept), and then says nothing."""
+    from aws_sdk_bedrock_runtime.aio.client import AsyncBedrockRuntimeClient
+    from aws_sdk_bedrock_runtime.aio.config import AsyncBedrockRuntimeConfig
+    from smithy_aws_core.aio.identity.process import AsyncProcessCredentialsResolver
+    from smithy_http.aio.crt import AWSCRTHTTPClient
+
+    command = ["aws", "configure", "export-credentials", "--format", "process"] + (["--profile", profile] if profile else [])
+    resolver = AsyncProcessCredentialsResolver(command) if shutil.which("aws") else aws.Resolver(profile)  # no CLI: a container on AWS
+    config = await AsyncBedrockRuntimeConfig.resolve(region=region, transport=AWSCRTHTTPClient(), aws_credentials_identity_resolver=resolver)
+    return AsyncBedrockRuntimeClient(config=config)
+
+
+RENEW = 6.5 * 60  # seconds after which a stream is replaced: the model ends one at 8 minutes
+REMEMBERED = 60  # turns of the conversation a new stream is told of, word for word, at most
+DIGEST, KEEP = 40, 20  # with more turns than DIGEST not yet summarized, all but the last KEEP are
+
+FRAME = 24000  # bytes of the voice in one message to the page: half a second
+TAPE = 15.0  # seconds of the microphone kept, to be played to the model from where an utterance that names it began
+
+_MEETING = """
+
+これは何人かの会議で、あなたは「{name}」と呼ばれている。
+- これまでの会話として渡される相手の発言は、参加者同士の話し合いの書き起こし。話者は区別されていないし、あなたに向けた言葉でもない。
+- あなたに音声が届くのは、名前を呼ばれたときから、そのやりとりが終わるまで。届いた発言には、話し合いの流れを踏まえて答える。
+- やりとりが終わったかどうかは、あなたが判断する。次のときは、何も言わずに、すぐ step_back を呼ぶ。声では返事をしない。
+  - 相手が礼を言った、納得した、話を切り上げたとき（「ありがとう」「わかった」「了解」「もういいよ」など）。
+  - 聞こえた発言が、あなたではなく参加者同士の話だと思えるとき。
+- 名前を呼ばれた直後は、必ず声で応える。名前だけを呼ばれたら、用件を、自分の口調で短く聞き返す。その前の話がどう終わっていたかは関係ない。
+- あなたへの質問や頼みごとが続いているあいだは step_back を呼ばず、ふつうに答える。迷ったら、あなたに話しかけていると言い切れない発言には答えずに step_back を呼ぶ。"""
+
+_SUMMARY = """音声会話の書き起こしの古い部分を、会話を続ける話し手のための覚え書きにまとめる。
+
+- 相手について分かったこと（名前、好み、予定、状況）、話題とその結論、約束したこと、まだ答えていないことを残す。
+- 相づちや言い直しは省く。書き起こしは音声認識の結果なので、誤りは文脈で補う。書かれていないことは足さない。
+- 「これまでの覚え書き」があれば、その内容も落とさずに新しい分と合わせて書き直す。
+- かっこ書きの「別の聞き取り」は、同じ発言を別の音声認識が聞いたもの。合わせて読んで、もっともらしいほうを取る。
+- 日本語の短い文で、全部で400字まで。前置きや見出しは書かない。"""
+
+
+async def _socket(request: web.Request) -> web.WebSocketResponse:
+    from aws_sdk_bedrock_runtime.models import (
+        BidirectionalInputPayloadPart,
+        InvokeModelWithBidirectionalStreamInputChunk,
+        InvokeModelWithBidirectionalStreamOperationInput,
+    )
+
+    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+    await ws.prepare(request)
+    asked = await ws.receive_json()
+    args = request.app["args"]
+    # With another voice (VOICEVOX) the model's own is thrown away, and what it writes is read out instead.
+    tts = request.app.get("tts")
+    if tts:
+        voice, speaker = VOICES[0][0], int(asked["voice"]) if str(asked.get("voice", "")).isdigit() else 3
+        persona = (asked.get("persona") or "").strip() or args.persona or llm.DEFAULT_PERSONA
+        holds = HOLDS_NODA if "のだ" in persona else HOLDS
+        clips_of = ("voicevox", speaker, holds)
+    else:
+        voice, speaker = asked.get("voice") if asked.get("voice") in dict(VOICES) else VOICES[0][0], 0
+        persona = (asked.get("persona") or "").strip() or args.persona or live.PERSONA
+        clips_of = voice
+    # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
+    # room: the page says so when the conversation starts, and may say otherwise at any time during it.
+    callable_by = [_plain(name) for name in (args.sonic_gate or "").split(",") if _plain(name)] if args.sonic_transcribe else []
+    gated = asked.get("gate") if isinstance(asked.get("gate"), bool) else args.sonic_gate_start == "on"
+    names = list(callable_by) if gated else []  # empty: everything said is for the model
+    prompt, audio = "prompt", "microphone"
+    plain = {"mediaType": "text/plain"}
+
+    def tell(text: str, key: str = "", done: bool = False) -> None:
+        """What is going on behind the voice, for the page to show: with a key, something that takes a while, until done."""
+        if not ws.closed:
+            sending = asyncio.ensure_future(ws.send_json({"type": "activity", "text": text, "key": key, "done": done}))
+            sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def connect(history: list[dict], summary: str = "") -> SimpleNamespace:
+        """A stream to the model, told who it is and what has been said so far, and listening."""
+        bedrock = await client(args.aws_region, args.aws_profile)
+        stream = await bedrock.invoke_model_with_bidirectional_stream(InvokeModelWithBidirectionalStreamOperationInput(model_id=MODEL))
+        lock = asyncio.Lock()  # events of one content block must not be interleaved with another's
+
+        async def send(*events: dict) -> None:
+            async with lock:
+                for event in events:
+                    await stream.input_stream.send(
+                        InvokeModelWithBidirectionalStreamInputChunk(
+                            value=BidirectionalInputPayloadPart(bytes_=json.dumps({"event": event}, ensure_ascii=False).encode())
+                        )
+                    )
+
+        past: list[dict] = []
+        how = args.sonic_history
+        for index, turn in enumerate(history if how != "script" else []):
+            name = f"past-{index}"
+            said = turn["text"]
+            if how == "reminder" and turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
+                said += "\n<system-reminder>この発言には ask_expert を呼んで、届いた答えを伝えた。</system-reminder>"
+            past += [
+                {"contentStart": {"promptName": prompt, "contentName": name, "type": "TEXT", "interactive": False,
+                                  "role": "USER" if turn["role"] == "user" else "ASSISTANT", "textInputConfiguration": plain}},
+                {"textInput": {"promptName": prompt, "contentName": name, "content": said}},
+                {"contentEnd": {"promptName": prompt, "contentName": name}},
+            ]
+        await send(
+            {"sessionStart": {
+                "inferenceConfiguration": {"maxTokens": 1024, "topP": 0.9, "temperature": 0.7},
+                "turnDetectionConfiguration": {"endpointingSensitivity": args.sonic_endpointing},
+            }},
+            {"promptStart": {
+                "promptName": prompt,
+                "textOutputConfiguration": plain,
+                "audioOutputConfiguration": {**_AUDIO, "voiceId": voice},
+                "toolUseOutputConfiguration": {"mediaType": "application/json"},
+                "toolConfiguration": {"tools": [{"toolSpec": {
+                    "name": TOOL,
+                    "description": "知識、計算、調べもの、考える必要のある質問を、裏の係に聞く。",
+                    "inputSchema": {"json": json.dumps({"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]})},
+                }}] + ([{"toolSpec": {
+                    "name": LEAVE,
+                    "description": "自分とのやりとりが終わったとき、または聞こえた発言が自分に向けたものでないときに、会話から下がって聞くだけに戻る。",
+                    "inputSchema": {"json": json.dumps({"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]})},
+                }}] if names else [])},
+            }},
+            {"contentStart": {"promptName": prompt, "contentName": "system", "type": "TEXT", "interactive": False, "role": "SYSTEM",
+                              "textInputConfiguration": plain}},
+            {"textInput": {"promptName": prompt, "contentName": "system",
+                           "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace])
+                           + (_MEETING.format(name=names[0]) if names else "")
+                           + (_script(history) if how == "script" and history else "")
+                           + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else "")}},
+            {"contentEnd": {"promptName": prompt, "contentName": "system"}},
+            *past,
+            {"contentStart": {"promptName": prompt, "contentName": audio, "type": "AUDIO", "interactive": True, "role": "USER",
+                              "audioInputConfiguration": _AUDIO}},
+        )
+        return SimpleNamespace(stream=stream, send=send, fresh=bool(history), told=history)
+
+    async def disconnect(link: SimpleNamespace) -> None:
+        try:
+            await asyncio.wait_for(link.send(
+                {"contentEnd": {"promptName": prompt, "contentName": audio}}, {"promptEnd": {"promptName": prompt}}, {"sessionEnd": {}},
+            ), 3)
+            await link.stream.input_stream.close()
+        except Exception:  # noqa: BLE001, S110 - already gone
+            pass
+
+    turns: list[dict] = _seeded()  # the transcript, for Opus and for the next stream
+    try:
+        current = await connect(_history(turns))
+    except Exception as error:  # noqa: BLE001 - not signed in, no access to the model, ...
+        print(f"sonic session failed: {error}", flush=True)
+        await ws.send_json({"type": "error", "error": {"message": f"Nova Sonic を始められません: {error}"}})
+        return ws
+
+    async def send(*events: dict) -> None:
+        """To the stream that is the conversation's now."""
+        await current.send(*events)
+
+    began = time.monotonic()
+    if clips_of not in _HOLD:
+        _HOLD[clips_of] = []
+        # Kept: a task nobody holds may be thrown away before it is done.
+        _MAKING.append(asyncio.ensure_future(_synthesize(tts, speaker, holds, _HOLD[clips_of]) if tts else _record(args, voice)))
+    print(f"sonic session  {MODEL}  {f'VOICEVOX {speaker}' if tts else voice}", flush=True)
+    tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if args.sonic_transcribe else ""))
+    await ws.send_json({"type": "session.started", "session": {"id": "sonic"}})
+
+    def now() -> int:
+        return int((time.monotonic() - began) * 1000)
+
+    # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
+    faster = Stretch(args.speed) if args.speed and args.speed > 1.01 and not tts else None
+    memo = {"text": "", "upto": 0, "busy": False}  # the summary of turns[:upto]
+    digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
+    state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0}
+    lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
+    # A second pair of ears: the model hears Japanese less well than Amazon Transcribe does, and what
+    # it hears cannot be corrected; but what is kept of the conversation can be Transcribe's.
+    ears = TranscribeSession(args.aws_region, args.aws_profile, vocabulary=args.transcribe_vocabulary) if args.sonic_transcribe else None
+    ear = {"partial": None, "reach": 0.0, "ended": 0.0}  # in the ears' stream time
+    # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
+    gate = {"open": not names, "opening": False, "touched": 0.0}
+    tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (the ears' time, a frame of the microphone)
+    recent: deque[bytes] = deque(maxlen=150)  # the microphone's last 3 s, as the model heard them
+    loop = asyncio.get_running_loop()
+    ended: list[asyncio.Future] = [loop.create_future()]  # resolves when the current stream ends by itself
+
+    async def play(pcm: bytes) -> None:
+        """The voice, to the page; and until when the page will be playing it, as far as can be told from here."""
+        state["until"] = max(time.monotonic() + 0.25, state["until"]) + len(pcm) / 48000
+        for at in range(0, len(pcm), FRAME):  # a sentence in one frame is more than some carriers pass
+            await ws.send_bytes(pcm[at:at + FRAME])
+
+    async def hush() -> None:
+        """The user has cut in: what is waiting to be played, or to be read out, is dropped."""
+        state["until"], state["cut"] = 0.0, state["cut"] + 1
+        while not lines.empty():
+            lines.get_nowait()
+        if faster:
+            faster.reset()
+        await ws.send_json({"type": "clear"})
+
+    over = args.sonic_asides == "over"
+
+    async def stopped() -> None:
+        """The model has stopped at a sound from the user, and what it had not yet said is gone from its side.
+
+        Mostly its side is ahead: the words (and the voice) of a reply come long before they are played.
+        So when asides are to be talked over, what has arrived is played to the end; only a sound that
+        lasts (see ``up``) puts the voice down.
+        """
+        if over:
+            if time.monotonic() < state["until"]:
+                print("  (the model stopped at a sound; what it had begun to say is said to the end)", flush=True)
+        else:
+            await hush()
+
+    async def read() -> None:
+        """The other voice reads what the model writes, a phrase or two at a time so that it starts soon."""
+        while True:
+            cut, text = await lines.get()
+            for piece in _pieces(text):
+                if cut != state["cut"]:
+                    break
+                began = False
+                try:
+                    # As the engine makes it, where it can: the beginning is heard while the rest is still being made.
+                    async for samples in tts.stream(piece, speaker):
+                        if cut != state["cut"]:
+                            break
+                        if not began:
+                            began = True
+                            print(f"  {(now() - state['heard']) / 1000:5.2f} s  [voicevox] {piece}", flush=True)
+                        await play(_pcm16(samples))
+                except Exception as error:  # noqa: BLE001
+                    print(f"  (not read{' to the end' if began else ''}: {piece}: {error})", flush=True)
+                    continue
+                if cut != state["cut"]:
+                    break
+
+    def note(role: str, text: str) -> dict:
+        """A turn of the transcript, begun or gone on with. The user's: what the model heard, until the ears say otherwise."""
+        last = turns[-1] if turns else None
+        if last and last["role"] == role and (role != "user" or last["close"] == float("inf")):
+            if role == "user":
+                last["sonic"] += text
+                last["text"] = last["sonic"]
+            else:
+                last["text"] += text
+        else:
+            if last and last["role"] == "user" and ears and last["close"] == float("inf"):
+                last["close"] = ears.fed  # what is heard from here on belongs to a later turn
+            turns.append({"role": role, "text": text})
+            if role == "user":
+                turns[-1].update(sonic=text, heard="", close=float("inf"), id=len(turns))
+            if len(turns) - memo["upto"] > digest_over and not memo["busy"]:
+                memo["busy"] = True
+                asyncio.ensure_future(digest())
+
+        return turns[-1]
+
+    def heard(start: float, end: float, text: str, partial: bool) -> None:
+        """What the ears made of a stretch of the microphone: it replaces the model's hearing of the turn it falls in."""
+        if not text.strip():
+            return
+        ear["reach"] = max(ear["reach"], end)
+        if names and not gate["open"] and not gate["opening"] and any(name in _plain(text) for name in names):
+            gate["opening"] = True
+            calling = asyncio.ensure_future(call(start, end))
+            calling.add_done_callback(lambda task: task.cancelled() or task.exception())
+        if partial:
+            ear["partial"] = ((start + end) / 2, text)
+            return
+        ear["partial"] = None
+        middle = (start + end) / 2
+        turn = next((t for t in turns if t["role"] == "user" and t["close"] > middle), None)
+        if turn is None:  # the model made nothing of it: an aside kept from it, or a word it let pass
+            turn = note("user", "")
+        turn["heard"] += text
+        turn["text"] = turn["sonic"] if turn["sonic"].strip() else turn["heard"]
+        print(f"transcribe <- {text}" + (f"   (sonic: {turn['sonic'].strip()})" if turn["sonic"].strip() else "   (sonic: nothing)"), flush=True)
+        if not ws.closed:
+            sending = asyncio.ensure_future(ws.send_json(
+                {"type": "session.input_transcript.other", "turn": turn["id"], "text": turn["heard"], "same": _same(turn["heard"], turn["sonic"])}
+            ))
+            sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def script() -> list[dict]:
+        """The transcript for Opus: both hearings of what the user said, the ears' of the words just said final or not."""
+        if not ears:
+            return list(turns)
+        patience = time.monotonic() + 0.6
+        while ear["reach"] < ear["ended"] - 0.5 and time.monotonic() < patience:
+            await asyncio.sleep(0.02)
+        copy = [dict(turn) for turn in turns]
+        last = next((turn for turn in reversed(copy) if turn["role"] == "user"), None)
+        if last and ear["partial"] and ear["partial"][0] < last["close"]:
+            last["heard"] += ear["partial"][1]
+        return [{"role": turn["role"], "text": _both(turn)} for turn in copy]
+
+    if ears:
+        ears.on_result = heard
+
+    async def digest() -> None:
+        """Haiku writes down what the older turns said, so that a new stream need not be told them word for word."""
+        upto = len(turns) - keep
+        tell("Haiku が古い会話を要約している", "digest")
+        script = "\n".join(f"{'相手' if t['role'] == 'user' else '話し手'}: {_both(t)}" for t in turns[memo["upto"]:upto])
+        try:
+            reply = await llm.client().messages.create(
+                model=llm.FAST, max_tokens=800, system=_SUMMARY,
+                messages=[{"role": "user", "content": (f"これまでの覚え書き:\n{memo['text']}\n\n" if memo["text"] else "") + f"書き起こし:\n{script}"}],
+            )
+            text = "".join(block.text for block in reply.content if block.type == "text").strip()
+            if reply.stop_reason == "end_turn" and text:
+                memo["text"], memo["upto"] = text, upto
+                print(f"  [haiku] summary of the first {upto} turns: {text}", flush=True)
+                tell(f"Haiku が最初の {upto} 発言を要約した", "digest", done=True)
+        except Exception as error:  # noqa: BLE001 - the turns are still there, word for word
+            print(f"  (not summarized: {error})", flush=True)
+        finally:
+            if memo["upto"] != upto:
+                tell("要約できなかった（発言はそのまま残る）", "digest", done=True)
+            memo["busy"] = False
+
+    async def expert(use: dict, link: SimpleNamespace) -> None:
+        """Opus answers what the model asked, as the tool's result.
+
+        The call does not hold the conversation up: the model goes on listening and
+        answering, and comes back to the question when the result arrives. It does not
+        say that it is looking, and telling it to (a note slipped into the conversation)
+        made it invent notes and answers of its own; so a word in its voice, recorded
+        beforehand, is played instead, and the model's side of things stays as it is.
+        """
+        state["asking"] += 1
+        try:
+            try:
+                question = json.loads(use.get("content") or "{}").get("question", "")
+            except ValueError:
+                question = ""
+            key = "ask-" + use.get("toolUseId", "")
+            # Known limitation: while it waits, and the user goes on talking, the model may ask the same thing
+            # again. Both are answered, the second some time after the first and by what has been said since.
+            # Telling a repeated question from another one by its wording is not reliable (a rephrasing is
+            # missed, two questions of one pattern are taken for one), and the conversation survives it.
+            tell(f"Opus に質問: {question}", key)
+            answer = asyncio.ensure_future(_whole(live.think(await script(), question, tell=tell)))
+            clips = _HOLD.get(clips_of)
+            if clips and not state["speaking"]:
+                # Never the one said last: the same words twice running sound like a machine.
+                phrase, pcm = random.choice([clip for clip in clips if clip[0] != state.get("held")] or clips)
+                state["held"] = phrase
+                # Not kept in the transcript: a stream that is told "wait a moment" was said before an answer
+                # takes to saying it itself, and then asks nobody.
+                print(f"  {(now() - state['heard']) / 1000:5.2f} s  [clip] {phrase}", flush=True)
+                await ws.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": now()})
+                await play(pcm if tts else _paced(pcm, args.speed))
+            found = await answer
+            await asyncio.sleep(float(os.environ.get("DUPLEX_EXPERT_DELAY", "0")))  # for trying out a slow answer
+            if link is not current:
+                print("  (the answer came after the stream that asked was replaced: not told)", flush=True)
+                tell("Opus の答えが届いたが、つなぎ直しと重なって伝えられなかった", key, done=True)
+                return
+            name = "tool-" + uuid.uuid4().hex[:8]
+            state["opus"] = {"question": question, "answer": found}
+            tell("Opus の答えが届いた。Nova Sonic が伝える", key, done=True)
+            await link.send(
+                {"contentStart": {"promptName": prompt, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
+                                  "toolResultInputConfiguration": {"toolUseId": use["toolUseId"], "type": "TEXT",
+                                                                   "textInputConfiguration": plain}}},
+                {"toolResult": {"promptName": prompt, "contentName": name, "content": json.dumps({"answer": found}, ensure_ascii=False)}},
+                {"contentEnd": {"promptName": prompt, "contentName": name}},
+            )
+        finally:
+            state["asking"] -= 1
+
+    async def up() -> None:
+        asides = Asides(kept=args.sonic_asides == "keep")
+        async for message in ws:
+            if message.type == aiohttp.WSMsgType.BINARY:
+                playing = time.monotonic() < state["until"]
+                if ears:  # all of it, asides too
+                    ears.feed(np.frombuffer(message.data, dtype=np.int16).astype(np.float32) / 32768)
+                if names:
+                    tape.append((ears.fed, message.data))
+                    if not gate["open"]:
+                        if not gate["opening"]:  # nothing of the meeting, but the stream is kept alive
+                            await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": _SILENCE}})
+                        continue
+                frames = asides.feed(message.data, playing)
+                if args.sonic_asides != "keep":
+                    frames = [message.data]  # the model hears everything; "over": the asides are only told from interruptions
+                if asides.meant:
+                    # More than an aside: the voice stops now, before the model has even heard why.
+                    asides.meant = False
+                    if playing and args.sonic_asides != "pass":
+                        await hush()
+                for frame in frames:
+                    recent.append(frame)
+                    await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
+            elif message.type == aiohttp.WSMsgType.TEXT:
+                event = json.loads(message.data)
+                if event.get("type") == "session.close":
+                    return
+                if event.get("type") == "session.gate":
+                    regating = asyncio.ensure_future(regate(bool(event.get("on"))))
+                    regating.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def regate(on: bool) -> None:
+        """A meeting from here on (the model answers only when named), or a conversation with one person again."""
+        if on == bool(names):
+            return
+        if on and not callable_by:
+            tell("会議モードにできない（サーバーに呼び名が設定されていない）")
+            return
+        if ears:
+            shut()
+        names[:] = callable_by if on else []
+        gate["open"], gate["opening"] = not on, False
+        tape.clear()
+        print(f"gate {'on: the model answers when named' if on else 'off: the model hears everything'}", flush=True)
+        tell("会議モードにした（名前を呼ばれたときだけ答える）" if on else "1 対 1 に戻した（すべての発言に答える）")
+        try:
+            await switch()  # the instructions and the tools of a meeting are a stream's from its beginning
+        except Exception as error:  # noqa: BLE001
+            print(f"  (no new stream for it: {error})", flush=True)
+
+    async def down(link: SimpleNamespace) -> None:
+        _, output = await link.stream.await_output()
+        stage, role = "", ""
+        while True:
+            result = await output.receive()
+            if result is None:
+                return
+            data = getattr(getattr(result, "value", None), "bytes_", None)
+            if not data:
+                continue
+            if link is not current:
+                continue  # let go: only heard out to its end
+            event = json.loads(data.decode())["event"]
+            kind = next(iter(event))
+            body = event[kind]
+            if kind == "userSpeechStart":
+                link.fresh = False
+            elif link.fresh and kind in ("audioOutput", "toolUse", "textOutput"):
+                # A new stream, told the conversation so far, tends to answer its last turn over again
+                # (and to ask the expert again): until the user speaks, it has nothing to say.
+                continue
+            if kind == "audioOutput":
+                if state["mute"] or tts:
+                    continue
+                state["speaking"] = True
+                voice_pcm = base64.b64decode(body["content"])
+                if faster:
+                    voice_pcm = faster.feed(voice_pcm)
+                if voice_pcm:
+                    await play(voice_pcm)
+            elif kind == "userSpeechStart":
+                state["hearing"], gate["touched"] = True, time.monotonic()
+            elif kind == "userSpeechEnd":
+                state["heard"], state["hearing"], gate["touched"] = now(), False, time.monotonic()
+                if gate.get("called"):
+                    print(f"  (the model took the utterance to be over {time.monotonic() - gate.pop('called'):.2f} s after its name was heard)", flush=True)
+                ear["ended"] = ears.fed if ears else 0.0
+            elif kind == "contentStart":
+                role = body.get("role", "")
+                stage = json.loads(body.get("additionalModelFields") or "{}").get("generationStage", "")
+                if role == "ASSISTANT" and body.get("type") == "TEXT" and stage == "SPECULATIVE":
+                    state["mute"] = False  # a new thing to say: its text comes before its voice
+            elif kind == "textOutput":
+                text = body.get("content", "")
+                if '"interrupted"' in text:
+                    await stopped()
+                elif role == "USER":
+                    if over and time.monotonic() < state["until"] and len(_plain(text)) > 5:
+                        await hush()  # words, though not loud enough to have been taken for an interruption
+                    turn = note("user", text)
+                    state["speaking"] = False
+                    print(f"user       <- {text}", flush=True)
+                    await ws.send_json({"type": "session.input_transcript.delta", "delta": text, "end_ms": max(state["heard"], 1),
+                                        "turn": turn["id"]})
+                elif role == "ASSISTANT" and stage == "SPECULATIVE" and _DATA.match(text):
+                    # Now and then the model, tired of waiting, makes up the tool's result and would read it out, brackets and all.
+                    state["mute"] = True
+                    print(f"  (not said: {text[:60]}…)", flush=True)
+                elif role == "ASSISTANT" and stage == "SPECULATIVE":
+                    # What is about to be said; the same text comes again as FINAL once it has been.
+                    if not (state["asking"] and not state["opus"]):  # words to wait by are not kept either
+                        said = note("assistant", text + " ")
+                        if state["opus"]:  # what was asked of the expert for it, and answered
+                            said.setdefault("asked", []).append(state["opus"])
+                    gate["answered"] = True
+                    state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
+                    wait = now() - state["heard"]
+                    label = "nova-sonic → opus" if state["opus"] else "nova-sonic"
+                    print(f"  {wait / 1000:5.2f} s  [{label}] {text}", flush=True)
+                    if state["opus"]:
+                        state["opus"] = False
+                        await ws.send_json({"type": "opus"})
+                    await ws.send_json({"type": "session.output_transcript.delta", "delta": text + " ", "start_ms": now()})
+                    if tts:
+                        state["speaking"] = True
+                        lines.put_nowait((state["cut"], text))
+            elif kind == "toolUse" and body.get("toolName") == LEAVE:
+                # The model takes the exchange to be over, or the words not to be for it: it hears no more until it is named again.
+                try:
+                    reason = json.loads(body.get("content") or "{}").get("reason", "")
+                except ValueError:
+                    reason = ""
+                if state["asking"] or state["opus"]:
+                    print(f"  (the model would step back, but an answer it asked for is still to be given: {reason})", flush=True)
+                elif gate["open"] and not gate["answered"]:
+                    # Named, and it steps back without a word (going by how the talk before had ended): it is told to answer.
+                    print(f"  (the model would step back just after being named: told to answer instead: {reason})", flush=True)
+                    gate["answered"] = True
+                    name = "tool-" + uuid.uuid4().hex[:8]
+                    await link.send(
+                        {"contentStart": {"promptName": prompt, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
+                                          "toolResultInputConfiguration": {"toolUseId": body["toolUseId"], "type": "TEXT",
+                                                                           "textInputConfiguration": plain}}},
+                        {"toolResult": {"promptName": prompt, "contentName": name, "content": json.dumps(
+                            {"error": "いま名前を呼ばれたところなので、下がれない。呼ばれたことに声で応える。"}, ensure_ascii=False)}},
+                        {"contentEnd": {"promptName": prompt, "contentName": name}},
+                    )
+                elif gate["open"] and names:
+                    gate["open"], link.fresh = False, True  # and whatever it says after all goes unsaid
+                    shut()
+                    print(f"gate closed by the model {(now() - state['heard']) / 1000:.2f} s after the last words: {reason}", flush=True)
+                    tell(f"Nova Sonic が下がった（聞くだけに戻った）: {reason}")
+            elif kind == "toolUse":
+                asking = asyncio.ensure_future(expert(body, link))
+                asking.add_done_callback(lambda task: task.cancelled() or task.exception())  # the conversation may end first
+            elif kind == "contentEnd" and body.get("stopReason") == "INTERRUPTED" and not over:
+                await hush()
+            elif kind == "contentEnd" and body.get("type") == "AUDIO" and faster:
+                rest = faster.flush()
+                if rest:
+                    await play(rest)
+
+    async def pump(link: SimpleNamespace) -> None:
+        """Hear a stream out; if it ends while it is still the conversation's, say so."""
+        reason: Exception | None = None
+        try:
+            await down(link)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            reason = error
+        if link is current and not ended[0].done():
+            ended[0].set_result(reason)
+
+    pumps = {id(current): asyncio.ensure_future(pump(current))}
+
+    async def switch(calm: bool = False, spare: bool = False) -> bool:
+        """Go on in a new stream that has been told the conversation so far; the old one is let go.
+
+        Opening one takes a second or so. ``calm``: if in that time the conversation has gone on,
+        or the expert has been asked (whose answer only the stream that asked can be given),
+        the new stream is given up, and False returned.
+        """
+        nonlocal current
+        old = current
+        history = _history(turns[memo["upto"]:])
+        fresh = await connect(history, memo["text"])
+        if calm and (state["asking"] or state["opus"] or gate["opening"] or history != _history(turns[memo["upto"]:])):
+            asyncio.ensure_future(disconnect(fresh))
+            return False
+        if state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
+            fresh.fresh = False
+            for frame in list(recent):
+                await fresh.send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
+        current = fresh
+        state["hearing"] = False
+        pumps[id(fresh)] = asyncio.ensure_future(pump(fresh))
+        if spare:
+            print(f"  (a spare stream told {len(history)} turns is ready)", flush=True)
+        else:
+            print(f"sonic stream renewed at {int(time.monotonic() - began)} s, with {len(history)} turns{' and a summary' if memo['text'] else ''}", flush=True)
+            tell(f"接続をつなぎ直した（直近 {len(history)} 発言{'と要約' if memo['text'] else ''}を引き継ぎ）", "renew", done=True)
+        asyncio.ensure_future(retire(old))
+        return True
+
+    async def call(start: float, end: float) -> None:
+        """The model has been named: it is given the microphone from where that utterance began, and from then on.
+
+        It can be told the talk so far only when a stream begins. If the current one was told all of it
+        (a spare, opened in a pause), that one is used; otherwise a new one is opened now.
+        """
+        nonlocal current
+        seen = gate["called"] = time.monotonic()
+        try:
+            for turn in turns:  # the talk so far ends where this utterance begins
+                if turn["role"] == "user" and turn["close"] == float("inf"):
+                    turn["close"] = start
+            history = _history(turns[memo["upto"]:])
+            old, link = current, current
+            ready = current.told == history and not pumps[id(current)].done()
+            if not ready:
+                link = await connect(history, memo["text"])
+            opened = time.monotonic()
+            cursor, played = start - 0.3, 0
+            while True:  # what was said meanwhile too, until the tape has been caught up with
+                frames = [(at, frame) for at, frame in tape if at > cursor]
+                if not frames:
+                    break
+                for at, frame in frames:
+                    await link.send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
+                    cursor, played = at, played + 1
+            if link is not old:
+                current = link
+                pumps[id(link)] = asyncio.ensure_future(pump(link))
+                asyncio.ensure_future(retire(old))
+            link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to
+            gate["open"], gate["touched"], gate["answered"] = True, time.monotonic(), False
+            print(f"gate opened: the name was heard {end - start:.1f} s into the utterance; "
+                  f"{'the spare stream was ready' if ready else f'a stream told {len(history)} turns was opened in {opened - seen:.2f} s'}; "
+                  f"{played / 50:.1f} s of the microphone played to it in {time.monotonic() - opened:.2f} s", flush=True)
+            tell(f"呼ばれたので Nova Sonic に聞かせている（{'予備の接続' if ready else f'接続に {opened - seen:.1f} 秒'}）")
+        except Exception as error:  # noqa: BLE001
+            print(f"gate not opened: {error}", flush=True)
+            tell(f"呼ばれたが、Nova Sonic に聞かせられなかった: {error}")
+        finally:
+            gate["opening"] = False
+
+    def shut() -> None:
+        """The gate has closed: what is heard from here on is the meeting's, not part of the exchange."""
+        for turn in turns:
+            if turn["role"] == "user" and turn["close"] == float("inf"):
+                turn["close"] = ears.fed
+
+    async def watch() -> None:
+        """The gate closes when the exchange is over; and in a pause of the meeting, a stream that knows the talk so far is got ready."""
+        while True:
+            await asyncio.sleep(0.2)
+            if not names:
+                continue
+            busy = state["asking"] or state["opus"] or state["hearing"]
+            if gate["open"] and not busy and time.monotonic() - max(gate["touched"], state["until"]) > args.sonic_gate_linger:
+                gate["open"] = False
+                shut()
+                print("gate closed", flush=True)
+                tell("やりとりが終わったので、聞くだけに戻った")
+            elif not gate["open"] and not gate["opening"] and not busy and args.sonic_gate_spare:
+                quiet = ears.fed - ear["reach"] > 1.5 and not ear["partial"]
+                if quiet and current.told != _history(turns[memo["upto"]:]):
+                    try:
+                        await switch(calm=True, spare=True)
+                    except Exception as error:  # noqa: BLE001
+                        print(f"  (no spare stream: {error})", flush=True)
+                        await asyncio.sleep(5)
+
+    async def retire(link: SimpleNamespace) -> None:
+        """Close a stream and hear it out: cancelled in the middle of a read, the HTTP client complains aloud."""
+        await disconnect(link)
+        gone = pumps.pop(id(link), None)
+        if gone:
+            await asyncio.wait([gone], timeout=5)
+            gone.cancel()
+
+    async def renew() -> None:
+        """Before the model ends the stream, move to a new one, in a moment when nothing is going on."""
+        every = float(os.environ.get("DUPLEX_SONIC_RENEW", RENEW))
+        while True:
+            await asyncio.sleep(every)
+            patience = time.monotonic() + 60
+            tell("接続のつなぎ直しを待っている（会話の切れ目で行う）", "renew")
+            try:
+                while True:
+                    while time.monotonic() < patience and (state["asking"] or state["opus"] or state["hearing"] or time.monotonic() < state["until"] + 0.5):
+                        await asyncio.sleep(0.1)
+                    if await switch(calm=time.monotonic() < patience):
+                        break
+                    print("  (the conversation went on while a new stream was being opened: trying again)", flush=True)
+            except Exception as error:  # noqa: BLE001 - the old stream goes on for as long as it lasts
+                print(f"sonic stream not renewed: {error}", flush=True)
+                tell(f"つなぎ直せなかった（今の接続を使い続ける）: {error}", "renew", done=True)
+
+    tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(renew())] + ([asyncio.ensure_future(read())] if tts else [])
+    if callable_by:
+        tasks.append(asyncio.ensure_future(watch()))
+    failure: Exception | None = None
+    recovered = 0.0
+    try:
+        while True:
+            await asyncio.wait([tasks[0], ended[0]], return_when=asyncio.FIRST_COMPLETED)
+            if tasks[0].done():
+                failure = tasks[0].exception()
+                break
+            # The stream ended under the conversation (its time was up, or it broke): go on in a new one, once.
+            reason = ended[0].result()
+            ended[0] = loop.create_future()
+            if time.monotonic() - recovered < 30:
+                failure = reason or RuntimeError("the stream keeps ending")
+                break
+            recovered = time.monotonic()
+            print(f"sonic stream ended by itself ({reason}): starting another", flush=True)
+            tell("接続が切れたので、つなぎ直している", "renew")
+            try:
+                await switch()
+            except Exception as error:  # noqa: BLE001
+                failure = error
+                break
+        if failure:
+            print(f"sonic session ended: {failure}", flush=True)
+            if not ws.closed:
+                await ws.send_json({"type": "error", "error": {"message": f"Nova Sonic との接続が切れました: {failure}"}})
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        last, current = current, None
+        await retire(last)
+        if ears:
+            await ears.close()
+        for task in pumps.values():
+            task.cancel()
+    seconds = int(time.monotonic() - began)
+    print(f"sonic session closed: {seconds} s", flush=True)
+    if not ws.closed:
+        await ws.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
+        await ws.close()
+    return ws
+
+
+_MARKS = re.compile(r"[\s、。，．,.!?！？「」・]+")
+
+
+_SILENCE = base64.b64encode(bytes(960)).decode()  # 20 ms of it
+
+
+def _plain(text: str) -> str:
+    """A text to look a name up in: no marks or spaces, and its katakana as hiragana."""
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in _MARKS.sub("", text)).lower()
+
+
+def _same(one: str, other: str) -> bool:
+    """Whether two hearings say the same, punctuation aside."""
+    return _MARKS.sub("", one) == _MARKS.sub("", other)
+
+
+def _both(turn: dict) -> str:
+    """A turn as it is shown to a reader of the transcript: where the two recognizers heard the user differently, both hearings.
+
+    Neither is the better one throughout: on names and unusual words each fails in its own way, and one often has what the other lost.
+    """
+    sonic, heard = turn.get("sonic", "").strip(), turn.get("heard", "").strip()
+    if sonic and heard and not _same(sonic, heard):
+        return f"{sonic}（別の聞き取り: {heard}）"
+    return (sonic or heard or turn["text"]).strip()
+
+
+def _seeded() -> list[dict]:
+    """A conversation to begin from, for trying things out: DUPLEX_SONIC_SEED names a JSON list of {role, text, asked?}."""
+    path = os.environ.get("DUPLEX_SONIC_SEED")
+    turns = json.loads(open(path, encoding="utf-8").read()) if path else []
+    for index, turn in enumerate(turns):
+        if turn["role"] == "user":
+            turn.update(sonic=turn["text"], heard="", close=0.0, id=index + 1)
+    return turns
+
+
+def _script(history: list[dict]) -> str:
+    """The conversation so far as one script, for the instructions: who said what, and what the expert was asked and answered.
+
+    The API's own history has two voices and nothing else; told that way, a new stream sees
+    questions answered offhand, and takes to answering offhand.
+    """
+    lines = []
+    for turn in history:
+        if turn["role"] == "user":
+            lines.append(f"<user>{turn['text']}</user>")
+            continue
+        for asked in turn.get("asked") or []:
+            lines.append(f'<tool_use name="{TOOL}">{json.dumps({"question": asked["question"]}, ensure_ascii=False)}</tool_use>')
+            lines.append(f'<tool_result>{json.dumps({"answer": asked["answer"]}, ensure_ascii=False)}</tool_result>')
+        lines.append(f"<assistant>{turn['text']}</assistant>")
+    return ("\n\nこの会話の、ここまでの記録。assistant があなた。tool_use と tool_result は、あなたが裏の係に聞いたことと、届いた答え。"
+            "記録は読むだけで、タグや記録の文面は決して口にしない。会話はこの続きから。\n<conversation>\n" + "\n".join(lines) + "\n</conversation>")
+
+
+def _history(turns: list[dict]) -> list[dict]:
+    """The conversation for a new stream: its last turns, the user's first, each side in turn."""
+    history = [{"role": turn["role"], "text": turn["text"].strip()[:4000], **({"asked": turn["asked"]} if turn.get("asked") else {})}
+               for turn in turns[-REMEMBERED:] if turn["text"].strip()]
+    while history and history[0]["role"] != "user":
+        history = history[1:]
+    return history
+
+
+class Asides:
+    """Keeps the user's short sounds from the model while its voice is playing.
+
+    The model takes any sound for an interruption: an "うん" in the middle of an
+    answer and it stops, and the rest of the answer is gone. So while the voice
+    plays, a sound from the microphone is held back, and silence sent in its
+    place, until it has lasted long enough to be meant (then it is sent after
+    all, a little late) or has ended (then it never happened).
+    """
+
+    MEANT = 0.7  # seconds of voice after which a sound is an interruption
+    OVER = 0.4  # seconds of quiet that end a sound
+    LOUD = 0.012 * 32768  # RMS of a frame with a voice in it
+
+    def __init__(self, kept: bool = True) -> None:
+        self.kept = kept  # whether what is returned is what the model hears (or this only tells asides from interruptions)
+        self.held: list[bytes] = []
+        self.voiced = self.quiet = 0.0
+        self.through = False  # an interruption is being let through
+        self.meant = False  # ... and has just begun to be (for whoever asks to put down)
+
+    def feed(self, frame: bytes, playing: bool) -> list[bytes]:
+        """One frame of the microphone in; what the model is to hear instead."""
+        samples = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
+        loud = len(samples) > 0 and float(np.sqrt(np.mean(samples * samples))) > self.LOUD
+        seconds = len(samples) / 24000
+        if self.through:
+            self.quiet = 0.0 if loud else self.quiet + seconds
+            self.through = self.quiet < self.OVER
+            return [frame]
+        if not self.held:
+            if not (playing and loud):
+                return [frame]
+            self.held, self.voiced, self.quiet = [frame], seconds, 0.0
+            return [bytes(len(frame))]
+        self.held.append(frame)
+        if loud:
+            self.voiced, self.quiet = self.voiced + seconds, 0.0
+        else:
+            self.quiet += seconds
+        if self.voiced >= self.MEANT:
+            held, self.held, self.through, self.quiet, self.meant = self.held, [], True, 0.0, True
+            return held
+        if self.quiet >= self.OVER:
+            print(f"  (an aside of {self.voiced:.1f} s{', kept from the model' if self.kept else ''})", flush=True)
+            self.held = []
+        return [bytes(len(frame))]
+
+
+HOLDS = ("ちょっと待ってね", "ちょっと調べてみるね", "えっとね、ちょっと待って", "うーんと、ちょっと考えるね", "少し待ってね")
+HOLDS_NODA = ("ちょっと待つのだ", "ちょっと調べてみるのだ", "えっと、ちょっと待ってほしいのだ", "うーんと、ちょっと考えるのだ", "少し待ってほしいのだ")
+_HOLD: dict = {}  # a voice -> the holding words, said by it: [(words, PCM)]
+_MAKING: list = []  # the tasks that make them
+
+
+async def _synthesize(tts, speaker: int, phrases: tuple[str, ...], into: list) -> None:
+    """The holding words in the other voice."""
+    for phrase in phrases:
+        try:
+            into.append((phrase, _pcm16(await tts.synthesize(phrase, speaker))))
+        except Exception as error:  # noqa: BLE001 - there will be no holding word, that is all
+            print(f"holding word not made ({phrase}): {error!r}", flush=True)
+    print(f"holding words: {len(into)} of {len(phrases)} made", flush=True)
+
+
+def _pcm16(samples: np.ndarray) -> bytes:
+    return (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+
+
+_ASCII = re.compile(r"(?<=[!-~]) (?=[!-~])")  # a space inside English, which stays
+
+
+def _pieces(text: str) -> list[str]:
+    """What the model wrote, cut for reading out.
+
+    It writes for its own voice: no commas or full stops, a space where it would
+    breathe. The spaces become commas, and the text is cut after a sentence, or
+    after a phrase once there is enough of it, so that the first piece is short.
+    """
+    text = _ASCII.sub("\u00a0", re.sub(r"\s+", " ", text).strip()).replace(" ", "、").replace("\u00a0", " ")
+    pieces, piece = [], ""
+    for part in re.findall(r"[^、。！？!?]+[、。！？!?]*", text):
+        piece += part
+        if part[-1] in "。！？!?" or len(piece) >= 14:
+            pieces.append(piece.rstrip("、"))
+            piece = ""
+    if piece.strip("、"):
+        pieces.append(piece.rstrip("、"))
+    return [p for p in pieces if p]
+
+
+async def _record(args, voice: str) -> None:
+    """Have the voice say each holding word once, and keep the recordings."""
+    async def one(phrase: str) -> None:
+        try:
+            pcm = await asyncio.wait_for(_say(args, voice, phrase), 20)
+        except Exception as error:  # noqa: BLE001 - there will be no holding word, that is all
+            print(f"holding word not recorded ({phrase}): {error}", flush=True)
+            return
+        if len(pcm) > 9600:
+            _HOLD[voice].append((phrase, pcm))
+
+    await asyncio.gather(*(one(phrase) for phrase in HOLDS))
+
+
+async def _say(args, voice: str, phrase: str) -> bytes:
+    """One short session in which the model is asked, in writing, to say ``phrase`` and nothing else."""
+    from aws_sdk_bedrock_runtime.models import (
+        BidirectionalInputPayloadPart,
+        InvokeModelWithBidirectionalStreamInputChunk,
+        InvokeModelWithBidirectionalStreamOperationInput,
+    )
+
+    bedrock = await client(args.aws_region, args.aws_profile)
+    stream = await bedrock.invoke_model_with_bidirectional_stream(InvokeModelWithBidirectionalStreamOperationInput(model_id=MODEL))
+
+    async def send(*events: dict) -> None:
+        for event in events:
+            await stream.input_stream.send(
+                InvokeModelWithBidirectionalStreamInputChunk(
+                    value=BidirectionalInputPayloadPart(bytes_=json.dumps({"event": event}, ensure_ascii=False).encode())
+                )
+            )
+
+    prompt = "prompt"
+    text = {"mediaType": "text/plain"}
+    await send(
+        {"sessionStart": {"inferenceConfiguration": {"maxTokens": 200, "topP": 0.9, "temperature": 0.3}}},
+        {"promptStart": {"promptName": prompt, "textOutputConfiguration": text, "audioOutputConfiguration": {**_AUDIO, "voiceId": voice}}},
+        {"contentStart": {"promptName": prompt, "contentName": "system", "type": "TEXT", "interactive": False, "role": "SYSTEM",
+                          "textInputConfiguration": text}},
+        {"textInput": {"promptName": prompt, "contentName": "system",
+                       "content": "相手が書いた言葉を、そのまま、くだけた明るい調子で声に出す。ほかのことは言わない。"}},
+        {"contentEnd": {"promptName": prompt, "contentName": "system"}},
+        {"contentStart": {"promptName": prompt, "contentName": "microphone", "type": "AUDIO", "interactive": True, "role": "USER",
+                          "audioInputConfiguration": _AUDIO}},
+        {"contentStart": {"promptName": prompt, "contentName": "line", "type": "TEXT", "interactive": True, "role": "USER",
+                          "textInputConfiguration": text}},
+        {"textInput": {"promptName": prompt, "contentName": "line", "content": phrase}},
+        {"contentEnd": {"promptName": prompt, "contentName": "line"}},
+    )
+
+    async def quiet() -> None:  # the model answers only while a microphone is being heard
+        silence = base64.b64encode(bytes(1536)).decode()
+        while True:
+            await send({"audioInput": {"promptName": prompt, "contentName": "microphone", "content": silence}})
+            await asyncio.sleep(0.032)
+
+    listening = asyncio.ensure_future(quiet())
+    pcm = bytearray()
+    _, output = await stream.await_output()
+    try:
+        while True:
+            result = await output.receive()
+            data = getattr(getattr(result, "value", None), "bytes_", None) if result is not None else None
+            if result is None:
+                break
+            if not data:
+                continue
+            event = json.loads(data.decode())["event"]
+            if "audioOutput" in event:
+                pcm += base64.b64decode(event["audioOutput"]["content"])
+            elif "contentEnd" in event and event["contentEnd"].get("type") == "AUDIO":
+                break
+    finally:
+        listening.cancel()
+        await asyncio.gather(listening, return_exceptions=True)
+        try:
+            await send({"contentEnd": {"promptName": prompt, "contentName": "microphone"}}, {"promptEnd": {"promptName": prompt}}, {"sessionEnd": {}})
+            await stream.input_stream.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return bytes(pcm)
+
+
+def _paced(pcm: bytes, speed: float | None) -> bytes:
+    if not speed or speed <= 1.01:
+        return pcm
+    faster = Stretch(speed)
+    return faster.feed(pcm) + faster.flush()
+
+
+async def _whole(parts) -> str:
+    return " ".join([part async for part in parts])
+
+
+def routes() -> list[web.RouteDef]:
+    return [web.get("/ws/sonic", _socket)]

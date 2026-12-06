@@ -1,0 +1,107 @@
+"""The page here, the conversation on AWS: this server only passes things along.
+
+With ``--remote ARN`` the app itself runs as an Amazon Bedrock AgentCore Runtime
+(``python -m duplex_voice --runtime`` in a container: see ``deploy/``). A browser
+cannot sign a request as an AWS identity, so this server does: it serves the page,
+and relays the page's WebSocket and its one question (which voices?) to the Runtime.
+
+All conversations of one run of this server share one Runtime session, that is, one
+container: it is started by the first of them, and stays warm between them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from urllib.parse import quote
+
+import aiohttp
+from aiohttp import web
+from yarl import URL
+
+from . import aws
+
+SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
+_session = f"duplex-voice-{uuid.uuid4()}"  # 33 characters at least
+
+
+def _signed(arn: str, region: str, profile: str | None) -> tuple[str, dict]:
+    """The Runtime's WebSocket address, and the headers that prove who asks."""
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    found = aws.exported(profile)
+    host = f"bedrock-agentcore.{region}.amazonaws.com"
+    path = f"/runtimes/{quote(arn, safe='')}/ws"
+    request = AWSRequest(method="GET", url=f"https://{host}{path}", headers={"host": host, SESSION_HEADER: _session})
+    SigV4Auth(Credentials(found["AccessKeyId"], found["SecretAccessKey"], found.get("SessionToken")), "bedrock-agentcore", region).add_auth(request)
+    return f"wss://{host}{path}", dict(request.headers)
+
+
+def _ask(arn: str, region: str, profile: str | None, payload: dict) -> dict:
+    import boto3
+
+    found = aws.exported(profile)
+    client = boto3.client(
+        "bedrock-agentcore", region_name=region, aws_access_key_id=found["AccessKeyId"],
+        aws_secret_access_key=found["SecretAccessKey"], aws_session_token=found.get("SessionToken"),
+    )
+    answer = client.invoke_agent_runtime(
+        agentRuntimeArn=arn, runtimeSessionId=_session, payload=json.dumps(payload).encode(), contentType="application/json",
+    )
+    return json.loads(answer["response"].read())
+
+
+async def _speakers(request: web.Request) -> web.Response:
+    args = request.app["args"]
+    began = time.monotonic()
+    try:
+        found = await asyncio.get_running_loop().run_in_executor(None, _ask, args.remote, args.aws_region, args.aws_profile, {"op": "speakers"})
+    except Exception as error:  # noqa: BLE001 - the page says what went wrong
+        print(f"remote: the Runtime did not answer: {error}", flush=True)
+        return web.json_response({"error": str(error)}, status=502)
+    print(f"remote: the Runtime answered in {time.monotonic() - began:.1f} s", flush=True)
+    return web.json_response(found)
+
+
+async def _relay(request: web.Request) -> web.WebSocketResponse:
+    args = request.app["args"]
+    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+    await ws.prepare(request)
+    began = time.monotonic()
+    url, headers = await asyncio.get_running_loop().run_in_executor(None, _signed, args.remote, args.aws_region, args.aws_profile)
+    async with aiohttp.ClientSession() as http:
+        try:
+            # The address exactly as it was signed: left to itself, the library would write the ARN's colons back.
+            upstream = await http.ws_connect(URL(url, encoded=True), headers=headers, max_msg_size=0, heartbeat=20)
+        except aiohttp.WSServerHandshakeError as error:
+            print(f"remote: the Runtime refused the connection: {error.status} {error.message}", flush=True)
+            await ws.send_json({"type": "error", "error": {"message": f"Runtime につなげません（{error.status}）"}})
+            return ws
+        print(f"remote: connected to the Runtime in {time.monotonic() - began:.2f} s", flush=True)
+
+        async def pass_on(source, sink) -> None:
+            async for message in source:
+                if message.type == aiohttp.WSMsgType.BINARY:
+                    await sink.send_bytes(message.data)
+                elif message.type == aiohttp.WSMsgType.TEXT:
+                    await sink.send_str(message.data)
+
+        tasks = [asyncio.ensure_future(pass_on(ws, upstream)), asyncio.ensure_future(pass_on(upstream, ws))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await upstream.close()
+    if not ws.closed:
+        await ws.close()
+    return ws
+
+
+def routes() -> list[web.RouteDef]:
+    return [web.get("/api/speakers", _speakers), web.get("/ws/sonic", _relay)]

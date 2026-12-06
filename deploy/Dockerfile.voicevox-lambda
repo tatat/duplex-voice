@@ -1,0 +1,10 @@
+# The VOICEVOX engine alone, as an AWS Lambda function: the engine's own HTTP API, behind the Lambda Web Adapter.
+#   docker build --platform linux/arm64 --build-arg ARCH=arm64 -f deploy/Dockerfile.voicevox-lambda -t voicevox-lambda:arm64 deploy
+ARG ARCH=arm64
+FROM voicevox/voicevox_engine:cpu-${ARCH}-0.26.2
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+# Lambda lets a function write only under /tmp, and starts it as a user of its own: the engine keeps its settings there.
+# Starting takes longer than the 10 s Lambda gives a function to get ready, so the adapter answers that it is, and waits.
+ENV PORT=50021 AWS_LWA_READINESS_CHECK_PATH=/version AWS_LWA_ASYNC_INIT=true AWS_LWA_INVOKE_MODE=response_stream \
+    HOME=/tmp XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/tmp/config
+ENTRYPOINT ["/opt/voicevox_engine/run", "--host", "127.0.0.1", "--port", "50021"]

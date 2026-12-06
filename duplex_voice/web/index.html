@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duplex Voice</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Duplex Voice</h1>
+    <div class="status">
+      <span id="state" class="pill" data-state="off">停止中</span>
+      <span id="meter" aria-hidden="true"><i></i></span>
+      <span id="timing"></span>
+    </div>
+    <button id="toggle" type="button">会話を始める</button>
+  </header>
+
+  <section id="log" aria-live="polite">
+    <p class="empty">「会話を始める」を押して、話しかけてください。イヤホンの利用をおすすめします。</p>
+  </section>
+
+  <details id="activity" hidden open>
+    <summary>裏の動き <span id="busy"></span></summary>
+    <ol></ol>
+  </details>
+
+  <details id="settings">
+    <summary>設定</summary>
+    <label>マイク <select id="mic"><option value="">既定のマイク</option></select></label>
+    <label>声 <select id="speaker"></select></label>
+    <label id="transport-row" hidden>接続
+      <select id="transport">
+        <option value="ws">WebSocket（音が欠けない）</option>
+        <option value="webrtc">WebRTC（遅れが小さい）</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" id="backchannel" checked> 話の途中で相槌を打つ</label>
+    <label class="check" id="gate-row" hidden><input type="checkbox" id="gate"> 会議モード（<span id="gate-name"></span>と呼ばれたときだけ答える）</label>
+    <label>人物設定
+      <textarea id="persona" rows="3" placeholder="空にすると、既定の人物になります。"></textarea>
+    </label>
+    <p class="note">設定は次に会話を始めたときから反映されます。</p>
+  </details>
+</main>
+<script src="app.js"></script>
+<script src="live.js"></script>
+</body>
+</html>

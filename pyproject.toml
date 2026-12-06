@@ -1,0 +1,27 @@
+[project]
+name = "duplex-voice"
+version = "0.1.0"
+description = "A voice conversation in the browser: speech recognition, Claude and VOICEVOX, computed ahead of the user's turn end"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.9",
+    "amazon-transcribe>=0.6",
+    "anthropic>=2.0",
+    "aws-sdk-bedrock-runtime[awscrt]>=0.13.1",
+    "boto3>=1.44.19",
+    "mlx-whisper>=0.4; sys_platform == 'darwin'",  # the local recognizer: Apple silicon only
+    "numpy",
+    "scipy",
+    "soundfile",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["duplex_voice"]
+
+[tool.uv]
+# amazon-transcribe pins an older awscrt than the Bedrock streaming SDK needs; it runs on the newer one.
+override-dependencies = ["awscrt~=0.32.0"]

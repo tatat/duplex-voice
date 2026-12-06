@@ -1,0 +1,64 @@
+# The VOICEVOX engine alone as Lambda functions, one per kind of processor, to measure how fast each reads.
+# Called through a function URL, signed with the caller's AWS identity.
+#
+#   terraform apply -target=aws_ecr_repository.voicevox     # 1. where the images go
+#   ../push-voicevox.sh                                     # 2. build and push both
+#   terraform apply                                         # 3. the functions
+
+variable "voicevox_lambda_memory" {
+  description = "MB of memory for the VOICEVOX functions: Lambda gives processors in proportion (10240: 6 vCPUs)."
+  type        = number
+  default     = 10240
+}
+
+locals {
+  voicevox_lambda = { arm64 = "arm64", amd64 = "x86_64" } # the image's tag = Lambda's name for the architecture
+}
+
+resource "aws_ecr_repository" "voicevox" {
+  name         = "duplex-voice-voicevox"
+  force_delete = true
+}
+
+resource "aws_iam_role" "voicevox_lambda" {
+  name = "duplex-voice-voicevox-lambda"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "voicevox_lambda_logs" {
+  role       = aws_iam_role.voicevox_lambda.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_lambda_function" "voicevox" {
+  for_each      = local.voicevox_lambda
+  function_name = "duplex-voice-voicevox-${each.key}"
+  role          = aws_iam_role.voicevox_lambda.arn
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.voicevox.repository_url}:${each.key}"
+  architectures = [each.value]
+  memory_size   = var.voicevox_lambda_memory
+  timeout       = 120
+  environment {
+    variables = {
+      VV_CPU_NUM_THREADS = "4" # measured: faster than 3, and than all 6
+      # The voice is passed on as the engine makes it (/streaming_synthesis), not when a sentence is whole.
+      AWS_LWA_INVOKE_MODE = "response_stream"
+    }
+  }
+  depends_on = [aws_iam_role_policy_attachment.voicevox_lambda_logs]
+}
+
+resource "aws_lambda_function_url" "voicevox" {
+  for_each           = local.voicevox_lambda
+  function_name      = aws_lambda_function.voicevox[each.key].function_name
+  authorization_type = "AWS_IAM"
+  invoke_mode        = "RESPONSE_STREAM"
+}
+
+output "voicevox_urls" {
+  value = { for kind, url in aws_lambda_function_url.voicevox : kind => url.function_url }
+}
