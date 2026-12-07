@@ -87,33 +87,35 @@ http://127.0.0.1:8787 を開く。
 ```mermaid
 flowchart LR
     Browser["ブラウザー<br/>build/page を静的に配る"] -- "ログイン" --> Cognito["Cognito<br/>ユーザープール"]
-    Browser -- "トークン付き WebSocket<br/>と /invocations" --> RuntimeJWT
-    Script["スクリプト<br/>room_client.py"] -- "SigV4 署名付き" --> RuntimeIAM
+    Browser -- "トークン付き WebSocket<br/>と /invocations" --> FrontJWT
+    Script["スクリプト<br/>room_client.py"] -- "SigV4 署名付き" --> FrontIAM
 
     subgraph AWS["AWS"]
-        RuntimeJWT["AgentCore Runtime（JWT 認証）<br/>人が使う入口"]
-        RuntimeIAM["AgentCore Runtime（IAM 認証）<br/>スクリプトで試す入口"]
-        App["アプリ本体<br/>(Dockerfile.slim)"]
-        Sonic["Nova 2.5 Sonic"]
-        Transcribe["Transcribe"]
-        Bedrock["Claude (Bedrock)"]
-        Search["AgentCore Web Search"]
-        Lambda["Lambda: VOICEVOX<br/>関数 URL (AWS_IAM)"]
+        subgraph RuntimeJWT["AgentCore Runtime（JWT 認証）：人が使う入口"]
+            FrontJWT["入口<br/>トークンを確かめ、<br/>セッションで振り分ける"] --> AppJWT["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
+        end
+        subgraph RuntimeIAM["AgentCore Runtime（IAM 認証）：スクリプトで試す入口"]
+            FrontIAM["入口<br/>署名を確かめ、<br/>セッションで振り分ける"] --> AppIAM["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
+        end
+        subgraph Services["呼ぶ先"]
+            Sonic["Nova 2.5 Sonic"]
+            Transcribe["Transcribe"]
+            Bedrock["Claude (Bedrock)"]
+            Search["AgentCore Web Search"]
+            Lambda["Lambda: VOICEVOX<br/>関数 URL (AWS_IAM)"]
+        end
         ECR["ECR"]
     end
 
-    RuntimeJWT --> App
-    RuntimeIAM --> App
-    App --> Sonic
-    App --> Transcribe
-    App --> Bedrock
-    App -.-> Search
-    App -- "署名付きで呼ぶ" --> Lambda
-    ECR -. イメージ .-> App
+    AppJWT --> Services
+    AppIAM --> Services
+    ECR -. "同じイメージ (Dockerfile.slim)" .-> RuntimeJWT
+    ECR -.-> RuntimeIAM
     ECR -. イメージ .-> Lambda
 ```
 
-- **AgentCore Runtime**：アプリ本体のコンテナ（`deploy/Dockerfile.slim`）。`--runtime` で Runtime の決まりの形（8080、`/ping`、`/invocations`、`/ws`）になる。同じイメージで入口が 2 つある。1 つの Runtime は JWT と SigV4 の片方しか受け付けないため。
+- **AgentCore Runtime**：AWS が運用する入口と、その後ろのコンテナでできている。入口は認証し、セッション ID でコンテナに振り分ける。コンテナがアプリ本体（`deploy/Dockerfile.slim`）で、`--runtime` で Runtime の決まりの形（8080、`/ping`、`/invocations`、`/ws`）になる。セッションは部屋ごと（`duplex-voice-room-<部屋>`）なので、部屋 1 つにコンテナ 1 つ。部屋の様子はそのコンテナのメモリにある。
+  - 同じイメージで Runtime が 2 つある。1 つの Runtime は JWT と SigV4 の片方しか受け付けないため。コンテナは Runtime ごとに別なので、ページとスクリプトで同じ部屋名を使っても同じ会話には入らない。
   - **JWT 認証**（`deploy/terraform/cognito.tf`）：人が使う。ページが Cognito でログインし、トークンを付けて直接つなぐ。
   - **IAM 認証**（`deploy/terraform/main.tf`）：スクリプトから試すときに使う。AWS の資格情報で署名する。
 - **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の場所）を `build/page/` に作る。静的に配るだけでよい（[direct.js](duplex_voice/web/direct.js)）。
