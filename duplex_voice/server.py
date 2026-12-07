@@ -55,6 +55,20 @@ async def _watchdog() -> None:
             print(f"  (the event loop was held for {held:.2f} s)", flush=True)
 
 
+async def _warm(args) -> None:
+    """What a conversation does first, done once as the container starts: on one just started each of these held
+    the event loop for half a second or more, while someone was in a room. A Runtime starts its containers ahead,
+    so this is over before anyone comes in."""
+    began = time.monotonic()
+    try:
+        await nova.client(args.aws_region, args.aws_profile)  # the CRT's first start
+        await llm.warm()
+    except Exception as error:  # noqa: BLE001 - the conversation will do it, later
+        print(f"  (warming up failed: {error})", flush=True)
+        return
+    print(f"  (warmed up in {time.monotonic() - began:.1f} s)", flush=True)
+
+
 async def _start(app: web.Application) -> None:
     args = app["args"]
     app["watchdog"] = asyncio.ensure_future(_watchdog())
@@ -74,6 +88,7 @@ async def _start(app: web.Application) -> None:
 
             if args.runtime:
                 app["engine_wait"] = asyncio.ensure_future(engine())
+                app["warm"] = asyncio.ensure_future(_warm(args))
                 print(f"Nova Sonic ({nova.MODEL}, {args.aws_region}), {llm.DEEP} behind it, as an AgentCore Runtime on :{args.port}", flush=True)
                 return
             try:
