@@ -92,6 +92,20 @@ textarea { resize: vertical; }
 .peoplebar { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
 .peoplebar .hint { margin-left: auto; font-size: 11px; color: var(--muted); white-space: nowrap; }
 
+/* the room the voice lives in (room.js), with what is said in bubbles */
+.room { flex: none; position: relative; width: min(100%, 720px, calc(52vh * 1.7)); margin: 0 auto; }
+.room svg { display: block; width: 100%; height: auto; }
+.room-bubble { position: absolute; max-width: min(260px, 70%); padding: 7px 11px; border-radius: 12px; font-size: 13px; line-height: 1.5;
+  background: #ffffff; color: #2c2c2a; border: 1px solid #b4b2a9; pointer-events: none; opacity: 0; transition: opacity .25s;
+  display: flex; flex-direction: column; justify-content: flex-end; max-height: calc(4.5em + 14px); overflow: hidden; overflow-wrap: anywhere; }
+.room-bubble.shown { opacity: 1; }
+.room-bubble b { font-size: 11px; font-weight: 600; color: #77746c; }
+.room-bubble b:empty { display: none; }
+.room-bubble.say { transform: translateY(-100%); }
+.room-bubble.say.opus { border-color: var(--warn); }
+.room-bubble.hear { left: 50%; bottom: 8px; transform: translateX(-50%); background: #e9efe9; border-color: #c0dd97; text-align: center; }
+#log { border-top: 1px solid var(--line); }
+
 /* what was said */
 .log { flex: 1; min-height: 0; padding: 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
 .log .empty { color: var(--muted); margin: auto; text-align: center; font-size: 14px; }

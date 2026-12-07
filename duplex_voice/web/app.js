@@ -71,6 +71,7 @@ function onJSON(message) {
     } else {
       if (!userTurn) userTurn = addTurn("user tentative");
       userTurn.firstChild.textContent = message.text;
+      roomHeard(userTurn, message.text);
       if (message.final) {
         userTurn.classList.remove("tentative");
         userTurn = null;
@@ -84,7 +85,7 @@ function onJSON(message) {
     $("timing").textContent = `待ち ${message.wait.toFixed(1)} 秒（認識 ${message.asr.toFixed(1)} 秒）`;
   } else if (message.type === "pause" || message.type === "resume" || message.type === "clear") {
     player.port.postMessage({ type: message.type });
-    if (message.type === "clear") units.clear();
+    if (message.type === "clear") { units.clear(); roomHush(); }
   } else if (message.type === "error") {
     addTurn("error", message.message);
     serverState = "idle";
@@ -118,6 +119,7 @@ function onPlayer({ data }) {
           if (lastTiming) assistantTurn.dataset.wait = lastTiming.wait;
         }
         assistantTurn.firstChild.textContent += unit.text;
+        roomSaid(assistantTurn, assistantTurn.firstChild.textContent);
         const models = (assistantTurn.dataset.models || "").split(" → ").filter(Boolean);
         if (unit.model && !models.includes(unit.model)) models.push(unit.model);
         assistantTurn.dataset.models = models.join(" → ");
@@ -204,12 +206,14 @@ function enterCall() {
   $("activity").hidden = true;
   if (inRoom()) showMembers([], null);
   showScreen("call");
+  roomStart().catch((error) => console.warn("the room could not be drawn", error)); // the conversation goes on without it
   show();
 }
 
 // Back to the lobby, with what was said kept under the card; the room is asked again who is in it now.
 function leaveCall() {
   level(0);
+  roomStop();
   show();
   if (document.body.dataset.screen !== "call") return;
   $("log").querySelector(".empty")?.remove();
