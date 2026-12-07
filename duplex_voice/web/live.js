@@ -150,10 +150,10 @@ function liveHeard(event) {
   $("log").scrollTop = $("log").scrollHeight;
 }
 
-// Who else is in the room, and whose voice the model is hearing.
+// Who is in the room (this page too: by the name the others see), and whose voice the model is hearing.
 function liveRoom(event) {
   const el = $("room");
-  el.hidden = !event.many;
+  el.hidden = false;
   el.replaceChildren();
   event.members.forEach((name, i) => {
     if (i) el.append("、");

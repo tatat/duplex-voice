@@ -160,6 +160,23 @@ class Room:
 _ROOMS: dict[str, Room] = {}
 
 
+def _signed_in(request: web.Request) -> str:
+    """Who signed in, as the token says; "" when there is none.
+
+    Only the Runtime behind the JWT authorizer passes the token on (cognito.tf allows ``Authorization`` through), and
+    only after it has checked the token's signature, the issuer and the client: no one reaches the container but
+    through it. So the claims are read here, not checked again."""
+    kind, _, token = request.headers.get("Authorization", "").partition(" ")
+    if kind.lower() != "bearer" or token.count(".") != 2:
+        return ""
+    payload = token.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except ValueError:
+        return ""
+    return str(claims.get("username") or claims.get("cognito:username") or "").strip()
+
+
 async def _socket(request: web.Request) -> web.WebSocketResponse:
     """A page joins a room (``room`` in its first message or the address; a new one if it names none), and talks there until it goes."""
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
@@ -171,7 +188,11 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         room = _ROOMS[key] = Room(key)
         room.task = asyncio.ensure_future(_conversation(room, asked, request.app["args"], request.app.get("tts")))
     room.count += 1
-    me = Participant(ws, str(asked.get("name") or "").strip()[:20] or f"参加者{room.count}")
+    # Who signed in, where the page came with a token; else what the page calls itself.
+    signed = _signed_in(request)
+    me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}")
+    if request.app["args"].runtime:
+        print(f"room {key}: {f'signed in as {me.name}' if signed else 'no token'}", flush=True)
     room.inbox.put_nowait((me, "join"))
     try:
         async for message in ws:
