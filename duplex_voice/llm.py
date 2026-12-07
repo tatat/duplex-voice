@@ -131,6 +131,18 @@ def bedrock(region: str, profile: str | None, deep: str | None = None, fast: str
     FALLBACK.clear()  # Anthropic's own; Bedrock does not take it
 
 
+async def warm() -> None:
+    """Ask the fast model for one token, streamed and not: what the SDK does the first time (the types it checks
+    the events against, and through Bedrock the shape of its stream) is then done before anyone is talking.
+    On a container just started that held the event loop for over half a second, as Opus's first answer came in."""
+    asked = {"model": FAST, "max_tokens": 1, "messages": [{"role": "user", "content": "はい"}]}
+    async with client().beta.messages.stream(**asked) as stream:
+        async for _ in stream.text_stream:
+            pass
+        await stream.get_final_message()
+    await client().messages.create(**asked)
+
+
 def base_prompt(persona: str) -> str:
     """The part of the system prompt both models share; made once per conversation."""
     return _BASE.format(persona=persona.strip() or DEFAULT_PERSONA, now=now())
