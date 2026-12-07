@@ -18,6 +18,8 @@
     <button id="toggle" type="button">会話を始める</button>
   </header>
 
+  <p id="room" hidden></p>
+
   <section id="log" aria-live="polite">
     <p class="empty">「会話を始める」を押して、話しかけてください。イヤホンの利用をおすすめします。</p>
   </section>
@@ -31,6 +33,7 @@
     <summary>設定</summary>
     <label>マイク <select id="mic"><option value="">既定のマイク</option></select></label>
     <label>声 <select id="speaker"></select></label>
+    <label id="name-row" hidden>名前 <input id="name" maxlength="20" placeholder="ほかの人と同じ会話に入るときに表示されます"></label>
     <label id="transport-row" hidden>接続
       <select id="transport">
         <option value="ws">WebSocket（音が欠けない）</option>

@@ -200,6 +200,8 @@ async function listSpeakers() {
   document.querySelector("h1").textContent = `Duplex Voice · ${label}`;
   $("backchannel").closest("label").hidden = duplex(); // the model decides that itself
   $("transport-row").hidden = engine !== "gpt-live";
+  $("name-row").hidden = !engine.startsWith("nova-sonic"); // a room: what the others see this one called
+  $("name").value = localStorage.name ?? "";
   key = (name) => (engine === "voicevox" ? name : `${name}.${engine}`);
   $("speaker").replaceChildren(...speakers.map((s) => new Option(s.name, s.id)));
   $("persona").value = localStorage[key("persona")] ?? persona;
@@ -231,6 +233,8 @@ $("speaker").onchange = () => (localStorage[key("speaker")] = $("speaker").value
 $("backchannel").onchange = () => (localStorage.backchannel = $("backchannel").checked ? "1" : "0");
 $("persona").onchange = () => (localStorage[key("persona")] = $("persona").value);
 // Unlike the other settings, this one takes effect at once: who is in the room changes during a conversation.
+$("name").onchange = () => { localStorage.name = $("name").value.trim(); };
+
 $("gate").onchange = () => {
   localStorage.gate = $("gate").checked ? "1" : "0";
   if (live?.events.readyState === "open") live.events.send(JSON.stringify({ type: "session.gate", on: $("gate").checked }));

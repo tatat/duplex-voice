@@ -39,6 +39,7 @@ function liveSaid(role, event) {
     turn.el.dataset.models = `${engine} → opus`;
     setMeta(turn.el);
   }
+  if (role === "user" && event.name) turn.el.dataset.name = event.name;
   if (role === "user" && turn.only) {
     // Until now only the other recognizer had heard it: its hearing goes below.
     turn.el.querySelector(".other").textContent = `Transcribe: ${turn.only}`;
@@ -133,6 +134,7 @@ function liveHeard(event) {
     turn = { role: "user", text: "", el: addTurn("user"), id: event.turn };
     liveTurns.push(turn);
   }
+  if (event.name) turn.el.dataset.name = event.name;
   if (!turn.text || turn.only) {
     turn.only = turn.text = event.text;
     turn.el.firstChild.textContent = turn.text;
@@ -148,7 +150,33 @@ function liveHeard(event) {
   $("log").scrollTop = $("log").scrollHeight;
 }
 
+// Who else is in the room, and whose voice the model is hearing.
+function liveRoom(event) {
+  const el = $("room");
+  el.hidden = !event.many;
+  el.replaceChildren();
+  event.members.forEach((name, i) => {
+    if (i) el.append("、");
+    const who = document.createElement(name === event.floor ? "b" : "span"); // whose voice the model is hearing
+    who.textContent = name;
+    el.append(who);
+  });
+  el.append(` ・ 部屋 ${event.room}`);
+  el.title = `${location.origin}${location.pathname}?room=${event.room}`;
+}
+
+// The talk so far, for one who comes into a room where it has been going on.
+function liveHistory(event) {
+  for (const { role, text, name } of event.turns) {
+    const el = addTurn(role, text);
+    if (name) el.dataset.name = name;
+    liveTurns.push({ role, text, el, logged: true });
+  }
+}
+
 function liveEvent(event) {
+  if (event.type === "room.members") return liveRoom(event);
+  if (event.type === "room.history") return liveHistory(event);
   if (event.type === "session.input_transcript.other") return liveHeard(event);
   if (event.type === "activity") return liveActivity(event);
   if (event.type === "session.input_transcript.delta") liveSaid("user", event);
@@ -210,7 +238,18 @@ async function startLiveSocket() {
   // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
   // phrase at once, and says when what is waiting should be thrown away.
   const steady = engine === "gpt-live";
-  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : "sonic"}`);
+  // Nova Sonic: a room, which others join by the same address (?room=...). A new one if the address names none.
+  let room = "";
+  if (!steady) {
+    const params = new URLSearchParams(location.search);
+    room = (params.get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+    if (!room) {
+      room = Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
+      params.set("room", room);
+      history.replaceState(null, "", `${location.pathname}?${params}`);
+    }
+  }
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${room}`}`);
   socket.binaryType = "arraybuffer";
   const events = {
     get readyState() { return socket.readyState === 1 ? "open" : "closed"; },
@@ -226,7 +265,10 @@ async function startLiveSocket() {
   const AHEAD = 0.25, BEHIND = 0.8;
   let id = 0, pushed = 0, since = 0, running = false, started = false;
   out.port.onmessage = ({ data }) => { if (data.type === "idle") running = false; };
-  socket.onopen = () => socket.send(JSON.stringify({ type: "start", persona: $("persona").value, voice: $("speaker").value, gate: $("gate-row").hidden ? undefined : $("gate").checked }));
+  socket.onopen = () => socket.send(JSON.stringify({
+    type: "start", persona: $("persona").value, voice: $("speaker").value, gate: $("gate-row").hidden ? undefined : $("gate").checked,
+    room: room || undefined, name: $("name").value.trim() || undefined,
+  }));
   socket.onmessage = ({ data }) => {
     if (typeof data === "string") {
       const event = JSON.parse(data);
@@ -364,6 +406,7 @@ function liveEnd() {
   ended.peer?.close();
   if (ended.audio) ended.audio.srcObject = null;
   $("meter").firstElementChild.style.width = "0";
+  $("room").hidden = true;
   $("toggle").textContent = "会話を始める";
   $("toggle").classList.remove("on");
   show();

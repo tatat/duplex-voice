@@ -1,0 +1,147 @@
+"""Several pages in one Nova Sonic room, saying what they are told to, and what each of them got back.
+
+    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] SCRIPT
+
+SCRIPT is a JSON list of steps, each one of:
+
+    {"join": "名前"}                         a page comes into the room
+    {"say": "名前", "text": "…"}             it says this (VOICEVOX makes the voice), and the step is over when it has
+    {"quiet": 3.5}                           seconds in which nobody says anything
+    {"wait": 20}                             until the voice has been quiet for 2 s (or this many seconds have gone)
+    {"leave": "名前"}                        the page says goodbye
+
+Every page sends its microphone in real time, silence between the steps; what each page is told is printed
+with its name, and at the end how many seconds of voice each was sent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import aiohttp
+import numpy as np
+
+RATE, FRAME = 24_000, 480  # 20 ms frames, as the page's worklet sends them
+VOICES = [8, 2, 13, 14]  # VOICEVOX speakers for the pages: not the room's own voice
+
+
+class Page:
+    def __init__(self, name: str, voice: int) -> None:
+        self.name, self.voice = name, voice
+        self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
+        self.voice_bytes = 0
+        self.last_voice = 0.0
+        self.ws = None
+        self.tasks: list[asyncio.Task] = []
+        self.started = asyncio.Event()
+
+
+async def synthesize(http: aiohttp.ClientSession, engine: str, text: str, speaker: int) -> np.ndarray:
+    async with http.post(f"{engine}/audio_query", params={"text": text, "speaker": speaker}) as response:
+        query = await response.json()
+    query.update(outputSamplingRate=RATE, outputStereo=False)
+    async with http.post(f"{engine}/synthesis", params={"speaker": speaker}, json=query) as response:
+        wav = await response.read()
+    return np.frombuffer(wav[44:], dtype=np.int16)
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("script")
+    parser.add_argument("--url", default="ws://127.0.0.1:8787/ws/sonic")
+    parser.add_argument("--engine", default="http://127.0.0.1:50021")
+    parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
+    parser.add_argument("--gate", action="store_true", help="begin as a meeting")
+    args = parser.parse_args()
+    steps = json.loads(Path(args.script).read_text(encoding="utf-8"))
+    began = time.monotonic()
+    pages: dict[str, Page] = {}
+
+    def log(name: str, text: str) -> None:
+        print(f"{time.monotonic() - began:7.2f}  {name:>6}  {text}", flush=True)
+
+    async with aiohttp.ClientSession() as http:
+        async def receive(page: Page) -> None:
+            async for message in page.ws:
+                if message.type == aiohttp.WSMsgType.BINARY:
+                    page.voice_bytes += len(message.data)
+                    page.last_voice = time.monotonic()
+                    continue
+                event = json.loads(message.data)
+                kind = event.get("type")
+                if kind == "session.started":
+                    page.started.set()
+                    log(page.name, f"started in room {event.get('room')} as {event.get('name')}")
+                elif kind == "session.input_transcript.delta":
+                    log(page.name, f"heard (sonic)   {event.get('name', '-')}: {event['delta']}")
+                elif kind == "session.input_transcript.other":
+                    log(page.name, f"heard (transcribe) {event.get('name', '-')}: {event['text']}")
+                elif kind == "session.output_transcript.delta":
+                    log(page.name, f"said            {event['delta']}")
+                elif kind == "room.members":
+                    log(page.name, f"members {event['members']}  floor {event['floor']}  many {event['many']}")
+                elif kind == "room.history":
+                    log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
+                elif kind in ("activity", "error", "session.closed", "clear", "opus"):
+                    log(page.name, f"{kind} {event.get('text') or event.get('error') or event.get('usage') or ''}")
+
+        async def microphone(page: Page) -> None:
+            await page.started.wait()
+            tick = time.monotonic()
+            while not page.ws.closed:
+                frame = page.speech[:FRAME]
+                page.speech = page.speech[FRAME:]
+                if len(frame) < FRAME:
+                    frame = np.concatenate([frame, np.zeros(FRAME - len(frame), dtype=np.int16)])
+                await page.ws.send_bytes(frame.tobytes())
+                tick += FRAME / RATE
+                await asyncio.sleep(max(0.0, tick - time.monotonic()))
+
+        for step in steps:
+            if "join" in step:
+                page = pages[step["join"]] = Page(step["join"], VOICES[len(pages) % len(VOICES)])
+                page.ws = await http.ws_connect(f"{args.url}?room={args.room}")
+                await page.ws.send_json({"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate})
+                page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
+                await asyncio.wait_for(page.started.wait(), 30)
+            elif "say" in step:
+                page = pages[step["say"]]
+                page.speech = await synthesize(http, args.engine, step["text"], page.voice)
+                log(page.name, f"says {step['text']}  ({len(page.speech) / RATE:.1f} s)")
+                while len(page.speech):
+                    await asyncio.sleep(0.05)
+            elif "quiet" in step:
+                await asyncio.sleep(step["quiet"])
+            elif "wait" in step:
+                waiting = time.monotonic()
+                limit = waiting + step["wait"]
+                while time.monotonic() < limit:  # until some voice has come, and then 2 s of none
+                    last = max((p.last_voice for p in pages.values()), default=0.0)
+                    if last > waiting and time.monotonic() - last > 2.0:
+                        break
+                    await asyncio.sleep(0.2)
+            elif "leave" in step:
+                page = pages.pop(step["leave"])
+                await page.ws.send_json({"type": "session.close"})
+                await asyncio.sleep(1.0)
+                await page.ws.close()
+                for task in page.tasks:
+                    task.cancel()
+                log(page.name, f"left; got {page.voice_bytes / 48000:.1f} s of voice")
+        await asyncio.sleep(1)
+        for page in pages.values():
+            log(page.name, f"got {page.voice_bytes / 48000:.1f} s of voice")
+            await page.ws.send_json({"type": "session.close"})
+        await asyncio.sleep(2)
+        for page in pages.values():
+            await page.ws.close()
+            for task in page.tasks:
+                task.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

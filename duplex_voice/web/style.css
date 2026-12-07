@@ -114,3 +114,6 @@ select, textarea {
 #activity li.busy { color: var(--warn); }
 .turn .other { display: block; font-size: 12px; color: var(--muted); }
 .turn .other:empty { display: none; }
+.turn.user[data-name]::before { content: attr(data-name); display: block; font-size: 12px; color: var(--muted); }
+#room { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+#room b { color: var(--accent); font-weight: normal; }

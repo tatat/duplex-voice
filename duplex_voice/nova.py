@@ -99,19 +99,92 @@ _SUMMARY = """音声会話の書き起こしの古い部分を、会話を続け
 - 日本語の短い文で、全部で400字まで。前置きや見出しは書かない。"""
 
 
+_ROOM = """
+
+これは何人かの会話。これまでの会話の、相手の発言の頭にある「名前：」は、話した人の名前。
+あなたに音声が届くのは、そのとき話している一人の分だけ。その人が誰かは、あなたにはわからない。だから名前で呼びかけない。"""
+
+GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
+RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
+
+
+class Participant:
+    """One page in a room: its microphone, its own ears, and a share of the voice."""
+
+    def __init__(self, ws: web.WebSocketResponse, name: str) -> None:
+        self.ws, self.name = ws, name
+        self.id = uuid.uuid4().hex[:8]
+        self.ears: TranscribeSession | None = None
+        self.ear = {"partial": None, "reach": 0.0, "ended": 0.0}  # in its ears' stream time
+        self.tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (its ears' time, a frame of its microphone)
+        self.lately: deque[bytes] = deque(maxlen=15)  # its microphone's last 0.3 s
+        self.quiet = 0.0  # seconds since its voice was last loud
+
+    def at(self) -> float:
+        """Where its ears are, in their own time: the clock its turns are closed on (no two are compared across people)."""
+        return self.ears.fed if self.ears else 0.0
+
+
+class Room:
+    """A conversation, and the pages in it. The first page's settings are the room's."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.members: list[Participant] = []
+        self.inbox: asyncio.Queue = asyncio.Queue()  # (a participant, "join" | a message of its socket | None: gone)
+        self.task: asyncio.Future | None = None
+        self.many = False  # whether more than one has ever been in it: then who said what is kept
+        self.count = 0
+
+    async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
+        for one in list(self.members if to is None else to):
+            if not one.ws.closed:
+                try:
+                    await one.ws.send_json(data)
+                except Exception:  # noqa: BLE001, S110 - gone meanwhile: its socket's end is heard elsewhere
+                    pass
+
+    async def send_bytes(self, data: bytes) -> None:
+        for one in list(self.members):
+            if not one.ws.closed:
+                try:
+                    await one.ws.send_bytes(data)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+
+_ROOMS: dict[str, Room] = {}
+
+
 async def _socket(request: web.Request) -> web.WebSocketResponse:
+    """A page joins a room (``room`` in its first message or the address; a new one if it names none), and talks there until it goes."""
+    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+    await ws.prepare(request)
+    asked = await ws.receive_json()
+    key = re.sub(r"[^A-Za-z0-9_-]", "", str(asked.get("room") or request.query.get("room") or ""))[:64] or uuid.uuid4().hex[:12]
+    room = _ROOMS.get(key)
+    if room is None or room.task is None or room.task.done():
+        room = _ROOMS[key] = Room(key)
+        room.task = asyncio.ensure_future(_conversation(room, asked, request.app["args"], request.app.get("tts")))
+    room.count += 1
+    me = Participant(ws, str(asked.get("name") or "").strip()[:20] or f"参加者{room.count}")
+    room.inbox.put_nowait((me, "join"))
+    try:
+        async for message in ws:
+            room.inbox.put_nowait((me, message))
+    finally:
+        room.inbox.put_nowait((me, None))
+    return ws
+
+
+async def _conversation(room: Room, asked: dict, args, tts) -> None:
     from aws_sdk_bedrock_runtime.models import (
         BidirectionalInputPayloadPart,
         InvokeModelWithBidirectionalStreamInputChunk,
         InvokeModelWithBidirectionalStreamOperationInput,
     )
 
-    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
-    await ws.prepare(request)
-    asked = await ws.receive_json()
-    args = request.app["args"]
     # With another voice (VOICEVOX) the model's own is thrown away, and what it writes is read out instead.
-    tts = request.app.get("tts")
     if tts:
         voice, speaker = VOICES[0][0], int(asked["voice"]) if str(asked.get("voice", "")).isdigit() else 3
         persona = (asked.get("persona") or "").strip() or args.persona or llm.DEFAULT_PERSONA
@@ -129,11 +202,43 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
     prompt, audio = "prompt", "microphone"
     plain = {"mediaType": "text/plain"}
 
+    def post(data: dict) -> None:
+        """To every page, without waiting for it."""
+        sending = asyncio.ensure_future(room.send_json(data))
+        sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+
     def tell(text: str, key: str = "", done: bool = False) -> None:
         """What is going on behind the voice, for the page to show: with a key, something that takes a while, until done."""
-        if not ws.closed:
-            sending = asyncio.ensure_future(ws.send_json({"type": "activity", "text": text, "key": key, "done": done}))
-            sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+        post({"type": "activity", "text": text, "key": key, "done": done})
+
+    members = room.members
+    people: dict[str, Participant] = {}  # everyone who has been in the room, by id: their turns are closed on their own clocks
+    floor: dict = {"p": None, "was": None}  # whose microphone the model hears now, and last
+    asides = [Asides(kept=args.sonic_asides == "keep")]  # of whoever has the floor
+
+    def spoken(turn: dict) -> str:
+        """A turn for a reader of the transcript: both hearings, and with several in the room, who said it."""
+        text = _both(turn)
+        return f"{turn['name']}：{text}" if room.many and turn["role"] == "user" and turn.get("name") else text
+
+    def named(turn: dict) -> dict:
+        return {"name": turn["name"]} if room.many and turn.get("name") else {}
+
+    def roster() -> dict:
+        return {"type": "room.members", "room": room.key, "members": [p.name for p in members],
+                "floor": floor["p"].name if floor["p"] else None, "many": room.many}
+
+    def give(p: Participant | None) -> None:
+        """The model hears ``p``'s microphone from now on (None: nobody's)."""
+        if floor["p"] is p:
+            return
+        floor["p"] = p
+        if p:
+            floor["was"], p.quiet = p, 0.0
+            asides[0] = Asides(kept=args.sonic_asides == "keep")
+        if room.many:
+            print(f"floor: {p.name if p else 'nobody'}", flush=True)
+            post(roster())
 
     async def connect(history: list[dict], summary: str = "") -> SimpleNamespace:
         """A stream to the model, told who it is and what has been said so far, and listening."""
@@ -188,6 +293,7 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
             {"textInput": {"promptName": prompt, "contentName": "system",
                            "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace])
                            + (_MEETING.format(name=names[0]) if names else "")
+                           + (_ROOM if room.many else "")
                            + (_script(history) if how == "script" and history else "")
                            + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else "")}},
             {"contentEnd": {"promptName": prompt, "contentName": "system"}},
@@ -206,13 +312,22 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         except Exception:  # noqa: BLE001, S110 - already gone
             pass
 
+    def history_of(those: list[dict]) -> list[dict]:
+        return _history(those, named=room.many)
+
     turns: list[dict] = _seeded()  # the transcript, for Opus and for the next stream
     try:
-        current = await connect(_history(turns))
+        current = await connect(history_of(turns))
     except Exception as error:  # noqa: BLE001 - not signed in, no access to the model, ...
         print(f"sonic session failed: {error}", flush=True)
-        await ws.send_json({"type": "error", "error": {"message": f"Nova Sonic を始められません: {error}"}})
-        return ws
+        if _ROOMS.get(room.key) is room:
+            del _ROOMS[room.key]
+        while not room.inbox.empty():  # whoever has come meanwhile is told, and let go
+            p, what = room.inbox.get_nowait()
+            if what == "join" and not p.ws.closed:
+                await p.ws.send_json({"type": "error", "error": {"message": f"Nova Sonic を始められません: {error}"}})
+                await p.ws.close()
+        return
 
     async def send(*events: dict) -> None:
         """To the stream that is the conversation's now."""
@@ -223,9 +338,46 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         _HOLD[clips_of] = []
         # Kept: a task nobody holds may be thrown away before it is done.
         _MAKING.append(asyncio.ensure_future(_synthesize(tts, speaker, holds, _HOLD[clips_of]) if tts else _record(args, voice)))
-    print(f"sonic session  {MODEL}  {f'VOICEVOX {speaker}' if tts else voice}", flush=True)
-    tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if args.sonic_transcribe else ""))
-    await ws.send_json({"type": "session.started", "session": {"id": "sonic"}})
+    print(f"sonic session  {MODEL}  {f'VOICEVOX {speaker}' if tts else voice}  room {room.key}", flush=True)
+
+    async def admit(p: Participant) -> None:
+        """A page comes into the room: it gets its own ears, the talk so far, and who else is there."""
+        members.append(p)
+        people[p.id] = p
+        if args.sonic_transcribe:
+            # A second pair of ears: the model hears Japanese less well than Amazon Transcribe does, and what
+            # it hears cannot be corrected; but what is kept of the conversation can be Transcribe's.
+            p.ears = TranscribeSession(args.aws_region, args.aws_profile, vocabulary=args.transcribe_vocabulary)
+            p.ears.on_result = lambda start, end, text, partial: heard(p, start, end, text, partial)
+        if len(members) > 1 and not room.many:
+            room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
+        print(f"room {room.key}: {p.name} came in ({len(members)} in the room)", flush=True)
+        await room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": room.key, "name": p.name}, to=[p])
+        if len(people) > 1:
+            past = [{"role": t["role"], "text": t["text"].strip(), **named(t)} for t in turns if t["text"].strip()]
+            await room.send_json({"type": "room.history", "turns": past}, to=[p])
+            tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
+        else:
+            tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if args.sonic_transcribe else ""))
+        post(roster())
+
+    async def leave(p: Participant) -> None:
+        """A page has gone: its turns are closed, and the floor is let go if it had it."""
+        if p not in members:
+            return
+        members.remove(p)
+        for turn in turns:
+            if turn["role"] == "user" and turn.get("who") == p.id and turn["close"] == float("inf"):
+                turn["close"] = p.at()
+        if floor["p"] is p:
+            give(None)
+        if p.ears:
+            closing = asyncio.ensure_future(p.ears.close())
+            closing.add_done_callback(lambda task: task.cancelled() or task.exception())
+        print(f"room {room.key}: {p.name} left ({len(members)} in the room)", flush=True)
+        if members:
+            tell(f"{p.name} が出た")
+            post(roster())
 
     def now() -> int:
         return int((time.monotonic() - began) * 1000)
@@ -236,31 +388,26 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
     digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
     state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0}
     lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
-    # A second pair of ears: the model hears Japanese less well than Amazon Transcribe does, and what
-    # it hears cannot be corrected; but what is kept of the conversation can be Transcribe's.
-    ears = TranscribeSession(args.aws_region, args.aws_profile, vocabulary=args.transcribe_vocabulary) if args.sonic_transcribe else None
-    ear = {"partial": None, "reach": 0.0, "ended": 0.0}  # in the ears' stream time
     # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
     gate = {"open": not names, "opening": False, "touched": 0.0}
-    tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (the ears' time, a frame of the microphone)
     recent: deque[bytes] = deque(maxlen=150)  # the microphone's last 3 s, as the model heard them
     loop = asyncio.get_running_loop()
     ended: list[asyncio.Future] = [loop.create_future()]  # resolves when the current stream ends by itself
 
     async def play(pcm: bytes) -> None:
-        """The voice, to the page; and until when the page will be playing it, as far as can be told from here."""
+        """The voice, to every page; and until when they will be playing it, as far as can be told from here."""
         state["until"] = max(time.monotonic() + 0.25, state["until"]) + len(pcm) / 48000
         for at in range(0, len(pcm), FRAME):  # a sentence in one frame is more than some carriers pass
-            await ws.send_bytes(pcm[at:at + FRAME])
+            await room.send_bytes(pcm[at:at + FRAME])
 
     async def hush() -> None:
-        """The user has cut in: what is waiting to be played, or to be read out, is dropped."""
+        """Someone has cut in: what is waiting to be played, or to be read out, is dropped, on every page."""
         state["until"], state["cut"] = 0.0, state["cut"] + 1
         while not lines.empty():
             lines.get_nowait()
         if faster:
             faster.reset()
-        await ws.send_json({"type": "clear"})
+        await room.send_json({"type": "clear"})
 
     over = args.sonic_asides == "over"
 
@@ -300,74 +447,83 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                 if cut != state["cut"]:
                     break
 
-    def note(role: str, text: str) -> dict:
-        """A turn of the transcript, begun or gone on with. The user's: what the model heard, until the ears say otherwise."""
-        last = turns[-1] if turns else None
-        if last and last["role"] == role and (role != "user" or last["close"] == float("inf")):
-            if role == "user":
-                last["sonic"] += text
-                last["text"] = last["sonic"]
-            else:
-                last["text"] += text
-        else:
-            if last and last["role"] == "user" and ears and last["close"] == float("inf"):
-                last["close"] = ears.fed  # what is heard from here on belongs to a later turn
-            turns.append({"role": role, "text": text})
-            if role == "user":
-                turns[-1].update(sonic=text, heard="", close=float("inf"), id=len(turns))
-            if len(turns) - memo["upto"] > digest_over and not memo["busy"]:
-                memo["busy"] = True
-                asyncio.ensure_future(digest())
+    def close(turn: dict) -> None:
+        """What is heard from here on belongs to a later turn: closed on its speaker's clock."""
+        who = people.get(turn.get("who", ""))
+        turn["close"] = who.at() if who else 0.0
 
+    def note(role: str, text: str, who: Participant | None = None) -> dict:
+        """A turn of the transcript, begun or gone on with. The user's: what the model heard, until the ears say otherwise.
+
+        A user's turn is someone's: ``who``, or whoever the model is hearing (or heard last).
+        """
+        if role == "user":
+            who = who or floor["p"] or floor["was"]
+            for turn in reversed(turns):  # this one's turn still open, if nothing has been said back since
+                if turn["role"] != "user":
+                    break
+                if turn.get("who") == (who.id if who else None) and turn["close"] == float("inf"):
+                    turn["sonic"] += text
+                    turn["text"] = turn["sonic"]
+                    return turn
+            turns.append({"role": role, "text": text, "sonic": text, "heard": "", "close": float("inf"), "id": len(turns) + 1,
+                          **({"who": who.id, "name": who.name} if who else {})})
+        else:
+            last = turns[-1] if turns else None
+            if last and last["role"] == role:
+                last["text"] += text
+                return last
+            for turn in turns:
+                if turn["role"] == "user" and turn["close"] == float("inf"):
+                    close(turn)
+            turns.append({"role": role, "text": text})
+        if len(turns) - memo["upto"] > digest_over and not memo["busy"]:
+            memo["busy"] = True
+            asyncio.ensure_future(digest())
         return turns[-1]
 
-    def heard(start: float, end: float, text: str, partial: bool) -> None:
-        """What the ears made of a stretch of the microphone: it replaces the model's hearing of the turn it falls in."""
+    def heard(p: Participant, start: float, end: float, text: str, partial: bool) -> None:
+        """What ``p``'s ears made of a stretch of its microphone: it replaces the model's hearing of the turn of p's it falls in."""
         if not text.strip():
             return
-        ear["reach"] = max(ear["reach"], end)
+        p.ear["reach"] = max(p.ear["reach"], end)
         if names and not gate["open"] and not gate["opening"] and any(name in _plain(text) for name in names):
             gate["opening"] = True
-            calling = asyncio.ensure_future(call(start, end))
+            calling = asyncio.ensure_future(call(p, start, end))
             calling.add_done_callback(lambda task: task.cancelled() or task.exception())
         if partial:
-            ear["partial"] = ((start + end) / 2, text)
+            p.ear["partial"] = ((start + end) / 2, text)
             return
-        ear["partial"] = None
+        p.ear["partial"] = None
         middle = (start + end) / 2
-        turn = next((t for t in turns if t["role"] == "user" and t["close"] > middle), None)
-        if turn is None:  # the model made nothing of it: an aside kept from it, or a word it let pass
-            turn = note("user", "")
+        turn = next((t for t in turns if t["role"] == "user" and t.get("who") == p.id and t["close"] > middle), None)
+        if turn is None:  # the model made nothing of it: an aside kept from it, a word it let pass, or someone it was not hearing
+            turn = note("user", "", who=p)
         turn["heard"] += text
         turn["text"] = turn["sonic"] if turn["sonic"].strip() else turn["heard"]
-        print(f"transcribe <- {text}" + (f"   (sonic: {turn['sonic'].strip()})" if turn["sonic"].strip() else "   (sonic: nothing)"), flush=True)
-        if not ws.closed:
-            sending = asyncio.ensure_future(ws.send_json(
-                {"type": "session.input_transcript.other", "turn": turn["id"], "text": turn["heard"], "same": _same(turn["heard"], turn["sonic"])}
-            ))
-            sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+        print(f"transcribe <- {f'{p.name}: ' if room.many else ''}{text}"
+              + (f"   (sonic: {turn['sonic'].strip()})" if turn["sonic"].strip() else "   (sonic: nothing)"), flush=True)
+        post({"type": "session.input_transcript.other", "turn": turn["id"], "text": turn["heard"], "same": _same(turn["heard"], turn["sonic"]),
+              **named(turn)})
 
     async def script() -> list[dict]:
-        """The transcript for Opus: both hearings of what the user said, the ears' of the words just said final or not."""
-        if not ears:
-            return list(turns)
+        """The transcript for Opus: both hearings of what was said, the ears' of the words just said final or not."""
+        listening = [p for p in members if p.ears]
         patience = time.monotonic() + 0.6
-        while ear["reach"] < ear["ended"] - 0.5 and time.monotonic() < patience:
+        while any(p.ear["reach"] < p.ear["ended"] - 0.5 for p in listening) and time.monotonic() < patience:
             await asyncio.sleep(0.02)
         copy = [dict(turn) for turn in turns]
-        last = next((turn for turn in reversed(copy) if turn["role"] == "user"), None)
-        if last and ear["partial"] and ear["partial"][0] < last["close"]:
-            last["heard"] += ear["partial"][1]
-        return [{"role": turn["role"], "text": _both(turn)} for turn in copy]
-
-    if ears:
-        ears.on_result = heard
+        for p in listening:
+            last = next((turn for turn in reversed(copy) if turn["role"] == "user" and turn.get("who") == p.id), None)
+            if last and p.ear["partial"] and p.ear["partial"][0] < last["close"]:
+                last["heard"] += p.ear["partial"][1]
+        return [{"role": turn["role"], "text": spoken(turn)} for turn in copy]
 
     async def digest() -> None:
         """Haiku writes down what the older turns said, so that a new stream need not be told them word for word."""
         upto = len(turns) - keep
         tell("Haiku が古い会話を要約している", "digest")
-        script = "\n".join(f"{'相手' if t['role'] == 'user' else '話し手'}: {_both(t)}" for t in turns[memo["upto"]:upto])
+        script = "\n".join(f"{'相手' if t['role'] == 'user' else '話し手'}: {spoken(t)}" for t in turns[memo["upto"]:upto])
         try:
             reply = await llm.client().messages.create(
                 model=llm.FAST, max_tokens=800, system=_SUMMARY,
@@ -415,7 +571,7 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                 # Not kept in the transcript: a stream that is told "wait a moment" was said before an answer
                 # takes to saying it itself, and then asks nobody.
                 print(f"  {(now() - state['heard']) / 1000:5.2f} s  [clip] {phrase}", flush=True)
-                await ws.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": now()})
+                await room.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": now()})
                 await play(pcm if tts else _paced(pcm, args.speed))
             found = await answer
             await asyncio.sleep(float(os.environ.get("DUPLEX_EXPERT_DELAY", "0")))  # for trying out a slow answer
@@ -437,36 +593,81 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
             state["asking"] -= 1
 
     async def up() -> None:
-        asides = Asides(kept=args.sonic_asides == "keep")
-        async for message in ws:
+        """What the pages send, in the order it arrives: who comes and goes, their microphones, what they ask for.
+
+        Returns when the room is empty: at once when the last one says goodbye, after GRACE when it just went away.
+        """
+        while True:
+            try:
+                p, message = await (asyncio.wait_for(room.inbox.get(), GRACE) if not members and people else room.inbox.get())
+            except asyncio.TimeoutError:
+                print(f"room {room.key}: nobody came back", flush=True)
+                return
+            if message == "join":
+                await admit(p)
+                continue
+            if message is None:
+                await leave(p)
+                continue
+            if p not in members:
+                continue
             if message.type == aiohttp.WSMsgType.BINARY:
-                playing = time.monotonic() < state["until"]
-                if ears:  # all of it, asides too
-                    ears.feed(np.frombuffer(message.data, dtype=np.int16).astype(np.float32) / 32768)
-                if names:
-                    tape.append((ears.fed, message.data))
-                    if not gate["open"]:
-                        if not gate["opening"]:  # nothing of the meeting, but the stream is kept alive
-                            await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": _SILENCE}})
-                        continue
-                frames = asides.feed(message.data, playing)
-                if args.sonic_asides != "keep":
-                    frames = [message.data]  # the model hears everything; "over": the asides are only told from interruptions
-                if asides.meant:
-                    # More than an aside: the voice stops now, before the model has even heard why.
-                    asides.meant = False
-                    if playing and args.sonic_asides != "pass":
-                        await hush()
-                for frame in frames:
-                    recent.append(frame)
-                    await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
+                await hear(p, message.data)
             elif message.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
                 if event.get("type") == "session.close":
-                    return
+                    if members == [p]:
+                        return  # the last one: the conversation is over
+                    await room.send_json({"type": "session.closed", "usage": {"seconds": int(time.monotonic() - began)}}, to=[p])
+                    await p.ws.close()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":
                     regating = asyncio.ensure_future(regate(bool(event.get("on"))))
                     regating.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def hear(p: Participant, data: bytes) -> None:
+        """A frame of ``p``'s microphone: its ears hear all of it; the model, only whoever has the floor.
+
+        The model hears one microphone. In a meeting, the floor is given to whoever names it (see ``call``).
+        Otherwise, alone in the room, one has it all the time; with several, whoever speaks up when nobody has it,
+        until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page.
+        """
+        if p.ears:  # all of it, asides too
+            p.ears.feed(np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768)
+        pacer = members[0] is p
+        if names:
+            p.tape.append((p.at(), data))
+            if not gate["open"] or floor["p"] is not p:
+                if pacer and not gate["opening"] and not (gate["open"] and floor["p"]):
+                    await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": _SILENCE}})  # nothing of the meeting
+                return
+        else:
+            loud = _loud(data)
+            if floor["p"] is None:
+                if len(members) == 1 or loud:
+                    give(p)
+                    for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough
+                        recent.append(frame)
+                        await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
+            p.lately.append(data)
+            if floor["p"] is not p:
+                if floor["p"] is None and pacer:
+                    await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": _SILENCE}})
+                return
+            p.quiet = 0.0 if loud else p.quiet + len(data) / 48000
+            if len(members) > 1 and p.quiet > RELEASE and not state["hearing"]:
+                give(None)  # after this frame
+        playing = time.monotonic() < state["until"]
+        frames = asides[0].feed(data, playing)
+        if args.sonic_asides != "keep":
+            frames = [data]  # the model hears everything; "over": the asides are only told from interruptions
+        if asides[0].meant:
+            # More than an aside: the voice stops now, before the model has even heard why.
+            asides[0].meant = False
+            if playing and args.sonic_asides != "pass":
+                await hush()
+        for frame in frames:
+            recent.append(frame)
+            await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
 
     async def regate(on: bool) -> None:
         """A meeting from here on (the model answers only when named), or a conversation with one person again."""
@@ -475,11 +676,11 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         if on and not callable_by:
             tell("会議モードにできない（サーバーに呼び名が設定されていない）")
             return
-        if ears:
-            shut()
+        shut()
         names[:] = callable_by if on else []
         gate["open"], gate["opening"] = not on, False
-        tape.clear()
+        for p in members:
+            p.tape.clear()
         print(f"gate {'on: the model answers when named' if on else 'off: the model hears everything'}", flush=True)
         tell("会議モードにした（名前を呼ばれたときだけ答える）" if on else "1 対 1 に戻した（すべての発言に答える）")
         try:
@@ -523,7 +724,8 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                 state["heard"], state["hearing"], gate["touched"] = now(), False, time.monotonic()
                 if gate.get("called"):
                     print(f"  (the model took the utterance to be over {time.monotonic() - gate.pop('called'):.2f} s after its name was heard)", flush=True)
-                ear["ended"] = ears.fed if ears else 0.0
+                if floor["p"]:
+                    floor["p"].ear["ended"] = floor["p"].at()
             elif kind == "contentStart":
                 role = body.get("role", "")
                 stage = json.loads(body.get("additionalModelFields") or "{}").get("generationStage", "")
@@ -539,8 +741,8 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                     turn = note("user", text)
                     state["speaking"] = False
                     print(f"user       <- {text}", flush=True)
-                    await ws.send_json({"type": "session.input_transcript.delta", "delta": text, "end_ms": max(state["heard"], 1),
-                                        "turn": turn["id"]})
+                    await room.send_json({"type": "session.input_transcript.delta", "delta": text, "end_ms": max(state["heard"], 1),
+                                          "turn": turn["id"], **named(turn)})
                 elif role == "ASSISTANT" and stage == "SPECULATIVE" and _DATA.match(text):
                     # Now and then the model, tired of waiting, makes up the tool's result and would read it out, brackets and all.
                     state["mute"] = True
@@ -558,8 +760,8 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                     print(f"  {wait / 1000:5.2f} s  [{label}] {text}", flush=True)
                     if state["opus"]:
                         state["opus"] = False
-                        await ws.send_json({"type": "opus"})
-                    await ws.send_json({"type": "session.output_transcript.delta", "delta": text + " ", "start_ms": now()})
+                        await room.send_json({"type": "opus"})
+                    await room.send_json({"type": "session.output_transcript.delta", "delta": text + " ", "start_ms": now()})
                     if tts:
                         state["speaking"] = True
                         lines.put_nowait((state["cut"], text))
@@ -622,9 +824,9 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         """
         nonlocal current
         old = current
-        history = _history(turns[memo["upto"]:])
+        history = history_of(turns[memo["upto"]:])
         fresh = await connect(history, memo["text"])
-        if calm and (state["asking"] or state["opus"] or gate["opening"] or history != _history(turns[memo["upto"]:])):
+        if calm and (state["asking"] or state["opus"] or gate["opening"] or history != history_of(turns[memo["upto"]:])):
             asyncio.ensure_future(disconnect(fresh))
             return False
         if state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
@@ -642,8 +844,8 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         asyncio.ensure_future(retire(old))
         return True
 
-    async def call(start: float, end: float) -> None:
-        """The model has been named: it is given the microphone from where that utterance began, and from then on.
+    async def call(p: Participant, start: float, end: float) -> None:
+        """``p`` has named the model: it is given p's microphone from where that utterance began, and from then on.
 
         It can be told the talk so far only when a stream begins. If the current one was told all of it
         (a spare, opened in a pause), that one is used; otherwise a new one is opened now.
@@ -653,8 +855,11 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         try:
             for turn in turns:  # the talk so far ends where this utterance begins
                 if turn["role"] == "user" and turn["close"] == float("inf"):
-                    turn["close"] = start
-            history = _history(turns[memo["upto"]:])
+                    if turn.get("who") == p.id:
+                        turn["close"] = start
+                    else:
+                        close(turn)
+            history = history_of(turns[memo["upto"]:])
             old, link = current, current
             ready = current.told == history and not pumps[id(current)].done()
             if not ready:
@@ -662,7 +867,7 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
             opened = time.monotonic()
             cursor, played = start - 0.3, 0
             while True:  # what was said meanwhile too, until the tape has been caught up with
-                frames = [(at, frame) for at, frame in tape if at > cursor]
+                frames = [(at, frame) for at, frame in p.tape if at > cursor]
                 if not frames:
                     break
                 for at, frame in frames:
@@ -673,11 +878,14 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                 pumps[id(link)] = asyncio.ensure_future(pump(link))
                 asyncio.ensure_future(retire(old))
             link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to
+            if p not in members:
+                raise RuntimeError(f"{p.name} は出ていった")
+            give(p)
             gate["open"], gate["touched"], gate["answered"] = True, time.monotonic(), False
-            print(f"gate opened: the name was heard {end - start:.1f} s into the utterance; "
+            print(f"gate opened{f' by {p.name}' if room.many else ''}: the name was heard {end - start:.1f} s into the utterance; "
                   f"{'the spare stream was ready' if ready else f'a stream told {len(history)} turns was opened in {opened - seen:.2f} s'}; "
                   f"{played / 50:.1f} s of the microphone played to it in {time.monotonic() - opened:.2f} s", flush=True)
-            tell(f"呼ばれたので Nova Sonic に聞かせている（{'予備の接続' if ready else f'接続に {opened - seen:.1f} 秒'}）")
+            tell(f"{f'{p.name} に' if room.many else ''}呼ばれたので Nova Sonic に聞かせている（{'予備の接続' if ready else f'接続に {opened - seen:.1f} 秒'}）")
         except Exception as error:  # noqa: BLE001
             print(f"gate not opened: {error}", flush=True)
             tell(f"呼ばれたが、Nova Sonic に聞かせられなかった: {error}")
@@ -688,7 +896,8 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
         """The gate has closed: what is heard from here on is the meeting's, not part of the exchange."""
         for turn in turns:
             if turn["role"] == "user" and turn["close"] == float("inf"):
-                turn["close"] = ears.fed
+                close(turn)
+        give(None)
 
     async def watch() -> None:
         """The gate closes when the exchange is over; and in a pause of the meeting, a stream that knows the talk so far is got ready."""
@@ -703,8 +912,8 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                 print("gate closed", flush=True)
                 tell("やりとりが終わったので、聞くだけに戻った")
             elif not gate["open"] and not gate["opening"] and not busy and args.sonic_gate_spare:
-                quiet = ears.fed - ear["reach"] > 1.5 and not ear["partial"]
-                if quiet and current.told != _history(turns[memo["upto"]:]):
+                quiet = all(p.at() - p.ear["reach"] > 1.5 and not p.ear["partial"] for p in members if p.ears)
+                if quiet and current.told != history_of(turns[memo["upto"]:]):
                     try:
                         await switch(calm=True, spare=True)
                     except Exception as error:  # noqa: BLE001
@@ -764,24 +973,30 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
                 break
         if failure:
             print(f"sonic session ended: {failure}", flush=True)
-            if not ws.closed:
-                await ws.send_json({"type": "error", "error": {"message": f"Nova Sonic との接続が切れました: {failure}"}})
+            await room.send_json({"type": "error", "error": {"message": f"Nova Sonic との接続が切れました: {failure}"}})
     finally:
+        if _ROOMS.get(room.key) is room:
+            del _ROOMS[room.key]  # whoever comes from now on begins another
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         last, current = current, None
         await retire(last)
-        if ears:
-            await ears.close()
         for task in pumps.values():
             task.cancel()
+        while not room.inbox.empty():  # whoever came in the meantime is in the room too, to be told it is over
+            p, what = room.inbox.get_nowait()
+            if what == "join":
+                members.append(p)
+        for p in members:
+            if p.ears:
+                await p.ears.close()
     seconds = int(time.monotonic() - began)
-    print(f"sonic session closed: {seconds} s", flush=True)
-    if not ws.closed:
-        await ws.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
-        await ws.close()
-    return ws
+    print(f"sonic session closed: {seconds} s  room {room.key}", flush=True)
+    await room.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
+    for p in list(members):
+        if not p.ws.closed:
+            await p.ws.close()
 
 
 _MARKS = re.compile(r"[\s、。，．,.!?！？「」・]+")
@@ -840,13 +1055,23 @@ def _script(history: list[dict]) -> str:
             "記録は読むだけで、タグや記録の文面は決して口にしない。会話はこの続きから。\n<conversation>\n" + "\n".join(lines) + "\n</conversation>")
 
 
-def _history(turns: list[dict]) -> list[dict]:
-    """The conversation for a new stream: its last turns, the user's first, each side in turn."""
-    history = [{"role": turn["role"], "text": turn["text"].strip()[:4000], **({"asked": turn["asked"]} if turn.get("asked") else {})}
+def _history(turns: list[dict], named: bool = False) -> list[dict]:
+    """The conversation for a new stream: its last turns, the user's first, each side in turn. ``named``: who said each of the users'."""
+    def text(turn: dict) -> str:
+        said = turn["text"].strip()[:4000]
+        return f"{turn['name']}：{said}" if named and turn["role"] == "user" and turn.get("name") else said
+
+    history = [{"role": turn["role"], "text": text(turn), **({"asked": turn["asked"]} if turn.get("asked") else {})}
                for turn in turns[-REMEMBERED:] if turn["text"].strip()]
     while history and history[0]["role"] != "user":
         history = history[1:]
     return history
+
+
+def _loud(frame: bytes) -> bool:
+    """Whether a frame of a microphone has a voice in it."""
+    samples = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
+    return len(samples) > 0 and float(np.sqrt(np.mean(samples * samples))) > Asides.LOUD
 
 
 class Asides:
