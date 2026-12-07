@@ -50,10 +50,34 @@ function liveSaid(role, event) {
   if (event.end_ms != null) turn.end = event.end_ms;
   turn.el.firstChild.textContent = turn.text;
   $("log").scrollTop = $("log").scrollHeight;
+  if (role === "assistant") {
+    roomSaid(turn, turn.text, { opus: (turn.el.dataset.models ?? "").includes("opus") });
+    if (engine === "gpt-live" && /[。！？!?]/.test(event.delta ?? "")) liveMoveSoon(); // Nova Sonic's server asks for itself
+  }
+  else roomHeard(turn, turn.text, turn.el.dataset.name);
   liveState = role === "user" ? "hearing" : "speaking";
   clearTimeout(liveQuiet);
   liveQuiet = setTimeout(() => { liveState = "idle"; show(); }, 1200);
   show();
+}
+
+// What the creature in the room is to do on what GPT-Live has just said (character.py, by Haiku): asked as a
+// sentence ends (its words come a few characters at a time: asked on every pause, the same turn was asked again and
+// again), one question at a time.
+let liveMoveTimer = null, liveMoving = false;
+function liveMoveSoon() {
+  clearTimeout(liveMoveTimer);
+  liveMoveTimer = setTimeout(async () => {
+    if (liveMoving) return liveMoveSoon();
+    liveMoving = true;
+    try {
+      const turns = liveTurns.slice(-6).map(({ role, text }) => ({ role, text }));
+      const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }) });
+      const moved = response.ok ? await response.json() : null;
+      if (moved) roomEvent(moved);
+    } catch {} // the conversation goes on without it
+    finally { liveMoving = false; }
+  }, 300);
 }
 
 async function liveDelegated(delegation) {
@@ -61,7 +85,7 @@ async function liveDelegated(delegation) {
   const began = performance.now();
   liveState = "thinking";
   show();
-  liveActivity({ text: "Opus に質問している", key: delegation.id });
+  liveActivity({ text: "Opus に質問している", key: `ask-${delegation.id}` });
   // The event names no task: the transcript so far is what there is to answer.
   await new Promise((resolve) => setTimeout(resolve, 150)); // the last words' transcript may still be arriving
   const turns = liveTurns.map(({ role, text }) => ({ role, text }));
@@ -76,7 +100,7 @@ async function liveDelegated(delegation) {
     for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
       const { text, activity } = JSON.parse(pending.slice(0, end));
       if (activity) { liveActivity({ text: activity }); continue; }
-      if (first) liveActivity({ text: "Opus の答えが届いた。GPT-Live が伝える", key: delegation.id, done: true });
+      if (first) liveActivity({ text: "Opus の答えが届いた。GPT-Live が伝える", key: `ask-${delegation.id}`, done: true });
       if (live?.events.readyState !== "open") return;
       liveOpus = true;
       live.events.send(JSON.stringify({
@@ -120,6 +144,7 @@ function liveActivity({ text, key, done }) {
 function liveTicking() {
   const show = () => {
     for (const { el, began } of liveDoing.values()) el.children[2].textContent = `${((performance.now() - began) / 1000).toFixed(1)} 秒…`;
+    roomThinking([...liveDoing.keys()].some((key) => key.startsWith("ask-"))); // a question with opus: off to the desk (room.js)
     $("busy").textContent = liveDoing.size ? `・ ${[...liveDoing.values()].at(-1).el.children[1].textContent.slice(0, 40)}` : "";
   };
   show();
@@ -171,6 +196,7 @@ function liveEvent(event) {
   if (event.type === "room.history") return liveHistory(event);
   if (event.type === "session.input_transcript.other") return liveHeard(event);
   if (event.type === "activity") return liveActivity(event);
+  if (event.type === "character.state") return roomState(event); // where the creature is, the same for everyone (room.js)
   if (event.type === "session.input_transcript.delta") liveSaid("user", event);
   else if (event.type === "session.output_transcript.delta") liveSaid("assistant", event);
   else if (event.type === "opus") liveOpus = true; // the next words come from what opus found
@@ -230,6 +256,7 @@ async function startLiveSocket() {
   // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
   // phrase at once, and says when what is waiting should be thrown away.
   const steady = engine === "gpt-live";
+  roomFollow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike (room.js)
   // Nova Sonic: the page's room (app.js), written into the address so that it can be passed on.
   if (!steady && new URLSearchParams(location.search).get("room") !== room) {
     const params = new URLSearchParams(location.search);
@@ -269,6 +296,7 @@ async function startLiveSocket() {
         show();
       } else if (event.type === "clear") {
         running = false;
+        roomHush();
         return out.port.postMessage({ type: "clear" });
       }
       return liveEvent(event);

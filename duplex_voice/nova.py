@@ -36,7 +36,7 @@ from aws_sdk_bedrock_runtime.models import (
 )
 from smithy_http.aio.crt import AWSCRTHTTPClient
 
-from . import aws, live, llm
+from . import aws, character, live, llm
 from .recognizers import TranscribeSession
 from .stretch import Stretch
 
@@ -320,12 +320,13 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     "name": LEAVE,
                     "description": "自分とのやりとりが終わったとき、または聞こえた発言が自分に向けたものでないときに、会話から下がって聞くだけに戻る。",
                     "inputSchema": {"json": json.dumps({"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]})},
-                }}] if names else [])},
+                }}] if names else []) + ([character.SPEC] if args.sonic_body == "sonic" else [])},
             }},
             {"contentStart": {"promptName": prompt, "contentName": "system", "type": "TEXT", "interactive": False, "role": "SYSTEM",
                               "textInputConfiguration": plain}},
             {"textInput": {"promptName": prompt, "contentName": "system",
                            "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace])
+                           + (character.BODY_TOOL if args.sonic_body == "sonic" else character.BODY)
                            + (_MEETING.format(name=names[0]) if names else "")
                            + (_ROOM if room.many else "")
                            + (_script(history) if how == "script" and history else "")
@@ -350,6 +351,15 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         return _history(those, named=room.many)
 
     turns: list[dict] = _seeded()  # the transcript, for Opus and for the next stream
+
+    async def moved(event: dict) -> None:
+        """The creature in the pages' room is to move: said when, after the last words heard."""
+        print(f"  {(now() - state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+        await avatar.move(event)
+
+    avatar = character.Body(room.send_json)  # where the creature is, the same on every page in the room
+    # Who moves it: Haiku on what the voice says (Director), or the voice itself through its tool (--sonic-body sonic).
+    director = character.Director(moved) if args.sonic_body == "haiku" else None
     opening = time.monotonic()
     try:
         current = await connect(history_of(turns))
@@ -397,6 +407,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
             room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
         print(f"room {room.key}: {p.name} came in ({len(members)} in the room)", flush=True)
         await room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": room.key, "name": p.name}, to=[p])
+        await room.send_json(avatar.state(), to=[p])  # where the creature is now, walking or not
         if len(people) > 1:
             past = [{"role": t["role"], "text": t["text"].strip(), **named(t)} for t in turns if t["text"].strip()]
             await room.send_json({"type": "room.history", "turns": past}, to=[p])
@@ -596,6 +607,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         beforehand, is played instead, and the model's side of things stays as it is.
         """
         state["asking"] += 1
+        await avatar.asking(True)
         try:
             try:
                 question = json.loads(use.get("content") or "{}").get("question", "")
@@ -636,6 +648,8 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
             )
         finally:
             state["asking"] -= 1
+            if not state["asking"]:
+                await avatar.asking(False)
 
     async def up() -> None:
         """What the pages send, in the order it arrives: who comes and goes, their microphones, what they ask for.
@@ -790,6 +804,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     if over and time.monotonic() < state["until"] and len(_plain(text)) > 5:
                         await hush()  # words, though not loud enough to have been taken for an interruption
                     turn = note("user", text)
+                    await avatar.heard()
                     state["speaking"] = False
                     print(f"user       <- {text}", flush=True)
                     await room.send_json({"type": "session.input_transcript.delta", "delta": text, "end_ms": max(state["heard"], 1),
@@ -804,6 +819,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                         said = note("assistant", text + " ")
                         if state["opus"]:  # what was asked of the expert for it, and answered
                             said.setdefault("asked", []).append(state["opus"])
+                        if director:
+                            director.said(turns)
+                    await avatar.said(text)
                     gate["answered"] = True
                     state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
                     wait = now() - state["heard"]
@@ -816,6 +834,21 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     if tts:
                         state["speaking"] = True
                         lines.put_nowait((state["cut"], text))
+            elif kind == "toolUse" and body.get("toolName") == character.NAME:
+                # The voice moves itself: done at once, and told so at once, so that it need not wait to go on.
+                event = character.event(body.get("content"))
+                if event:
+                    await moved(event)
+                else:
+                    print(f"  (move_self with nothing to do: {body.get('content')})", flush=True)
+                name = "tool-" + uuid.uuid4().hex[:8]
+                await link.send(
+                    {"contentStart": {"promptName": prompt, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
+                                      "toolResultInputConfiguration": {"toolUseId": body["toolUseId"], "type": "TEXT",
+                                                                       "textInputConfiguration": plain}}},
+                    {"toolResult": {"promptName": prompt, "contentName": name, "content": json.dumps({"ok": True})}},
+                    {"contentEnd": {"promptName": prompt, "contentName": name}},
+                )
             elif kind == "toolUse" and body.get("toolName") == LEAVE:
                 # The model takes the exchange to be over, or the words not to be for it: it hears no more until it is named again.
                 try:
@@ -997,7 +1030,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 print(f"sonic stream not renewed: {error}", flush=True)
                 tell(f"つなぎ直せなかった（今の接続を使い続ける）: {error}", "renew", done=True)
 
-    tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(renew())] + ([asyncio.ensure_future(read())] if tts else [])
+    tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(renew()), asyncio.ensure_future(avatar.live())] + ([asyncio.ensure_future(read())] if tts else [])
     if callable_by:
         tasks.append(asyncio.ensure_future(watch()))
     failure: Exception | None = None

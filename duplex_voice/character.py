@@ -1,0 +1,298 @@
+"""The creature in the page's room, moved by the fast model: after each thing the voice says, Haiku reads the last
+few turns and names a place, something to do there, and a face, or nothing (Director). The voice models are given no
+tool for it: their timing stays their own.
+
+The places, what can be done at each, and the faces are the page's own (web/room.json), read here so that the tool
+offers exactly what the page can draw. A call becomes one event for the pages, ``{"type": "character", ...}``
+(web/room.js, roomEvent).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+from pathlib import Path
+
+from . import llm
+
+PLAN = json.loads((Path(__file__).parent / "web" / "room.json").read_text())
+PLACES: dict = PLAN["places"]
+EXPRESSIONS: dict = PLAN["expressions"]
+ACTS = sorted({act for place in PLACES.values() for act in place["acts"]})
+
+NAME = "move_self"
+
+
+def _where() -> str:
+    lines = []
+    for key, place in PLACES.items():
+        acts = "、".join(f"{act}（{label}）" for act, label in place["acts"].items())
+        lines.append(f"{key}: {place['name']}" + (f"。できること: {acts}" if acts else ""))
+    return "\n".join(lines)
+
+
+def _description(whose: str) -> str:
+    return (
+        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n" + _where()
+        + "\n表情: " + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
+    )
+
+
+DESCRIPTION = _description("assistant の")
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "go": {"type": "string", "enum": list(PLACES), "description": "行き先"},
+        "do": {"type": "string", "enum": ACTS, "description": "行き先（指定しないなら今いる場所）ですること"},
+        "expression": {"type": "string", "enum": list(EXPRESSIONS), "description": "表情。数秒で戻る"},
+    },
+}
+TOOL = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
+
+# For Nova Sonic, when it moves the creature itself (--sonic-body sonic): the same tool, as its own.
+SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
+
+# For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
+BODY = (
+    "\n- あなたは小さな部屋に住む生きもので、相手からはその姿が見えている。部屋には"
+    + "、".join(place["name"] for key, place in PLACES.items() if key != "front")
+    + "がある。"
+    + "、".join(label for place in PLACES.values() for act, label in place["acts"].items() if act != "research")
+    + "は本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。"
+    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
+)
+# The same, for a voice that moves itself.
+BODY_TOOL = BODY.replace(
+    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。",
+    "体は move_self で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。",
+)
+
+
+def event(given) -> dict | None:
+    """What the pages are told, from what the model asked for: only names the page knows, and None for nothing at all."""
+    if isinstance(given, str):
+        try:
+            given = json.loads(given or "{}")
+        except ValueError:
+            return None
+    if not isinstance(given, dict):
+        return None
+    out = {}
+    if given.get("go") in PLACES:
+        out["go"] = given["go"]
+    if given.get("do") in ACTS:
+        out["do"] = given["do"]
+    if given.get("expression") in EXPRESSIONS:
+        out["expression"] = given["expression"]
+    if out.get("expression") == "neutral" and len(out) == 1:
+        return None  # the face goes back to this by itself
+    return {"type": "character", **out} if out else None
+
+
+_DIRECTOR = """あなたは、音声会話の相手（assistant）が部屋の中でどう体を動かすかを決める係です。assistant は部屋に住む小さな生きもので、話し相手（user）からはその姿が見えています。
+
+会話の最後のやりとりを読み、assistant の発言に合う動きを move_self で指定してください。
+- 発言が何かをしに行くと言っているときだけ、行き先とすることを指定する（「お茶淹れてくるね」なら kitchen と tea、「ちょっと寝るね」なら sofa と doze）。
+- 最後の assistant の発言そのものに気持ちがはっきり出ているときだけ、表情を付ける（喜んでいる、驚いている、眠そう）。それより前の発言の気持ちは引きずらない。
+- 合う動きがなければ、何も指定せずに呼ぶ。ふつうの受け答えには何も指定しない。迷ったら指定しない。"""
+
+
+async def direct(turns: list[dict]) -> dict | None:
+    """What the creature should do on what was said last, by the fast model; None for nothing."""
+    # The last exchange only: what was said before it is over, and a model given it goes back to it (tea, once more).
+    said = [t for t in turns if t.get("text", "").strip()]
+    if said and said[-1]["role"] != "user":
+        start = len(said) - 1
+        while start > 0 and said[start - 1]["role"] != "user":
+            start -= 1
+        said = said[max(0, start - 1):]
+    lines = [f"{'user' if t['role'] == 'user' else 'assistant'}: {t['text'].strip()}" for t in said[-4:]]
+    if not lines:
+        return None
+    response = await llm.client().messages.create(
+        model=llm.FAST,
+        max_tokens=120,
+        system=_DIRECTOR,
+        messages=[{"role": "user", "content": "会話:\n" + "\n".join(lines)}],
+        tools=[TOOL],
+        tool_choice={"type": "tool", "name": NAME},
+        thinking={"type": "disabled"},
+    )
+    call = next((block for block in response.content if block.type == "tool_use"), None)
+    return event(call.input) if call else None
+
+
+class Director:
+    """Asks ``direct`` after each thing the voice says, one question at a time: what comes in meanwhile is asked next,
+    the latest only. ``send(event)`` tells the pages."""
+
+    def __init__(self, send) -> None:
+        self.send, self.busy, self.next = send, False, None
+
+    def said(self, turns: list[dict]) -> None:
+        recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
+        if self.busy:
+            self.next = recent
+            return
+        self.busy = True
+        task = asyncio.ensure_future(self._run(recent))
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the conversation may end first
+
+    async def _run(self, recent: list[dict]) -> None:
+        try:
+            while recent:
+                began = time.monotonic()
+                try:
+                    moved = await direct(recent)
+                except Exception as error:  # noqa: BLE001 - the conversation goes on without it
+                    print(f"  (the creature was not moved: {error})", flush=True)
+                    moved = None
+                if moved:
+                    print(f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+                    await self.send(moved)
+                recent, self.next = self.next, None
+        finally:
+            self.busy = False
+
+
+HUB, NEAR, SPEED = PLAN["hub"], PLAN["near"], PLAN["speed"]
+SITTING = {"read", "doze", "write", "research"}
+QUIET = 15.0  # seconds of quiet after which it goes back to its own life
+
+
+def route(start: dict, place: str) -> list[dict]:
+    """The way from where it stands to a place: by the middle of the room, unless the place is close (as web/room.js)."""
+    target = PLACES[place]
+    near = ((target["i"] - start["i"]) ** 2 + (target["j"] - start["j"]) ** 2) ** 0.5 < NEAR
+    return [{"i": start["i"], "j": start["j"]}] + ([] if near else [HUB]) + [{"i": target["i"], "j": target["j"]}]
+
+
+def along(points: list[dict], walked: float) -> tuple[dict, bool]:
+    """Where one is, ``walked`` tiles along ``points``, and whether that is the end."""
+    for a, b in zip(points, points[1:]):
+        length = ((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5
+        if walked < length:
+            k = walked / length
+            return {"i": a["i"] + (b["i"] - a["i"]) * k, "j": a["j"] + (b["j"] - a["j"]) * k}, False
+        walked -= length
+    return dict(points[-1]), True
+
+
+class Body:
+    """The creature as everyone in a room sees it: where it is and what it does, decided here and told to every page.
+
+    A walk is told as where it began, where it goes and how long ago it began: the pages work out the rest by the
+    same rules (route, SPEED), so the creature is in the same place on all of them, and a page that comes in late is
+    told the same. What moves it: its own life when nobody talks; a person speaking (it turns to us), the voice
+    speaking (to the front), a question with opus (to the desk); and what the voice's words or the voice itself ask
+    for (``move``).
+    """
+
+    def __init__(self, send) -> None:
+        self.send = send
+        sofa = PLACES["sofa"]
+        self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
+        self.place: str | None = None  # where it is going (or is): None, standing where it stopped
+        self.began = time.monotonic()
+        self.act, self.mode = "read", "life"  # life, talk, think, away: as web/room.js
+        self.expression, self.expression_until = "neutral", 0.0
+        self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
+
+    # Where it is now, and the state as the pages are told it.
+    def _here(self) -> tuple[dict, bool]:
+        if self.place is None:
+            return dict(self.start), True
+        return along(route(self.start, self.place), (time.monotonic() - self.began) * SPEED)
+
+    def arrived(self) -> bool:
+        return self._here()[1]
+
+    def state(self) -> dict:
+        now = time.monotonic()
+        return {
+            "type": "character.state", "from": self.start, "to": self.place, "elapsed": round(now - self.began, 3),
+            "act": self.act, "mode": self.mode,
+            "expression": self.expression if now < self.expression_until else "neutral",
+            "expression_left": round(max(0.0, self.expression_until - now), 2),
+        }
+
+    async def _tell(self) -> None:
+        await self.send(self.state())
+
+    async def _go(self, place: str, act: str, mode: str) -> None:
+        here, _ = self._here()
+        self.start, self.place, self.began, self.act, self.mode = here, place, time.monotonic(), act, mode
+        await self._tell()
+
+    async def _stop(self, act: str, mode: str) -> None:
+        here, _ = self._here()
+        self.start, self.place, self.began, self.act, self.mode = here, None, time.monotonic(), act, mode
+        await self._tell()
+
+    def _at(self, place: str) -> bool:
+        return self.place == place
+
+    async def live(self) -> None:
+        """Its own life, while the room lasts: a place, something to do there, a while, and again; and back to
+        that once the talk has been quiet a while."""
+        next_at = time.monotonic() + 4
+        while True:
+            await asyncio.sleep(0.5)
+            now = time.monotonic()
+            if self.mode != "life" and not self.thinking and now - self.last_talk > QUIET and now > self.talk_until:
+                await self._stop("stand", "life")
+                next_at = now + 1
+            if self.mode != "life" or now < next_at or not self.arrived():
+                continue
+            places = [k for k, p in PLACES.items() if p["acts"] and not (self._at(k) and self.arrived())]
+            place = random.choice(places)
+            acts = [a for a in PLACES[place]["acts"] if a != "research"]
+            await self._go(place, random.choice(acts), "life")
+            walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there
+            next_at = now + 3 * walk + 5 + random.random() * 6
+
+    # What goes on in the conversation.
+    async def heard(self) -> None:
+        """A person speaks: it stops what it is doing and turns to us, where it is."""
+        self.last_talk = time.monotonic()
+        if self.mode in ("life", "away"):
+            await self._stop("listen", "talk")
+
+    async def said(self, text: str) -> None:
+        """The voice speaks: to the front (unless a question is still with opus, or it has gone to do something)."""
+        now = time.monotonic()
+        self.last_talk = now
+        self.talk_until = max(self.talk_until, now) + len(text) * 0.13
+        if self.thinking or self.mode == "away":
+            return
+        if self.mode == "talk" and self._at("front"):
+            return
+        await self._go("front", "face", "talk")
+
+    async def asking(self, on: bool) -> None:
+        """A question is with opus: to the desk, until the answer is said."""
+        if on == self.thinking:
+            return
+        self.thinking = on
+        self.last_talk = time.monotonic()
+        if on:
+            await self._go("desk", "research", "think")
+
+    async def move(self, event: dict) -> None:
+        """What the voice's words, or the voice itself, ask for (``event``)."""
+        if event.get("expression"):
+            self.expression, self.expression_until = event["expression"], time.monotonic() + 4
+        place = event.get("go")
+        if place and place == self.place and event.get("do") in (None, self.act):
+            place = None  # what it is doing already (asked again as the same reply goes on): left as it is
+        if place:
+            acts = list(PLACES[place]["acts"])
+            act = event.get("do") if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
+            self.last_talk = time.monotonic()
+            await self._go(place, act, "talk" if place == "front" else "away")
+        else:
+            if event.get("do") and self.place and self.arrived() and event["do"] in PLACES[self.place]["acts"]:
+                self.act = event["do"]
+            await self._tell()

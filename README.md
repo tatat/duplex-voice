@@ -64,6 +64,7 @@ flowchart LR
 - **Amazon Transcribe** が並行で聞く（`--sonic-transcribe`）。Sonic と聞き取りが食い違うときは両方を Opus に渡す。
 - **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を聞いたときだけ、その発言の頭から Sonic に聞かせる。話が終わったら Sonic が自分で下がる。ページのチェックで途中から切り替えられる。
 - **部屋**：同じアドレス（`?room=…`）を開いた人は同じ会話に入る。Sonic が聞くのは一度に一人（会議モードなら名前を呼んだ人）。Transcribe は一人ずつ聞き、記録に名前を付ける。詳しくは [docs/rooms.md](docs/rooms.md)。
+- **部屋の生きもの**：会話の画面の上に小さな部屋があり、声の主が丸い生きものとして中で過ごす。話すと手前に来て、言葉が吹き出しに出る。Opus に聞いている間は机に向かう。Sonic が何か言うたびに Claude Haiku が直前のやりとりを読み、合うときだけ動きを決める（「お茶淹れてくるね」ならキッチンでお茶、驚いた話なら驚いた顔）。Sonic 自身にはツールを渡さないので、話すテンポは変わらない。場所とできることは [room.json](duplex_voice/web/room.json) に一か所で書き、ページと Haiku の両方が読む。部屋（Sonic）では生きものの居場所をサーバーが持ち、全員のページに同じ姿を見せる。後から入った人にも、そのときの居場所を送る。`--sonic-body sonic` にすると、Haiku ではなく Sonic 自身がツールで動かす。
 - Sonic の接続は 8 分が上限なので、6 分半で切れ目を待って新しい接続に履歴を引き継ぐ。履歴が長くなったら Claude Haiku が要約する。
 
 ## 手元で動かす
@@ -169,6 +170,8 @@ http://127.0.0.1:8795 を開き、4 のユーザーでログインする。同�
 - `duplex_voice/aws.py` AWS の資格情報（botocore がプロファイルかコンテナのロールから取る）
 - `duplex_voice/remote.py` スクリプトから Runtime へ（SigV4 の署名、部屋のセッション）
 - `duplex_voice/web/direct.js` ページから Cognito でログインし、Runtime に直接つなぐ
+- `duplex_voice/web/room.js` `room.json` 会話の画面の部屋：声の主が中で過ごし、話すと手前に来て吹き出しで話す。Opus が考える間は机に向かう
+- `duplex_voice/character.py` 部屋の生きものを、声の主の言ったことに合わせて Haiku が動かす
 - `duplex_voice/probe.py` Runtime の中で CPU と合成の速さを測る
 - `duplex_voice/server.py` 起動とフラグ
 - `duplex_voice/conversation.py` `vad.py` `text.py` `llm.py` 最初のパイプライン（認識 → Haiku → 声、先回りと割り込み）
