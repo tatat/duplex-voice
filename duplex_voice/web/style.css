@@ -64,6 +64,7 @@ button {
   cursor: pointer;
 }
 button.on { background: transparent; color: var(--accent); }
+button:disabled { opacity: 0.4; cursor: default; }
 #log {
   flex: 1;
   min-height: 0;
@@ -88,7 +89,7 @@ details { background: var(--panel); border: 1px solid var(--line); border-radius
 summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 details label { display: block; margin-top: 10px; font-size: 14px; color: var(--muted); }
 details label.check { color: var(--text); }
-select, textarea {
+select, textarea, #login input {
   display: block;
   width: 100%;
   margin-top: 4px;
@@ -115,5 +116,10 @@ select, textarea {
 .turn .other { display: block; font-size: 12px; color: var(--muted); }
 .turn .other:empty { display: none; }
 .turn.user[data-name]::before { content: attr(data-name); display: block; font-size: 12px; color: var(--muted); }
+#login { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 16px; }
+#login p { margin: 0 0 4px; font-size: 14px; }
+#login label { display: block; margin-top: 10px; font-size: 14px; color: var(--muted); }
+#login button { margin-top: 12px; }
+#login-error { margin-top: 8px; color: var(--accent); }
 #room { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 #room b { color: var(--accent); font-weight: normal; }

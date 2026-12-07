@@ -244,7 +244,10 @@ async function startLiveSocket() {
     params.set("room", room);
     history.replaceState(null, "", `${location.pathname}?${params}`);
   }
-  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${room}`}`);
+  const direct = await directReady;
+  const socket = direct && !steady
+    ? await directSocket(direct, room)
+    : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${room}`}`);
   socket.binaryType = "arraybuffer";
   const events = {
     get readyState() { return socket.readyState === 1 ? "open" : "closed"; },
