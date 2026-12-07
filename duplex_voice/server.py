@@ -7,14 +7,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import subprocess
 import time
 from pathlib import Path
 
 from aiohttp import web
 
-from . import aws, live, llm, nova, probe, websearch
+from . import live, llm, nova, probe, websearch
 from .asr import DEFAULT_MODEL, Transcriber
 from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
@@ -291,8 +290,8 @@ def main() -> None:
                         help="how soon Nova Sonic takes a pause for the end of a turn (HIGH: soonest)")
     parser.add_argument("--claude", choices=("anthropic", "bedrock"), default="anthropic",
                         help="where Claude is asked: Anthropic's API, or Amazon Bedrock in --aws-region (signed as the AWS account)")
-    parser.add_argument("--anthropic-key-secret", metavar="SECRET",
-                        help="with --claude anthropic: take ANTHROPIC_API_KEY from this Secrets Manager secret (its ARN or name, in --aws-region), as on AgentCore Runtime")
+    parser.add_argument("--claude-federation", action="store_true",
+                        help="with --claude anthropic: no API key, but Workload Identity Federation: the AWS identity's STS token traded for Anthropic's (the IDs in ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID, ANTHROPIC_WORKSPACE_ID), as on AgentCore Runtime")
     parser.add_argument("--claude-deep", metavar="MODEL", help="with --claude bedrock: the model that thinks (default: %s)" % llm.BEDROCK_DEEP)
     parser.add_argument("--claude-fast", metavar="MODEL", help="with --claude bedrock: the model that summarizes (default: %s)" % llm.BEDROCK_FAST)
     parser.add_argument("--runtime", action="store_true",
@@ -312,10 +311,10 @@ def main() -> None:
         if not args.sonic:
             parser.error("--runtime needs --sonic")
         args.host, args.port = "0.0.0.0", 8080  # noqa: S104 - the address the Runtime calls
-    if args.anthropic_key_secret:
+    if args.claude_federation:
         if args.claude != "anthropic":
-            parser.error("--anthropic-key-secret needs --claude anthropic")
-        os.environ["ANTHROPIC_API_KEY"] = aws.secret(args.anthropic_key_secret, args.aws_region, args.aws_profile).strip()
+            parser.error("--claude-federation needs --claude anthropic")
+        llm.federate(args.aws_region, args.aws_profile)
     if args.claude == "bedrock":
         llm.bedrock(args.aws_region, args.aws_profile, args.claude_deep, args.claude_fast)
     if args.web_search:

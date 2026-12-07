@@ -34,7 +34,7 @@ variable "voicevox_args" {
 }
 
 variable "claude" {
-  description = "Where Claude is asked: bedrock (as the AWS account), or anthropic (Anthropic's API, with the key in the secret anthropic.tf makes)."
+  description = "Where Claude is asked: bedrock (as the AWS account), or anthropic (Anthropic's API, by Workload Identity Federation: anthropic.tf)."
   type        = string
   default     = "bedrock"
   validation {
@@ -131,10 +131,8 @@ resource "aws_iam_role_policy" "runtime" {
       },
       { Sid = "Search", Effect = "Allow", Action = "bedrock-agentcore:InvokeWebSearch", Resource = "*" },
       ], [
-      # The key to Anthropic's API, with var.claude = "anthropic" (anthropic.tf).
-      for key in aws_secretsmanager_secret.anthropic : {
-        Sid = "AnthropicKey", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = key.arn
-      }
+      # A token from AWS STS saying who this is, traded for Anthropic's (anthropic.tf).
+      for _ in local.federated : { Sid = "Federation", Effect = "Allow", Action = "sts:GetWebIdentityToken", Resource = "*" }
     ])
   })
 }
@@ -166,14 +164,24 @@ resource "aws_bedrockagentcore_agent_runtime" "app" {
     # VOICEVOX as a Lambda function (voicevox_lambda.tf): the Runtime's 2 vCPUs read slower than they speak.
     DUPLEX_TTS_URL = aws_lambda_function_url.voicevox["arm64"].function_url
     DUPLEX_CLAUDE  = var.claude
-    }, {
-    for key in aws_secretsmanager_secret.anthropic : "ANTHROPIC_KEY_SECRET" => key.arn
-  })
+    }, var.claude == "anthropic" ? {
+    ANTHROPIC_FEDERATION_RULE_ID = var.anthropic_federation.rule_id
+    ANTHROPIC_ORGANIZATION_ID    = var.anthropic_federation.organization_id
+    ANTHROPIC_SERVICE_ACCOUNT_ID = var.anthropic_federation.service_account_id
+    ANTHROPIC_WORKSPACE_ID       = var.anthropic_federation.workspace_id
+  } : {})
 
   # A conversation that has gone quiet for 15 minutes is let go, and none lasts more than 2 hours.
   lifecycle_configuration {
     idle_runtime_session_timeout = 900
     max_lifetime                 = 7200
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.claude != "anthropic" || var.anthropic_federation != null
+      error_message = "claude = anthropic needs anthropic_federation, the IDs from the Claude Console (anthropic.tf)."
+    }
   }
 
   depends_on = [aws_iam_role_policy.runtime]
