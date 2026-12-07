@@ -7,6 +7,10 @@ let units = new Map(); // id -> {text, model, aside}
 let userTurn = null, assistantTurn = null, lastTiming = null;
 let key = (name) => name;
 let engine = "voicevox", live = null, liveState = "idle"; // live: a GPT-Live session (live.js)
+// Nova Sonic: the room, which others join by the same address (?room=...). A new one if the address names none.
+// Chosen as the page opens, so that asking for the voices can wake the room's container on the Runtime.
+const room = (new URLSearchParams(location.search).get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
+  || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
 
 function show() {
   const state = live ? liveState : !ws ? "off" : playing ? "speaking" : serverState;
@@ -185,7 +189,7 @@ async function listMics() {
 }
 
 async function listSpeakers() {
-  const { speakers, default: fallback, engine: name, persona, gate } = await (await fetch("api/speakers")).json();
+  const { speakers, default: fallback, engine: name, persona, gate } = await (await fetch(`api/speakers?room=${room}`)).json();
   // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
   $("gate-row").hidden = !gate;
   if (gate) {

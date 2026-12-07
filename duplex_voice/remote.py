@@ -29,6 +29,11 @@ SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
 _session = f"duplex-voice-{uuid.uuid4()}"  # 33 characters at least
 
 
+def _room(request: web.Request) -> str:
+    """The room the page names, as the page itself would have written it."""
+    return re.sub(r"[^A-Za-z0-9_-]", "", request.query.get("room", ""))[:64]
+
+
 def _room_session(room: str) -> str:
     """The Runtime session of a room: the same for everyone in it, and 33 characters at least."""
     session = f"duplex-voice-room-{room}" if room else _session
@@ -49,7 +54,7 @@ def _signed(arn: str, region: str, profile: str | None, session: str) -> tuple[s
     return f"wss://{host}{path}", dict(request.headers)
 
 
-def _ask(arn: str, region: str, profile: str | None, payload: dict) -> dict:
+def _ask(arn: str, region: str, profile: str | None, session: str, payload: dict) -> dict:
     import boto3
 
     found = aws.exported(profile)
@@ -58,7 +63,7 @@ def _ask(arn: str, region: str, profile: str | None, payload: dict) -> dict:
         aws_secret_access_key=found["SecretAccessKey"], aws_session_token=found.get("SessionToken"),
     )
     answer = client.invoke_agent_runtime(
-        agentRuntimeArn=arn, runtimeSessionId=_session, payload=json.dumps(payload).encode(), contentType="application/json",
+        agentRuntimeArn=arn, runtimeSessionId=session, payload=json.dumps(payload).encode(), contentType="application/json",
     )
     return json.loads(answer["response"].read())
 
@@ -66,8 +71,13 @@ def _ask(arn: str, region: str, profile: str | None, payload: dict) -> dict:
 async def _speakers(request: web.Request) -> web.Response:
     args = request.app["args"]
     began = time.monotonic()
+    # Asked in the room's own session: the container that will hold the conversation starts now, while the
+    # page is being looked at, and not when the first person begins to talk. No container is woken for nothing.
+    session = _room_session(_room(request))
     try:
-        found = await asyncio.get_running_loop().run_in_executor(None, _ask, args.remote, args.aws_region, args.aws_profile, {"op": "speakers"})
+        found = await asyncio.get_running_loop().run_in_executor(
+            None, _ask, args.remote, args.aws_region, args.aws_profile, session, {"op": "speakers"},
+        )
     except Exception as error:  # noqa: BLE001 - the page says what went wrong
         print(f"remote: the Runtime did not answer: {error}", flush=True)
         return web.json_response({"error": str(error)}, status=502)
@@ -80,7 +90,7 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
     began = time.monotonic()
-    room = re.sub(r"[^A-Za-z0-9_-]", "", request.query.get("room", ""))[:64]
+    room = _room(request)
     session = _room_session(room)
     url, headers = await asyncio.get_running_loop().run_in_executor(None, _signed, args.remote, args.aws_region, args.aws_profile, session)
     async with aiohttp.ClientSession() as http:

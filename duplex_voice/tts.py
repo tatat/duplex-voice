@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import time
+from datetime import datetime
 from urllib.parse import quote, urlencode
 
 import aiohttp
@@ -41,10 +42,15 @@ class Voicevox:
 
         from . import aws
 
-        if self._credentials is None or time.monotonic() > self._renew:
+        # By the wall clock, and before the credentials themselves run out. Not time.monotonic(): a Runtime
+        # container may be started ahead and paused, and that clock does not move while it waits, so what was
+        # fetched at start would be used long after it had expired.
+        if self._credentials is None or time.time() > self._renew:
             found = aws.exported(self.profile)
             self._credentials = Credentials(found["AccessKeyId"], found["SecretAccessKey"], found.get("SessionToken"))
-            self._renew = time.monotonic() + 300
+            self._renew = time.time() + 300
+            if found.get("Expiration"):
+                self._renew = min(self._renew, datetime.fromisoformat(found["Expiration"]).timestamp() - 120)
         request = AWSRequest(method=method, url=url, data=body, headers=headers)
         SigV4Auth(self._credentials, "lambda", self.region).add_auth(request)
         return dict(request.headers)

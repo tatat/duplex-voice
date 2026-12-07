@@ -238,16 +238,11 @@ async function startLiveSocket() {
   // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
   // phrase at once, and says when what is waiting should be thrown away.
   const steady = engine === "gpt-live";
-  // Nova Sonic: a room, which others join by the same address (?room=...). A new one if the address names none.
-  let room = "";
-  if (!steady) {
+  // Nova Sonic: the page's room (app.js), written into the address so that it can be passed on.
+  if (!steady && new URLSearchParams(location.search).get("room") !== room) {
     const params = new URLSearchParams(location.search);
-    room = (params.get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-    if (!room) {
-      room = Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
-      params.set("room", room);
-      history.replaceState(null, "", `${location.pathname}?${params}`);
-    }
+    params.set("room", room);
+    history.replaceState(null, "", `${location.pathname}?${params}`);
   }
   const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${room}`}`);
   socket.binaryType = "arraybuffer";
@@ -267,7 +262,7 @@ async function startLiveSocket() {
   out.port.onmessage = ({ data }) => { if (data.type === "idle") running = false; };
   socket.onopen = () => socket.send(JSON.stringify({
     type: "start", persona: $("persona").value, voice: $("speaker").value, gate: $("gate-row").hidden ? undefined : $("gate").checked,
-    room: room || undefined, name: $("name").value.trim() || undefined,
+    room: steady ? undefined : room, name: $("name").value.trim() || undefined,
   }));
   socket.onmessage = ({ data }) => {
     if (typeof data === "string") {
