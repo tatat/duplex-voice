@@ -32,10 +32,14 @@ def _where() -> str:
     return "\n".join(lines)
 
 
-DESCRIPTION = (
-    "部屋の中にいる assistant の体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n" + _where()
-    + "\n表情: " + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
-)
+def _description(whose: str) -> str:
+    return (
+        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n" + _where()
+        + "\n表情: " + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
+    )
+
+
+DESCRIPTION = _description("assistant の")
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -46,6 +50,9 @@ SCHEMA = {
 }
 TOOL = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
+# For Nova Sonic, when it moves the creature itself (--sonic-body sonic): the same tool, as its own.
+SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
+
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
 BODY = (
     "\n- あなたは小さな部屋に住む生きもので、相手からはその姿が見えている。部屋には"
@@ -54,6 +61,11 @@ BODY = (
     + "、".join(label for place in PLACES.values() for act, label in place["acts"].items() if act != "research")
     + "は本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。"
     "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
+)
+# The same, for a voice that moves itself.
+BODY_TOOL = BODY.replace(
+    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。",
+    "体は move_self で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。",
 )
 
 

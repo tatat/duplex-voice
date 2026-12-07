@@ -286,6 +286,8 @@ def main() -> None:
                         help="with --sonic: the user's short sounds while the voice is playing are kept from the model (which stops speaking at any sound); passed to it like everything else; or passed to it, while what it had begun to say is said to the end over them")
     parser.add_argument("--sonic-history", choices=("events", "reminder", "script"), default="reminder",
                         help="with --sonic: how a new stream is told the conversation so far: as the API's own history (what each side said, and nothing of the expert having been asked); the same, with a note after each question the expert was asked; or as one script in the instructions, the expert's part included")
+    parser.add_argument("--sonic-body", choices=("haiku", "sonic"), default="haiku",
+                        help="with --sonic: who moves the creature in the pages' room: Haiku, reading what Nova Sonic said; or Nova Sonic itself, through a tool")
     parser.add_argument("--sonic-endpointing", choices=("HIGH", "MEDIUM", "LOW"), default="LOW",
                         help="how soon Nova Sonic takes a pause for the end of a turn (HIGH: soonest)")
     parser.add_argument("--claude", choices=("anthropic", "bedrock"), default="anthropic",

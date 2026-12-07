@@ -320,12 +320,13 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     "name": LEAVE,
                     "description": "自分とのやりとりが終わったとき、または聞こえた発言が自分に向けたものでないときに、会話から下がって聞くだけに戻る。",
                     "inputSchema": {"json": json.dumps({"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]})},
-                }}] if names else [])},
+                }}] if names else []) + ([character.SPEC] if args.sonic_body == "sonic" else [])},
             }},
             {"contentStart": {"promptName": prompt, "contentName": "system", "type": "TEXT", "interactive": False, "role": "SYSTEM",
                               "textInputConfiguration": plain}},
             {"textInput": {"promptName": prompt, "contentName": "system",
-                           "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace]) + character.BODY
+                           "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace])
+                           + (character.BODY_TOOL if args.sonic_body == "sonic" else character.BODY)
                            + (_MEETING.format(name=names[0]) if names else "")
                            + (_ROOM if room.many else "")
                            + (_script(history) if how == "script" and history else "")
@@ -350,7 +351,14 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         return _history(those, named=room.many)
 
     turns: list[dict] = _seeded()  # the transcript, for Opus and for the next stream
-    director = character.Director(room.send_json)  # the creature in the pages' room, moved on what the voice says
+
+    async def moved(event: dict) -> None:
+        """The creature in the pages' room is to move: said when, after the last words heard."""
+        print(f"  {(now() - state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+        await room.send_json(event)
+
+    # Who moves it: Haiku on what the voice says (Director), or the voice itself through its tool (--sonic-body sonic).
+    director = character.Director(moved) if args.sonic_body == "haiku" else None
     opening = time.monotonic()
     try:
         current = await connect(history_of(turns))
@@ -805,7 +813,8 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                         said = note("assistant", text + " ")
                         if state["opus"]:  # what was asked of the expert for it, and answered
                             said.setdefault("asked", []).append(state["opus"])
-                        director.said(turns)
+                        if director:
+                            director.said(turns)
                     gate["answered"] = True
                     state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
                     wait = now() - state["heard"]
@@ -818,6 +827,21 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     if tts:
                         state["speaking"] = True
                         lines.put_nowait((state["cut"], text))
+            elif kind == "toolUse" and body.get("toolName") == character.NAME:
+                # The voice moves itself: done at once, and told so at once, so that it need not wait to go on.
+                event = character.event(body.get("content"))
+                if event:
+                    await moved(event)
+                else:
+                    print(f"  (move_self with nothing to do: {body.get('content')})", flush=True)
+                name = "tool-" + uuid.uuid4().hex[:8]
+                await link.send(
+                    {"contentStart": {"promptName": prompt, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
+                                      "toolResultInputConfiguration": {"toolUseId": body["toolUseId"], "type": "TEXT",
+                                                                       "textInputConfiguration": plain}}},
+                    {"toolResult": {"promptName": prompt, "contentName": name, "content": json.dumps({"ok": True})}},
+                    {"contentEnd": {"promptName": prompt, "contentName": name}},
+                )
             elif kind == "toolUse" and body.get("toolName") == LEAVE:
                 # The model takes the exchange to be over, or the words not to be for it: it hears no more until it is named again.
                 try:
