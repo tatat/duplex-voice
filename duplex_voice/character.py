@@ -285,6 +285,8 @@ class Body:
         if event.get("expression"):
             self.expression, self.expression_until = event["expression"], time.monotonic() + 4
         place = event.get("go")
+        if place and place == self.place and event.get("do") in (None, self.act):
+            place = None  # what it is doing already (asked again as the same reply goes on): left as it is
         if place:
             acts = list(PLACES[place]["acts"])
             act = event.get("do") if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))

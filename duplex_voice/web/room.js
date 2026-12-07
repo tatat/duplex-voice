@@ -378,7 +378,9 @@ async function roomEvent(event) {
     c.expression = event.expression;
     c.expressionUntil = performance.now() + 4000;
   }
-  if (event.go in PLACES) {
+  // What it is doing already (asked again as the same reply goes on) is left as it is.
+  const already = (c.route?.place ?? c.here) === event.go && (!event.do || c.pose === event.do || c.route);
+  if (event.go in PLACES && !already) {
     c.plan++;
     c.mode = event.go === "front" ? "talk" : "away"; // not taken back by its own life, nor to the front by its next words
     c.lastTalk = performance.now();

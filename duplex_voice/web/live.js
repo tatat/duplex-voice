@@ -52,7 +52,7 @@ function liveSaid(role, event) {
   $("log").scrollTop = $("log").scrollHeight;
   if (role === "assistant") {
     roomSaid(turn, turn.text, { opus: (turn.el.dataset.models ?? "").includes("opus") });
-    if (engine === "gpt-live") liveMoveSoon(); // Nova Sonic's server asks for itself
+    if (engine === "gpt-live" && /[。！？!?]/.test(event.delta ?? "")) liveMoveSoon(); // Nova Sonic's server asks for itself
   }
   else roomHeard(turn, turn.text, turn.el.dataset.name);
   liveState = role === "user" ? "hearing" : "speaking";
@@ -61,8 +61,9 @@ function liveSaid(role, event) {
   show();
 }
 
-// What the creature in the room is to do on what GPT-Live has just said (character.py, by Haiku): asked once the
-// words have paused, one question at a time.
+// What the creature in the room is to do on what GPT-Live has just said (character.py, by Haiku): asked as a
+// sentence ends (its words come a few characters at a time: asked on every pause, the same turn was asked again and
+// again), one question at a time.
 let liveMoveTimer = null, liveMoving = false;
 function liveMoveSoon() {
   clearTimeout(liveMoveTimer);
@@ -76,7 +77,7 @@ function liveMoveSoon() {
       if (moved) roomEvent(moved);
     } catch {} // the conversation goes on without it
     finally { liveMoving = false; }
-  }, 500);
+  }, 300);
 }
 
 async function liveDelegated(delegation) {
