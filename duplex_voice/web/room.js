@@ -282,6 +282,10 @@ function roomTick(t) {
   const left = Math.max(6, Math.min(roomEl.clientWidth - width - 6, x * scale - width * 0.3));
   P.say.style.left = `${left.toFixed(0)}px`;
   P.say.style.top = `${((y - 64 + bob) * scale).toFixed(0)}px`;
+  if (P.sayText) {
+    const spoken = roomSpoken(P.sayText, c.talkUntil, now), span = P.say.lastElementChild;
+    if (span.textContent !== spoken) span.textContent = spoken;
+  }
   if (P.sayHide && now > P.sayHide) { P.say.classList.remove("shown"); P.sayHide = 0; }
   if (P.hearHide && now > P.hearHide) { P.hear.classList.remove("shown"); P.hearHide = 0; }
   roomFrame = requestAnimationFrame(roomTick);
@@ -318,17 +322,26 @@ function roomBubble(el, text, name) {
   el.classList.add("shown");
 }
 
+// As much of what it says as has been said by `until` (when the mouth stops), and a little more: a long reply that
+// comes all at once fills the bubble as it is said, and the bubble keeps its last lines, not its first.
+const ROOM_CHAR_MS = 130, ROOM_AHEAD = 6;
+function roomSpoken(text, until, now = performance.now()) {
+  const left = Math.max(0, Math.ceil((until - now) / ROOM_CHAR_MS) - ROOM_AHEAD);
+  return text.slice(0, Math.max(0, text.length - left));
+}
+
 function roomSaid(turn, text, { opus = false } = {}) {
   if (!roomRunning || !text.trim()) return;
   const P = roomParts, c = creature;
-  const added = P.sayTurn === turn ? text.length - (P.sayText ?? "").length : text.length;
+  const same = P.sayTurn === turn, added = same ? text.length - (P.sayText ?? "").length : text.length;
   P.sayTurn = turn;
   P.sayText = text;
-  roomBubble(P.say, text);
-  P.say.classList.toggle("opus", opus);
   // The words come a phrase at a time, as the phrase begins: the mouth moves for about as long as it takes to say.
+  // A new reply begins now, whatever the last one was guessed to take.
   const now = performance.now();
-  c.talkUntil = Math.max(c.talkUntil, now) + Math.max(0, added) * 130;
+  c.talkUntil = (same ? Math.max(c.talkUntil, now) : now) + Math.max(0, added) * ROOM_CHAR_MS;
+  roomBubble(P.say, roomSpoken(text, c.talkUntil, now)); // the rest as it is said (roomTick)
+  P.say.classList.toggle("opus", opus);
   P.sayHide = c.talkUntil + 3500;
   // Words to wait by, while opus still has the question, are said from the desk; the answer, at the front.
   if (!roomFollowing && !c.thinking && c.mode !== "away") roomComeForward();
