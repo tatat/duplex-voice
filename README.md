@@ -152,7 +152,7 @@ http://127.0.0.1:8795 を開き、4 のユーザーでログインする。同�
 - しばらく使わないと、最初の一言だけ数秒遅れる（Lambda と Runtime の起こし直し）。
 - Transcribe のカスタム語彙（`--transcribe-vocabulary`）は Terraform の外で作る。
 
-Claude を Bedrock でなく Anthropic の API で呼ぶとき（AWS のアカウントが新しいモデルを呼べないとき）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から自分が誰かを示す短命のトークンをもらい、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。以後の `terraform apply` にも毎回同じ変数を付ける（外すと Bedrock に戻る）。
+Claude を Bedrock でなく Anthropic の API で呼ぶとき（AWS のアカウントが新しいモデルを呼べないとき）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から自分が誰かを示す短命のトークンをもらい、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。変数は `deploy/terraform/terraform.tfvars`（git には入らない）に書いておけば、以後の `terraform apply` で付け忘れない（外すと Bedrock に戻る）。
 
 ```bash
 terraform apply -var claude=anthropic -target=aws_iam_outbound_web_identity_federation.sts   # 1. AWS アカウントの外向きフェデレーションを有効に
