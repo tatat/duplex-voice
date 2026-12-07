@@ -8,7 +8,8 @@
 //   roomHeard(turn, text, name)         what a person has said so far in a turn
 //   roomHush()                          the voice was cut off
 //   roomThinking(on)                    a question is with opus
-//   roomEvent(event)                    {"type": "character", "go": place, "do": activity, "expression": name} (character.py)
+//   roomEvent(event)                    {"go": place, "do": activity, "expression": name}: what Haiku asked for (GPT-Live)
+//   roomFollow(on) / roomState(event)   in a Nova Sonic room: where the creature is, as the server has it
 //
 // Places and activities have names, not coordinates: whatever tells the creature what to do (the idle
 // loop here, or a model through the server's tool) says "go to the desk", and the page works out the way there.
@@ -19,11 +20,15 @@ const iso = (i, j, h = 0) => [OX + (i - j) * TW / 2, OY + (i + j) * TH / 2 - h];
 
 // Where it can be, which way it faces there (sx: left or right; back: its back to us), what it does there, and
 // the faces it can make: room.json, which the server reads too, for the tool that lets a model move it.
-let PLACES = {}, EXPRESSIONS = [];
+// So are the middle of the room, which the way from one place to another goes through, and how fast it walks:
+// with them, the server and every page work out the same walk from where it began and how long ago.
+let PLACES = {}, EXPRESSIONS = [], HUB = { i: 0, j: 0 }, NEAR = 0, SPEED = 1;
 const roomPlan = fetch("room.json")
   .then((response) => response.json())
-  .then((plan) => { PLACES = plan.places; EXPRESSIONS = Object.keys(plan.expressions); });
-const HUB = { i: 3.6, j: 3.6 }; // the middle of the floor: the way from one place to another goes through it
+  .then((plan) => {
+    ({ places: PLACES, hub: HUB, near: NEAR, speed: SPEED } = plan);
+    EXPRESSIONS = Object.keys(plan.expressions);
+  });
 const SITTING = new Set(["read", "doze", "write", "research"]);
 
 const roomSvg = (tag, attrs = {}, html = "") => {
@@ -96,8 +101,10 @@ const CREATURE = `
 </g></g>
 <text class="zzz" x="12" y="-56" font-size="13" fill="#5F5E5A" visibility="hidden">z z</text>`;
 
-let roomEl = null, roomParts = null, roomFrame = 0, roomRunning = false, roomLast = 0;
-const ROOM_SPEED = 1.8; // tiles a second
+let roomEl = null, roomParts = null, roomFrame = 0, roomRunning = false;
+// In a Nova Sonic room the server decides where the creature is, the same for everyone (character.py, Body), and
+// this page only draws it (roomState). Elsewhere (GPT-Live, the first pipeline) the page decides by itself.
+let roomFollowing = false;
 // The creature: where it stands (in tiles), which way it faces, what it is doing, and what it means to do.
 const creature = {
   i: 0, j: 0, sx: 1, back: false, pose: "read", here: "sofa", // put on the sofa by roomStart
@@ -142,14 +149,29 @@ function roomMount() {
 
 const roomSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Off to a place, by way of the middle of the room. Resolves true on arrival, false if something else came up first.
-function roomGo(place) {
+// The way from where it stands to a place, by the middle of the room unless the place is close (as character.route).
+function roomRoute(start, place) {
+  const target = PLACES[place];
+  const near = Math.hypot(target.i - start.i, target.j - start.j) < NEAR;
+  return [{ i: start.i, j: start.j }, ...(near ? [] : [HUB]), { i: target.i, j: target.j }];
+}
+
+// Where one is, `walked` tiles along the way, which way one is heading, and whether that is the end.
+function roomAlong(points, walked) {
+  for (let k = 1; k < points.length; k++) {
+    const a = points[k - 1], b = points[k], di = b.i - a.i, dj = b.j - a.j, length = Math.hypot(di, dj);
+    if (walked < length) return { i: a.i + di * walked / length, j: a.j + dj * walked / length, di, dj, done: false };
+    walked -= length;
+  }
+  return { ...points.at(-1), di: 0, dj: 0, done: true };
+}
+
+// Off to a place, set off `elapsed` seconds ago. Resolves true on arrival, false if something else came up first.
+function roomGo(place, elapsed = 0) {
   const c = creature;
   c.route?.done(false);
-  const target = PLACES[place];
-  const near = Math.hypot(target.i - c.i, target.j - c.j) < 1.2;
   return new Promise((done) => {
-    c.route = { points: near ? [target] : [HUB, target], place, done, plan: c.plan };
+    c.route = { points: roomRoute(c, place), began: performance.now() - elapsed * 1000, place, done, plan: c.plan };
     c.pose = "walk";
   });
 }
@@ -165,7 +187,7 @@ function roomSettle(place, act) {
 async function roomLife() {
   while (roomRunning) {
     const c = creature;
-    if (c.mode !== "life") { await roomSleep(300); continue; }
+    if (c.mode !== "life" || roomFollowing) { await roomSleep(300); continue; }
     const places = Object.keys(PLACES).filter((k) => k !== c.here && Object.keys(PLACES[k].acts).length);
     const place = places[Math.floor(Math.random() * places.length)], plan = c.plan;
     if (!(await roomGo(place)) || plan !== c.plan) continue;
@@ -190,37 +212,30 @@ function roomTick(t) {
   const c = creature, P = roomParts;
   if (!P) return;
   const now = performance.now();
-  const step = Math.min(0.1, (t - (roomLast || t)) / 1000) * ROOM_SPEED; // by the clock, not the frame: displays differ
-  roomLast = t;
-  // Walking.
+  // Walking: where it is by the clock, from where and when it set off (not by the frame: displays differ).
   if (c.route) {
     if (c.route.plan !== c.plan) {
       c.route.done(false);
       c.route = null;
     } else {
-      const q = c.route.points[0], di = q.i - c.i, dj = q.j - c.j, d = Math.hypot(di, dj);
-      if (d <= step) {
-        c.i = q.i;
-        c.j = q.j;
-        c.route.points.shift();
-        if (!c.route.points.length) {
-          const { done, place } = c.route;
-          c.route = null;
-          c.here = place;
-          c.pose = "stand";
-          done(true);
-        }
+      const at = roomAlong(c.route.points, (now - c.route.began) / 1000 * SPEED);
+      c.i = at.i;
+      c.j = at.j;
+      if (at.done) {
+        const { done, place } = c.route;
+        c.route = null;
+        c.here = place;
+        c.pose = "stand";
+        done(true);
       } else {
-        c.i += di / d * step;
-        c.j += dj / d * step;
         c.here = null;
-        if (Math.abs(di - dj) > 0.01) c.sx = di - dj > 0 ? 1 : -1;
-        c.back = di + dj < -0.01;
+        if (Math.abs(at.di - at.dj) > 0.01) c.sx = at.di - at.dj > 0 ? 1 : -1;
+        c.back = at.di + at.dj < -0.01;
       }
     }
   }
   // Back to its own life once the talk has been quiet a while (not while opus still has a question).
-  if (c.mode !== "life" && !c.thinking && now - c.lastTalk > 15000 && now > c.talkUntil) {
+  if (!roomFollowing && c.mode !== "life" && !c.thinking && now - c.lastTalk > 15000 && now > c.talkUntil) {
     c.plan++;
     c.mode = "life";
     c.pose = "stand";
@@ -285,7 +300,6 @@ async function roomStart() {
   roomParts.say.classList.remove("shown");
   roomParts.hear.classList.remove("shown");
   roomRunning = true;
-  roomLast = 0;
   roomFrame = requestAnimationFrame(roomTick);
   setTimeout(roomLife, 4000);
 }
@@ -293,6 +307,7 @@ async function roomStart() {
 function roomStop() {
   roomStarts++;
   roomRunning = false;
+  roomFollowing = false;
   creature.plan++;
   cancelAnimationFrame(roomFrame);
 }
@@ -316,7 +331,7 @@ function roomSaid(turn, text, { opus = false } = {}) {
   c.talkUntil = Math.max(c.talkUntil, now) + Math.max(0, added) * 130;
   P.sayHide = c.talkUntil + 3500;
   // Words to wait by, while opus still has the question, are said from the desk; the answer, at the front.
-  if (!c.thinking && c.mode !== "away") roomComeForward();
+  if (!roomFollowing && !c.thinking && c.mode !== "away") roomComeForward();
 }
 
 function roomHeard(turn, text, name) {
@@ -327,7 +342,7 @@ function roomHeard(turn, text, name) {
   P.hearHide = performance.now() + 3500;
   c.lastTalk = performance.now();
   // Something is said: it stops what it is doing and turns to us, where it is.
-  if (c.mode === "life" || c.mode === "away") {
+  if (!roomFollowing && (c.mode === "life" || c.mode === "away")) {
     c.plan++;
     c.mode = "talk";
     c.route?.done(false);
@@ -346,7 +361,7 @@ function roomHush() {
 
 async function roomThinking(on) {
   const c = creature;
-  if (!roomRunning || on === c.thinking) return;
+  if (!roomRunning || roomFollowing || on === c.thinking) return;
   c.thinking = on;
   if (!on) { c.lastTalk = performance.now(); return; } // stays at the desk until the answer is said
   c.plan++;
@@ -374,4 +389,33 @@ async function roomEvent(event) {
   } else if (event.do && c.here && event.do in PLACES[c.here].acts) {
     roomSettle(c.here, event.do);
   }
+}
+
+// From now on the server says where the creature is (a Nova Sonic room).
+function roomFollow(on) {
+  roomFollowing = on;
+}
+
+// Where the creature is, as the server has it: walking from `from` to `to`, set off `elapsed` seconds ago, to do
+// `act` there; or (no `to`) standing at `from` doing `act`. Every page in the room is told the same.
+async function roomState(event) {
+  if (!roomRunning) return;
+  const c = creature;
+  c.plan++;
+  c.route?.done(false);
+  c.route = null;
+  c.mode = event.mode;
+  c.thinking = event.mode === "think";
+  c.expression = EXPRESSIONS.includes(event.expression) ? event.expression : "neutral";
+  c.expressionUntil = performance.now() + (event.expression_left ?? 0) * 1000;
+  c.i = event.from.i;
+  c.j = event.from.j;
+  if (!(event.to in PLACES)) {
+    c.here = null;
+    c.pose = event.act;
+    if (event.act === "listen") c.back = false;
+    return;
+  }
+  const plan = c.plan;
+  if ((await roomGo(event.to, event.elapsed)) && plan === c.plan) roomSettle(event.to, event.act);
 }

@@ -195,7 +195,7 @@ function liveEvent(event) {
   if (event.type === "room.history") return liveHistory(event);
   if (event.type === "session.input_transcript.other") return liveHeard(event);
   if (event.type === "activity") return liveActivity(event);
-  if (event.type === "character") return roomEvent(event); // what the creature in the room is to do (room.js)
+  if (event.type === "character.state") return roomState(event); // where the creature is, the same for everyone (room.js)
   if (event.type === "session.input_transcript.delta") liveSaid("user", event);
   else if (event.type === "session.output_transcript.delta") liveSaid("assistant", event);
   else if (event.type === "opus") liveOpus = true; // the next words come from what opus found
@@ -255,6 +255,7 @@ async function startLiveSocket() {
   // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
   // phrase at once, and says when what is waiting should be thrown away.
   const steady = engine === "gpt-live";
+  roomFollow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike (room.js)
   // Nova Sonic: the page's room (app.js), written into the address so that it can be passed on.
   if (!steady && new URLSearchParams(location.search).get("room") !== room) {
     const params = new URLSearchParams(location.search);

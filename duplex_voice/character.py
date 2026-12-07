@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import time
 from pathlib import Path
 
@@ -154,3 +155,142 @@ class Director:
                 recent, self.next = self.next, None
         finally:
             self.busy = False
+
+
+HUB, NEAR, SPEED = PLAN["hub"], PLAN["near"], PLAN["speed"]
+SITTING = {"read", "doze", "write", "research"}
+QUIET = 15.0  # seconds of quiet after which it goes back to its own life
+
+
+def route(start: dict, place: str) -> list[dict]:
+    """The way from where it stands to a place: by the middle of the room, unless the place is close (as web/room.js)."""
+    target = PLACES[place]
+    near = ((target["i"] - start["i"]) ** 2 + (target["j"] - start["j"]) ** 2) ** 0.5 < NEAR
+    return [{"i": start["i"], "j": start["j"]}] + ([] if near else [HUB]) + [{"i": target["i"], "j": target["j"]}]
+
+
+def along(points: list[dict], walked: float) -> tuple[dict, bool]:
+    """Where one is, ``walked`` tiles along ``points``, and whether that is the end."""
+    for a, b in zip(points, points[1:]):
+        length = ((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5
+        if walked < length:
+            k = walked / length
+            return {"i": a["i"] + (b["i"] - a["i"]) * k, "j": a["j"] + (b["j"] - a["j"]) * k}, False
+        walked -= length
+    return dict(points[-1]), True
+
+
+class Body:
+    """The creature as everyone in a room sees it: where it is and what it does, decided here and told to every page.
+
+    A walk is told as where it began, where it goes and how long ago it began: the pages work out the rest by the
+    same rules (route, SPEED), so the creature is in the same place on all of them, and a page that comes in late is
+    told the same. What moves it: its own life when nobody talks; a person speaking (it turns to us), the voice
+    speaking (to the front), a question with opus (to the desk); and what the voice's words or the voice itself ask
+    for (``move``).
+    """
+
+    def __init__(self, send) -> None:
+        self.send = send
+        sofa = PLACES["sofa"]
+        self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
+        self.place: str | None = None  # where it is going (or is): None, standing where it stopped
+        self.began = time.monotonic()
+        self.act, self.mode = "read", "life"  # life, talk, think, away: as web/room.js
+        self.expression, self.expression_until = "neutral", 0.0
+        self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
+
+    # Where it is now, and the state as the pages are told it.
+    def _here(self) -> tuple[dict, bool]:
+        if self.place is None:
+            return dict(self.start), True
+        return along(route(self.start, self.place), (time.monotonic() - self.began) * SPEED)
+
+    def arrived(self) -> bool:
+        return self._here()[1]
+
+    def state(self) -> dict:
+        now = time.monotonic()
+        return {
+            "type": "character.state", "from": self.start, "to": self.place, "elapsed": round(now - self.began, 3),
+            "act": self.act, "mode": self.mode,
+            "expression": self.expression if now < self.expression_until else "neutral",
+            "expression_left": round(max(0.0, self.expression_until - now), 2),
+        }
+
+    async def _tell(self) -> None:
+        await self.send(self.state())
+
+    async def _go(self, place: str, act: str, mode: str) -> None:
+        here, _ = self._here()
+        self.start, self.place, self.began, self.act, self.mode = here, place, time.monotonic(), act, mode
+        await self._tell()
+
+    async def _stop(self, act: str, mode: str) -> None:
+        here, _ = self._here()
+        self.start, self.place, self.began, self.act, self.mode = here, None, time.monotonic(), act, mode
+        await self._tell()
+
+    def _at(self, place: str) -> bool:
+        return self.place == place
+
+    async def live(self) -> None:
+        """Its own life, while the room lasts: a place, something to do there, a while, and again; and back to
+        that once the talk has been quiet a while."""
+        next_at = time.monotonic() + 4
+        while True:
+            await asyncio.sleep(0.5)
+            now = time.monotonic()
+            if self.mode != "life" and not self.thinking and now - self.last_talk > QUIET and now > self.talk_until:
+                await self._stop("stand", "life")
+                next_at = now + 1
+            if self.mode != "life" or now < next_at or not self.arrived():
+                continue
+            places = [k for k, p in PLACES.items() if p["acts"] and not (self._at(k) and self.arrived())]
+            place = random.choice(places)
+            acts = [a for a in PLACES[place]["acts"] if a != "research"]
+            await self._go(place, random.choice(acts), "life")
+            walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there
+            next_at = now + 3 * walk + 5 + random.random() * 6
+
+    # What goes on in the conversation.
+    async def heard(self) -> None:
+        """A person speaks: it stops what it is doing and turns to us, where it is."""
+        self.last_talk = time.monotonic()
+        if self.mode in ("life", "away"):
+            await self._stop("listen", "talk")
+
+    async def said(self, text: str) -> None:
+        """The voice speaks: to the front (unless a question is still with opus, or it has gone to do something)."""
+        now = time.monotonic()
+        self.last_talk = now
+        self.talk_until = max(self.talk_until, now) + len(text) * 0.13
+        if self.thinking or self.mode == "away":
+            return
+        if self.mode == "talk" and self._at("front"):
+            return
+        await self._go("front", "face", "talk")
+
+    async def asking(self, on: bool) -> None:
+        """A question is with opus: to the desk, until the answer is said."""
+        if on == self.thinking:
+            return
+        self.thinking = on
+        self.last_talk = time.monotonic()
+        if on:
+            await self._go("desk", "research", "think")
+
+    async def move(self, event: dict) -> None:
+        """What the voice's words, or the voice itself, ask for (``event``)."""
+        if event.get("expression"):
+            self.expression, self.expression_until = event["expression"], time.monotonic() + 4
+        place = event.get("go")
+        if place:
+            acts = list(PLACES[place]["acts"])
+            act = event.get("do") if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
+            self.last_talk = time.monotonic()
+            await self._go(place, act, "talk" if place == "front" else "away")
+        else:
+            if event.get("do") and self.place and self.arrived() and event["do"] in PLACES[self.place]["acts"]:
+                self.act = event["do"]
+            await self._tell()

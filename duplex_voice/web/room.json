@@ -7,6 +7,9 @@
     "desk": { "name": "机", "i": 6, "j": 1.55, "look": { "sx": 1, "back": true }, "acts": { "write": "書きものをする", "research": "調べものをする" } },
     "front": { "name": "手前（話し相手のすぐ前）", "i": 5.6, "j": 6.4, "look": { "sx": 1, "back": false }, "acts": {} }
   },
+  "hub": { "i": 3.6, "j": 3.6 },
+  "near": 1.2,
+  "speed": 1.8,
   "expressions": {
     "neutral": "ふつう",
     "happy": "うれしい",
