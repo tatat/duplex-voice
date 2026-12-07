@@ -77,7 +77,7 @@ uv sync
 
 http://127.0.0.1:8787 を開く。
 
-- AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える資格情報。AWS CLI があればその設定を使う。
+- AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える資格情報。`--aws-profile`（なければ `AWS_PROFILE` や既定）のプロファイルを botocore が読む（`aws login`、SSO なども）。
 - Claude：既定は Anthropic の API（`ant auth login` か `ANTHROPIC_API_KEY`）。`--claude bedrock` で Bedrock 経由になる。
 - `--live` は OpenAI のキーが要る（`OPENAI_API_KEY` か、macOS のキーチェーン項目 `duplex-voice-openai`）。
 - フラグの一覧は `python -m duplex_voice --help`。

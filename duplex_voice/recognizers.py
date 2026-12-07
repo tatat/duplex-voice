@@ -15,6 +15,7 @@ import asyncio
 import time
 
 import numpy as np
+from amazon_transcribe.client import TranscribeStreamingClient
 # Here, not where it is first used: that is in the middle of a conversation, and the import takes a second or more
 # (several on a container just started), in which the event loop is held and nobody's microphone is passed on.
 from scipy.signal import resample_poly
@@ -40,7 +41,7 @@ class WhisperSession:
 
 
 def aws_credentials(profile: str | None):
-    """What the AWS CLI would use: it knows more kinds of sign-in than the streaming library."""
+    """What botocore finds for the profile: it knows more kinds of sign-in than the streaming library."""
     from amazon_transcribe.auth import StaticCredentialResolver
 
     from .aws import exported as export
@@ -107,8 +108,6 @@ class TranscribeSession:
             await asyncio.sleep(0.02)
 
     async def _run(self) -> None:
-        from amazon_transcribe.client import TranscribeStreamingClient
-
         try:
             credentials = await asyncio.get_running_loop().run_in_executor(None, aws_credentials, self.profile)
             client = TranscribeStreamingClient(region=self.region, credential_resolver=credentials)

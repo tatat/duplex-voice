@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
-import subprocess
 import time
 from pathlib import Path
 
@@ -23,6 +21,7 @@ from amazon_transcribe.auth import StaticCredentialResolver
 from amazon_transcribe.client import TranscribeStreamingClient
 from scipy.signal import resample_poly
 
+from duplex_voice import aws
 from duplex_voice.asr import Transcriber
 
 RATE = 16_000
@@ -79,12 +78,8 @@ async def transcribe(client: TranscribeStreamingClient, audio: np.ndarray, langu
 
 
 def credentials() -> StaticCredentialResolver:
-    """Whatever the AWS CLI would use (AWS_PROFILE included): it knows more sign-in kinds than the library."""
-    exported = json.loads(
-        subprocess.run(
-            ["aws", "configure", "export-credentials", "--format", "process"], check=True, capture_output=True
-        ).stdout
-    )
+    """What botocore finds (AWS_PROFILE included): it knows more sign-in kinds than the library."""
+    exported = aws.exported()
     return StaticCredentialResolver(
         exported["AccessKeyId"], exported["SecretAccessKey"], exported.get("SessionToken")
     )

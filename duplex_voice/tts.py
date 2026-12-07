@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import time
-from datetime import datetime
 from urllib.parse import quote, urlencode
 
 import aiohttp
@@ -28,7 +26,6 @@ class Voicevox:
         self._pieces: bool | None = None if segment else False  # whether the engine can (0.26 on); None: not yet known
         self.region = self.url.split(".lambda-url.")[1].split(".")[0] if ".lambda-url." in self.url else None
         self._http: aiohttp.ClientSession | None = None
-        self._credentials, self._renew = None, 0.0
 
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -38,21 +35,15 @@ class Voicevox:
     def _sign(self, method: str, url: str, body: bytes | None, headers: dict) -> dict:
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
-        from botocore.credentials import Credentials
 
         from . import aws
 
-        # By the wall clock, and before the credentials themselves run out. Not time.monotonic(): a Runtime
-        # container may be started ahead and paused, and that clock does not move while it waits, so what was
-        # fetched at start would be used long after it had expired.
-        if self._credentials is None or time.time() > self._renew:
-            found = aws.exported(self.profile)
-            self._credentials = Credentials(found["AccessKeyId"], found["SecretAccessKey"], found.get("SessionToken"))
-            self._renew = time.time() + 300
-            if found.get("Expiration"):
-                self._renew = min(self._renew, datetime.fromisoformat(found["Expiration"]).timestamp() - 120)
+        # botocore's own, which it renews by the wall clock before they run out. Not a copy kept here by
+        # time.monotonic(): a Runtime container may be started ahead and paused, and that clock does not move
+        # while it waits, so what was fetched at start was used long after it had expired.
+        credentials = aws.session(self.profile).get_credentials().get_frozen_credentials()
         request = AWSRequest(method=method, url=url, data=body, headers=headers)
-        SigV4Auth(self._credentials, "lambda", self.region).add_auth(request)
+        SigV4Auth(credentials, "lambda", self.region).add_auth(request)
         return dict(request.headers)
 
     async def _call(self, method: str, path: str, params: dict | None = None, body: bytes | None = None) -> bytes:
@@ -141,27 +132,19 @@ class Polly:
 
     def __init__(self, region: str, profile: str | None, speed: float = 1.1, language: str = "ja-JP"):
         self.region, self.profile, self.speed, self.language = region, profile, speed, language
-        self._client, self._expires = None, None
+        self._client = None
         self._voices: list[dict] | None = None
         self._slots = None  # Polly refuses more than a few neural requests at once
 
     def _polly(self):
-        """A client on what the AWS CLI would sign with, asked again shortly before that runs out."""
-        import subprocess
-        from datetime import datetime, timedelta, timezone
-
-        import boto3
+        """A client on the profile's session, which renews what it signs with by itself."""
         from botocore.config import Config
 
-        now = datetime.now(timezone.utc)
-        if self._client is None or (self._expires and now > self._expires - timedelta(minutes=5)):
-            from .aws import exported as export
+        from . import aws
 
-            exported = export(self.profile)
-            self._expires = datetime.fromisoformat(exported["Expiration"]) if exported.get("Expiration") else None
-            self._client = boto3.client(
-                "polly", region_name=self.region, config=Config(retries={"max_attempts": 8, "mode": "standard"}), aws_access_key_id=exported["AccessKeyId"],
-                aws_secret_access_key=exported["SecretAccessKey"], aws_session_token=exported.get("SessionToken"),
+        if self._client is None:
+            self._client = aws.session(self.profile).client(
+                "polly", region_name=self.region, config=Config(retries={"max_attempts": 8, "mode": "standard"}),
             )
         return self._client
 

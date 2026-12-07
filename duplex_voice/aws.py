@@ -1,40 +1,40 @@
-"""Who this process is to AWS.
+"""Who this process is to AWS: what botocore finds for the profile, as the AWS CLI would.
 
-On a person's machine: what the AWS CLI would sign with, since it knows more kinds
-of sign-in than the libraries do. Where there is no CLI (a container on AWS): the
-role the container was given, as botocore finds it.
+On a person's machine that is the profile (``aws login``, SSO, keys, ``credential_process``);
+in a container on AWS, the role the container was given. botocore renews what it holds by itself.
 """
 
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
+import threading
 from datetime import datetime
+
+import boto3
+
+_sessions: dict[str | None, boto3.Session] = {}
+_lock = threading.Lock()  # asked from the event loop's executor threads, several at once
+
+
+def session(profile: str | None = None) -> boto3.Session:
+    """One for each profile, kept: what it holds is renewed when it runs out."""
+    with _lock:
+        if profile not in _sessions:
+            _sessions[profile] = boto3.Session(profile_name=profile)
+        return _sessions[profile]
 
 
 def exported(profile: str | None = None) -> dict:
-    """``AccessKeyId``, ``SecretAccessKey``, and ``SessionToken`` and ``Expiration`` (ISO 8601) where there are any."""
-    if shutil.which("aws"):
-        command = ["aws", "configure", "export-credentials", "--format", "process"] + (["--profile", profile] if profile else [])
-        return json.loads(subprocess.run(command, check=True, capture_output=True).stdout)
-    global _session
-    import boto3
-
-    if _session is None:  # kept: it renews what it holds by itself
-        _session = boto3.Session(profile_name=profile)
-    found = _session.get_credentials()
+    """``AccessKeyId``, ``SecretAccessKey``, and ``SessionToken`` and ``Expiration`` (ISO 8601) where there are any:
+    for the libraries that are not built on botocore."""
+    found = session(profile).get_credentials()
     if found is None:
-        raise RuntimeError("no AWS credentials: neither the AWS CLI nor a role for this container")
+        raise RuntimeError("no AWS credentials: neither a profile nor a role for this container")
     frozen = found.get_frozen_credentials()
     expires = getattr(found, "_expiry_time", None)
     return {
         "AccessKeyId": frozen.access_key, "SecretAccessKey": frozen.secret_key, "SessionToken": frozen.token,
         "Expiration": expires.isoformat() if expires else None,
     }
-
-
-_session = None
 
 
 class Resolver:
