@@ -5,14 +5,16 @@ With ``--remote ARN`` the app itself runs as an Amazon Bedrock AgentCore Runtime
 cannot sign a request as an AWS identity, so this server does: it serves the page,
 and relays the page's WebSocket and its one question (which voices?) to the Runtime.
 
-All conversations of one run of this server share one Runtime session, that is, one
-container: it is started by the first of them, and stays warm between them.
+A room (``?room=`` on the page's socket) is one Runtime session, that is, one container:
+everyone in it talks to the same conversation, and rooms do not share one. The question of
+voices goes to a session of its own, which is started by the first page and stays warm.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from urllib.parse import quote
@@ -27,7 +29,13 @@ SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
 _session = f"duplex-voice-{uuid.uuid4()}"  # 33 characters at least
 
 
-def _signed(arn: str, region: str, profile: str | None) -> tuple[str, dict]:
+def _room_session(room: str) -> str:
+    """The Runtime session of a room: the same for everyone in it, and 33 characters at least."""
+    session = f"duplex-voice-room-{room}" if room else _session
+    return session + "-" * max(0, 33 - len(session))
+
+
+def _signed(arn: str, region: str, profile: str | None, session: str) -> tuple[str, dict]:
     """The Runtime's WebSocket address, and the headers that prove who asks."""
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
@@ -36,7 +44,7 @@ def _signed(arn: str, region: str, profile: str | None) -> tuple[str, dict]:
     found = aws.exported(profile)
     host = f"bedrock-agentcore.{region}.amazonaws.com"
     path = f"/runtimes/{quote(arn, safe='')}/ws"
-    request = AWSRequest(method="GET", url=f"https://{host}{path}", headers={"host": host, SESSION_HEADER: _session})
+    request = AWSRequest(method="GET", url=f"https://{host}{path}", headers={"host": host, SESSION_HEADER: session})
     SigV4Auth(Credentials(found["AccessKeyId"], found["SecretAccessKey"], found.get("SessionToken")), "bedrock-agentcore", region).add_auth(request)
     return f"wss://{host}{path}", dict(request.headers)
 
@@ -72,7 +80,9 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
     began = time.monotonic()
-    url, headers = await asyncio.get_running_loop().run_in_executor(None, _signed, args.remote, args.aws_region, args.aws_profile)
+    room = re.sub(r"[^A-Za-z0-9_-]", "", request.query.get("room", ""))[:64]
+    session = _room_session(room)
+    url, headers = await asyncio.get_running_loop().run_in_executor(None, _signed, args.remote, args.aws_region, args.aws_profile, session)
     async with aiohttp.ClientSession() as http:
         try:
             # The address exactly as it was signed: left to itself, the library would write the ARN's colons back.
@@ -81,7 +91,7 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
             print(f"remote: the Runtime refused the connection: {error.status} {error.message}", flush=True)
             await ws.send_json({"type": "error", "error": {"message": f"Runtime につなげません（{error.status}）"}})
             return ws
-        print(f"remote: connected to the Runtime in {time.monotonic() - began:.2f} s", flush=True)
+        print(f"remote: connected to the Runtime in {time.monotonic() - began:.2f} s{f'  room {room}' if room else ''}", flush=True)
 
         async def pass_on(source, sink) -> None:
             async for message in source:

@@ -63,6 +63,7 @@ flowchart LR
 - **VOICEVOX** が Sonic の書いた文を読む。0.26 以降のエンジンなら、できた分から少しずつ受け取って流す（`--tts-segment`）。
 - **Amazon Transcribe** が並行で聞く（`--sonic-transcribe`）。Sonic と聞き取りが食い違うときは両方を Opus に渡す。
 - **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を聞いたときだけ、その発言の頭から Sonic に聞かせる。話が終わったら Sonic が自分で下がる。ページのチェックで途中から切り替えられる。
+- **部屋**：同じアドレス（`?room=…`）を開いた人は同じ会話に入る。Sonic が聞くのは一度に一人（会議モードなら名前を呼んだ人）。Transcribe は一人ずつ聞き、記録に名前を付ける。詳しくは [docs/rooms.md](docs/rooms.md)。
 - Sonic の接続は 8 分が上限なので、6 分半で切れ目を待って新しい接続に履歴を引き継ぐ。履歴が長くなったら Claude Haiku が要約する。
 
 ## 手元で動かす
@@ -135,7 +136,7 @@ http://127.0.0.1:8792 を開く。消すときは `terraform destroy`。
 - 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。
 - Sonic は相手の声で話を止める。止めるのを弱める設定はないので、`--sonic-asides over` では届いている分を最後まで流す。
 - 実運用（Cognito のトークンでブラウザーから Runtime に直接つなぐ形）はまだ試していない。案は [docs/cognito.md](docs/cognito.md)。
-- 同時にいくつもの会話や、1 つの会話に何人も入る形は、まだ作っていない。案は [docs/rooms.md](docs/rooms.md)。
+- 部屋（1 つの会話に何人も）は手元でしか試していない。AWS で同じ Runtime のセッションに何人も同時につなげるかは未確認（[docs/rooms.md](docs/rooms.md)）。
 
 ## ファイル
 
