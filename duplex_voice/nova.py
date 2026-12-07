@@ -60,7 +60,11 @@ _INSTRUCTIONS = """{persona}
 - {pace}
 - 知識、計算、調べもの、考える必要のある質問は、自分で答えずに ask_expert で裏の係に聞く。雑談や相づちは自分で返す。
 - 裏の係に聞くときは、何も言わずに、すぐ ask_expert を呼ぶ。呼ぶと、あなたの声で「ちょっと待ってね」という一言が相手に自動で流れるので、自分では言わない。
-- ask_expert の答えが届くまで数秒かかる。そのあいだの相手の「はい」「うん」は、待ってねへの返事。聞き返さずに、もう少し待ってほしいと、自分の口調でひとことだけ言う。別の話をされたら、ふつうに返す。自分で答えを作らない。
+- ask_expert の答えが届くまで数秒かかる。そのあいだも会話は続いている。相手の言葉の種類で返し方を変える。
+  - 「はい」「うん」「まだ？」のような、待ってねへの返事や催促だけのとき: もう少し待ってほしいと、自分の口調でひとことだけ言う。
+  - 雑談、感想、別の話題のとき: 待ってとは言わずに、いつもどおり自分で返す。
+  - 別の、知識や考えのいる質問のとき: その質問のために、もう一度 ask_expert を呼ぶ。
+  - 自分で答えを作ってはいけないのは、いま裏の係に聞いている質問の答えだけ。
 - 話すのは相手に向けた言葉だけ。JSON、かっこ、記号の並びは決して口にしない。
 - 裏の係の答えが届いたら、言い足さずに、自分の口調で短く伝える。"""
 
@@ -681,8 +685,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 # Never the one said last: the same words twice running sound like a machine.
                 phrase, pcm = random.choice([clip for clip in clips if clip[0] != state.get("held")] or clips)
                 state["held"] = phrase
-                # Not kept in the transcript: a stream that is told "wait a moment" was said before an answer
-                # takes to saying it itself, and then asks nobody.
+                note("assistant", phrase + " ")
                 print(f"  {(now() - state['heard']) / 1000:5.2f} s  [clip] {phrase}", flush=True)
                 await room.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": now()})
                 await play(pcm if tts else _paced(pcm, args.speed))
@@ -871,12 +874,11 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     print(f"  (not said: {text[:60]}…)", flush=True)
                 elif role == "ASSISTANT" and stage == "SPECULATIVE":
                     # What is about to be said; the same text comes again as FINAL once it has been.
-                    if not (state["asking"] and not state["opus"]):  # words to wait by are not kept either
-                        said = note("assistant", text + " ")
-                        if state["opus"]:  # what was asked of the expert for it, and answered
-                            said.setdefault("asked", []).append(state["opus"])
-                        if director:
-                            director.said(turns)
+                    said = note("assistant", text + " ")
+                    if state["opus"]:  # what was asked of the expert for it, and answered
+                        said.setdefault("asked", []).append(state["opus"])
+                    if director:
+                        director.said(turns)
                     await avatar.said(text)
                     gate["answered"] = True
                     state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
