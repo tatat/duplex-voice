@@ -139,6 +139,7 @@ class Room:
         self.task: asyncio.Future | None = None
         self.many = False  # whether more than one has ever been in it: then who said what is kept
         self.count = 0
+        self.floor: str | None = None  # whose microphone the model hears, by name
 
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
         for one in list(self.members if to is None else to):
@@ -160,18 +161,52 @@ class Room:
 _ROOMS: dict[str, Room] = {}
 
 
+def room_now(key: str) -> dict:
+    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None}``."""
+    room = _ROOMS.get(key)
+    if room is None or room.task is None or room.task.done():
+        return {"members": [], "floor": None}
+    return {"members": [p.name for p in room.members], "floor": room.floor}
+
+
+def room_key(asked: str) -> str:
+    """A room's name as a page may give it: letters, digits, - and _, 64 at most."""
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(asked or ""))[:64]
+
+
+def _signed_in(request: web.Request) -> str:
+    """Who signed in, as the token says; "" when there is none.
+
+    Only the Runtime behind the JWT authorizer passes the token on (cognito.tf allows ``Authorization`` through), and
+    only after it has checked the token's signature, the issuer and the client: no one reaches the container but
+    through it. So the claims are read here, not checked again."""
+    kind, _, token = request.headers.get("Authorization", "").partition(" ")
+    if kind.lower() != "bearer" or token.count(".") != 2:
+        return ""
+    payload = token.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except ValueError:
+        return ""
+    return str(claims.get("username") or claims.get("cognito:username") or "").strip()
+
+
 async def _socket(request: web.Request) -> web.WebSocketResponse:
     """A page joins a room (``room`` in its first message or the address; a new one if it names none), and talks there until it goes."""
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
     asked = await ws.receive_json()
-    key = re.sub(r"[^A-Za-z0-9_-]", "", str(asked.get("room") or request.query.get("room") or ""))[:64] or uuid.uuid4().hex[:12]
+    key = room_key(asked.get("room") or request.query.get("room")) or uuid.uuid4().hex[:12]
     room = _ROOMS.get(key)
     if room is None or room.task is None or room.task.done():
         room = _ROOMS[key] = Room(key)
         room.task = asyncio.ensure_future(_conversation(room, asked, request.app["args"], request.app.get("tts")))
     room.count += 1
-    me = Participant(ws, str(asked.get("name") or "").strip()[:20] or f"参加者{room.count}")
+    # Who signed in, where the page came with a token; else what the page calls itself.
+    signed = _signed_in(request)
+    me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}")
+    if request.app["args"].runtime:
+        print(f"room {key}: {f'signed in as {me.name}' if signed else 'no token'}", flush=True)
     room.inbox.put_nowait((me, "join"))
     try:
         async for message in ws:
@@ -231,6 +266,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         if floor["p"] is p:
             return
         floor["p"] = p
+        room.floor = p.name if p else None
         if p:
             floor["was"], p.quiet = p, 0.0
             asides[0] = Asides(kept=args.sonic_asides == "keep")

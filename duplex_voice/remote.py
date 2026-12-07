@@ -37,7 +37,7 @@ def signed(arn: str, region: str, profile: str | None, session: str) -> tuple[st
 
 
 def ask(arn: str, region: str, profile: str | None, session: str, payload: dict) -> dict:
-    """What ``/invocations`` answers, as the page asks it (``{"op": "speakers"}``): the session's container wakes."""
+    """What ``/invocations`` answers, as the page asks it (``{"op": "speakers", "room": …}``): the session's container wakes."""
     client = aws.session(profile).client("bedrock-agentcore", region_name=region)
     answer = client.invoke_agent_runtime(
         agentRuntimeArn=arn, runtimeSessionId=session, payload=json.dumps(payload).encode(), contentType="application/json",

@@ -35,7 +35,7 @@ function directKeep(result) {
   return result.AccessToken;
 }
 
-// Who signed in, as the token says: the room's name for this page, unless one was given.
+// Who signed in, as the token says: the room calls this page by it (the container reads it from the token too).
 function directName(token) {
   try {
     return JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).username || "";
@@ -58,7 +58,8 @@ async function directToken(config) {
     }
   }
   const form = $("login");
-  form.hidden = false;
+  const was = document.body.dataset.screen; // where the page goes back to once signed in
+  showScreen("login");
   $("login-user").focus();
   return new Promise((resolve) => {
     form.onsubmit = async (event) => {
@@ -70,7 +71,7 @@ async function directToken(config) {
           AuthParameters: { USERNAME: $("login-user").value.trim(), PASSWORD: $("login-password").value },
         }));
         $("login-password").value = "";
-        form.hidden = true;
+        showScreen(was);
         resolve(token);
       } catch (error) {
         $("login-error").textContent = `ログインできません: ${error.message}`;
@@ -86,7 +87,6 @@ function directAddress(config, path) {
 // What api/speakers answers, asked of the room's own session: its container wakes while the page is looked at.
 async function directSpeakers(config, room) {
   const token = await directToken(config);
-  if (!$("name").value) $("name").value = directName(token);
   const response = await fetch(`https://${directAddress(config, "invocations")}?qualifier=DEFAULT`, {
     method: "POST",
     headers: {
@@ -94,10 +94,20 @@ async function directSpeakers(config, room) {
       "Content-Type": "application/json",
       "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": directSession(room),
     },
-    body: JSON.stringify({ op: "speakers" }),
+    body: JSON.stringify({ op: "speakers", room }),
   });
   if (!response.ok) throw new Error(`Runtime ${response.status}`);
-  return response.json();
+  return { ...(await response.json()), signed: directName(token) };
+}
+
+// Out: the refresh token is taken back at Cognito (as far as it can be), and the tab forgets what it kept.
+async function directLogout(config) {
+  const kept = JSON.parse(sessionStorage.cognito || "{}");
+  delete sessionStorage.cognito;
+  if (kept.refresh) {
+    await directCognito(config, "RevokeToken", { ClientId: config.client, Token: kept.refresh }).catch(() => {});
+  }
+  location.reload();
 }
 
 // The conversation's socket. A browser cannot set headers on one, so the token goes as a subprotocol.
