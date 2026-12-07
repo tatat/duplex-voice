@@ -13,7 +13,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import live, llm, nova, probe, remote, websearch
+from . import live, llm, nova, probe, websearch
 from .asr import DEFAULT_MODEL, Transcriber
 from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
@@ -288,8 +288,6 @@ def main() -> None:
     parser.add_argument("--claude-fast", metavar="MODEL", help="with --claude bedrock: the model that summarizes (default: %s)" % llm.BEDROCK_FAST)
     parser.add_argument("--runtime", action="store_true",
                         help="with --sonic: serve as Amazon Bedrock AgentCore Runtime asks of a container (0.0.0.0:8080, /ping, /invocations, /ws)")
-    parser.add_argument("--remote", metavar="ARN",
-                        help="only serve the page, and pass its conversation to the app running as this AgentCore Runtime (see deploy/)")
     parser.add_argument("--web-search", action="store_true",
                         help="with --live or --sonic: opus may search the web (Amazon Bedrock AgentCore, at --aws-region)")
     parser.add_argument("--pace", choices=tuple(live.PACES), default="normal",
@@ -301,18 +299,6 @@ def main() -> None:
 
     if args.sonic_gate and not args.sonic_transcribe:
         parser.error("--sonic-gate needs --sonic-transcribe: the names are heard by Transcribe")
-    if args.remote:
-        app = web.Application()
-        app["args"] = args
-
-        async def unkept(request: web.Request, response: web.StreamResponse) -> None:
-            response.headers.setdefault("Cache-Control", "no-cache")
-
-        app.on_response_prepare.append(unkept)
-        app.add_routes(remote.routes() + [web.get("/", _index)])
-        app.router.add_static("/", WEB)
-        print(f"the page for the Runtime {args.remote.rsplit('/', 1)[-1]} ({args.aws_region})\nlistening on http://{args.host}:{args.port}", flush=True)
-        return web.run_app(app, host=args.host, port=args.port, print=None)
     if args.runtime:
         if not args.sonic:
             parser.error("--runtime needs --sonic")

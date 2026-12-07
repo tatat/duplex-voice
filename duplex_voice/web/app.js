@@ -189,7 +189,12 @@ async function listMics() {
 }
 
 async function listSpeakers() {
-  const { speakers, default: fallback, engine: name, persona, gate } = await (await fetch(`api/speakers?room=${room}`)).json();
+  const direct = await directReady; // straight to the Runtime (direct.js), or this page's own server
+  $("toggle").disabled = Boolean(direct); // not before signing in: until then the page does not know whom it talks to
+  const { speakers, default: fallback, engine: name, persona, gate } = direct
+    ? await directSpeakers(direct, room)
+    : await (await fetch(`api/speakers?room=${room}`)).json();
+  $("toggle").disabled = false;
   // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
   $("gate-row").hidden = !gate;
   if (gate) {

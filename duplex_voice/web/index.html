@@ -18,6 +18,14 @@
     <button id="toggle" type="button">会話を始める</button>
   </header>
 
+  <form id="login" hidden>
+    <p>この会話に入るには、ログインしてください。</p>
+    <label>ユーザー名 <input id="login-user" autocomplete="username" required></label>
+    <label>パスワード <input id="login-password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">ログイン</button>
+    <p id="login-error" role="alert"></p>
+  </form>
+
   <p id="room" hidden></p>
 
   <section id="log" aria-live="polite">
@@ -48,6 +56,7 @@
     <p class="note">設定は次に会話を始めたときから反映されます。</p>
   </details>
 </main>
+<script src="direct.js"></script>
 <script src="app.js"></script>
 <script src="live.js"></script>
 </body>

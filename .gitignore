@@ -3,3 +3,4 @@ __pycache__/
 recordings/
 *.egg-info/
 .DS_Store
+build/

@@ -1,5 +1,5 @@
 # duplex-voice on Amazon Bedrock AgentCore Runtime: one container (VOICEVOX and the server),
-# called over a WebSocket signed with the caller's AWS identity.
+# called over a WebSocket signed with the caller's AWS identity (scripts). People come in through cognito.tf's.
 #
 #   terraform apply -target=aws_ecr_repository.app      # 1. where the image goes
 #   ../push.sh TAG                                      # 2. build and push it
