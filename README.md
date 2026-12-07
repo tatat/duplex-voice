@@ -86,11 +86,12 @@ http://127.0.0.1:8787 を開く。
 
 ```mermaid
 flowchart LR
-    Browser["ブラウザー<br/>build/page を静的に配る"] -- "ログイン" --> Cognito["Cognito<br/>ユーザープール"]
+    Browser["ブラウザー<br/>build/page を静的に配る"] -- "ログイン" --> Cognito
     Browser -- "トークン付き WebSocket<br/>と /invocations" --> FrontJWT
     Script["スクリプト<br/>room_client.py"] -- "SigV4 署名付き" --> FrontIAM
 
     subgraph AWS["AWS"]
+        Cognito["Cognito<br/>ユーザープール"]
         subgraph RuntimeJWT["AgentCore Runtime（JWT 認証）：人が使う入口"]
             FrontJWT["入口<br/>トークンを確かめ、<br/>セッションで振り分ける"] --> AppJWT["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
         end
@@ -107,6 +108,7 @@ flowchart LR
         ECR["ECR"]
     end
 
+    FrontJWT -. "鍵で署名を確かめる" .-> Cognito
     AppJWT --> Services
     AppIAM --> Services
     ECR -. "同じイメージ (Dockerfile.slim)" .-> RuntimeJWT
