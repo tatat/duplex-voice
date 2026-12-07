@@ -110,6 +110,8 @@ async def main() -> None:
                     log(page.name, f"members {event['members']}  floor {event['floor']}  many {event['many']}")
                 elif kind == "room.history":
                     log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
+                elif kind == "character.state":
+                    log(page.name, f"creature        {event['from']} -> {event['to']}  {event.get('act')}  {event.get('mode')}  {event.get('expression')}")
                 elif kind in ("activity", "error", "session.closed", "clear", "opus"):
                     log(page.name, f"{kind} {event.get('text') or event.get('error') or event.get('usage') or ''}")
 
