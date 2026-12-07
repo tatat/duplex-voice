@@ -22,8 +22,42 @@ from .tts import Polly, Voicevox
 WEB = Path(__file__).parent / "web"
 
 
+async def _watchdog() -> None:
+    """Says when something held the event loop, and what: while it is held, no microphone is passed on and no voice goes out.
+
+    The loop beats here; a thread beside it, which a held loop does not stop, looks at what the loop's thread
+    is doing when a beat is late, and says where.
+    """
+    import sys
+    import threading
+    import traceback
+
+    loop_thread, beat = threading.get_ident(), [time.monotonic()]
+
+    def look() -> None:
+        told = 0.0
+        while True:
+            time.sleep(0.1)
+            late = time.monotonic() - beat[0]
+            if late > 0.5 and beat[0] != told:
+                told = beat[0]
+                frame = sys._current_frames().get(loop_thread)
+                where = " <- ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_stack(frame)[-6:]))
+                print(f"  (the event loop is held, {late:.1f} s so far, at {where})", flush=True)
+
+    threading.Thread(target=look, daemon=True, name="watchdog").start()
+    every = 0.1
+    while True:
+        before = beat[0] = time.monotonic()
+        await asyncio.sleep(every)
+        held = time.monotonic() - before - every
+        if held > 0.25:
+            print(f"  (the event loop was held for {held:.2f} s)", flush=True)
+
+
 async def _start(app: web.Application) -> None:
     args = app["args"]
+    app["watchdog"] = asyncio.ensure_future(_watchdog())
     if args.sonic:
         if "tts" in app:
             async def engine() -> None:

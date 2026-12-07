@@ -15,6 +15,9 @@ import asyncio
 import time
 
 import numpy as np
+# Here, not where it is first used: that is in the middle of a conversation, and the import takes a second or more
+# (several on a container just started), in which the event loop is held and nobody's microphone is passed on.
+from scipy.signal import resample_poly
 
 
 class WhisperSession:
@@ -67,8 +70,6 @@ class TranscribeSession:
         self._task = asyncio.create_task(self._run())
 
     def feed(self, pcm: np.ndarray) -> None:
-        from scipy.signal import resample_poly
-
         g = int(np.gcd(self.RATE, self.sample_rate))
         self._pending = np.concatenate([self._pending, resample_poly(pcm, self.RATE // g, self.sample_rate // g)])
         self._fed += len(pcm) / self.sample_rate

@@ -316,6 +316,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         return _history(those, named=room.many)
 
     turns: list[dict] = _seeded()  # the transcript, for Opus and for the next stream
+    opening = time.monotonic()
     try:
         current = await connect(history_of(turns))
     except Exception as error:  # noqa: BLE001 - not signed in, no access to the model, ...
@@ -334,6 +335,15 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         await current.send(*events)
 
     began = time.monotonic()
+    marked: set[str] = set()
+
+    def mark(what: str) -> None:
+        """When something first happens in the room: where a slow beginning goes."""
+        if what not in marked:
+            marked.add(what)
+            print(f"  ({what}: {time.monotonic() - began:.2f} s into the room)", flush=True)
+
+    print(f"  (the first stream opened in {began - opening:.2f} s)", flush=True)
     if clips_of not in _HOLD:
         _HOLD[clips_of] = []
         # Kept: a task nobody holds may be thrown away before it is done.
@@ -486,6 +496,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         """What ``p``'s ears made of a stretch of its microphone: it replaces the model's hearing of the turn of p's it falls in."""
         if not text.strip():
             return
+        mark("Transcribe's first result")
         p.ear["reach"] = max(p.ear["reach"], end)
         if names and not gate["open"] and not gate["opening"] and any(name in _plain(text) for name in names):
             gate["opening"] = True
@@ -631,6 +642,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         Otherwise, alone in the room, one has it all the time; with several, whoever speaks up when nobody has it,
         until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page.
         """
+        mark("a microphone's first frame")
+        if room.inbox.qsize() > 50:
+            mark("more than a second of the microphones waiting")
         if p.ears:  # all of it, asides too
             p.ears.feed(np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768)
         pacer = members[0] is p
@@ -668,6 +682,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         for frame in frames:
             recent.append(frame)
             await send({"audioInput": {"promptName": prompt, "contentName": audio, "content": base64.b64encode(frame).decode()}})
+            mark("the first frame to the model")
 
     async def regate(on: bool) -> None:
         """A meeting from here on (the model answers only when named), or a conversation with one person again."""
@@ -719,8 +734,10 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 if voice_pcm:
                     await play(voice_pcm)
             elif kind == "userSpeechStart":
+                mark("the model heard speech begin")
                 state["hearing"], gate["touched"] = True, time.monotonic()
             elif kind == "userSpeechEnd":
+                mark("the model heard speech end")
                 state["heard"], state["hearing"], gate["touched"] = now(), False, time.monotonic()
                 if gate.get("called"):
                     print(f"  (the model took the utterance to be over {time.monotonic() - gate.pop('called'):.2f} s after its name was heard)", flush=True)
