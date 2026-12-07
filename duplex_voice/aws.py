@@ -53,3 +53,8 @@ class Resolver:
             access_key_id=found["AccessKeyId"], secret_access_key=found["SecretAccessKey"], session_token=found.get("SessionToken"),
             expiration=datetime.fromisoformat(found["Expiration"]) if found.get("Expiration") else None,
         )
+
+
+def secret(name: str, region: str, profile: str | None = None) -> str:
+    """The text of a Secrets Manager secret (its ARN or name)."""
+    return session(profile).client("secretsmanager", region_name=region).get_secret_value(SecretId=name)["SecretString"]
