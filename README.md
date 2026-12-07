@@ -153,6 +153,16 @@ http://127.0.0.1:8795 を開き、4 のユーザーでログインする。同�
 - しばらく使わないと、最初の一言だけ数秒遅れる（Lambda と Runtime の起こし直し）。
 - Transcribe のカスタム語彙（`--transcribe-vocabulary`）は Terraform の外で作る。
 
+Claude を Bedrock でなく Anthropic の API で呼ぶとき（AWS のアカウントが新しいモデルを呼べないとき）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から自分が誰かを示す短命のトークンをもらい、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。変数は `deploy/terraform/terraform.tfvars`（git には入らない）に書いておけば、以後の `terraform apply` で付け忘れない（外すと Bedrock に戻る）。
+
+```bash
+terraform apply -var claude=anthropic -target=aws_iam_outbound_web_identity_federation.sts   # 1. AWS アカウントの外向きフェデレーションを有効に
+terraform output -raw sts_issuer; terraform output -raw runtime_role                         # 2. Claude Console の Workload identity > Connect workload > AWS に、
+                                                                                              #    この発行者とロール（subject）、audience https://api.anthropic.com を入れる
+terraform apply -var claude=anthropic -var image_tag=TAG \
+  -var 'anthropic_federation={rule_id="fdrl_...",organization_id="...",service_account_id="svac_...",workspace_id="wrkspc_..."}'   # 3. Runtime をそちらに
+```
+
 ## 既知の制限
 
 - 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。

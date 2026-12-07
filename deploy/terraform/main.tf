@@ -33,6 +33,16 @@ variable "voicevox_args" {
   default     = "--cpu_num_threads 2"
 }
 
+variable "claude" {
+  description = "Where Claude is asked: bedrock (as the AWS account), or anthropic (Anthropic's API, by Workload Identity Federation: anthropic.tf)."
+  type        = string
+  default     = "bedrock"
+  validation {
+    condition     = contains(["bedrock", "anthropic"], var.claude)
+    error_message = "claude is bedrock or anthropic."
+  }
+}
+
 provider "aws" {
   region  = var.region
   profile = var.profile
@@ -74,7 +84,7 @@ resource "aws_iam_role_policy" "runtime" {
   role = aws_iam_role.runtime.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid      = "Image"
         Effect   = "Allow"
@@ -120,7 +130,10 @@ resource "aws_iam_role_policy" "runtime" {
         Resource = aws_lambda_function.voicevox["arm64"].arn
       },
       { Sid = "Search", Effect = "Allow", Action = "bedrock-agentcore:InvokeWebSearch", Resource = "*" },
-    ]
+      ], [
+      # A token from AWS STS saying who this is, traded for Anthropic's (anthropic.tf).
+      for _ in local.federated : { Sid = "Federation", Effect = "Allow", Action = "sts:GetWebIdentityToken", Resource = "*" }
+    ])
   })
 }
 
@@ -144,18 +157,31 @@ resource "aws_bedrockagentcore_agent_runtime" "app" {
     server_protocol = "HTTP"
   }
 
-  environment_variables = {
+  environment_variables = merge({
     AWS_REGION    = var.region
     DUPLEX_ARGS   = var.app_args
     VOICEVOX_ARGS = var.voicevox_args
     # VOICEVOX as a Lambda function (voicevox_lambda.tf): the Runtime's 2 vCPUs read slower than they speak.
     DUPLEX_TTS_URL = aws_lambda_function_url.voicevox["arm64"].function_url
-  }
+    DUPLEX_CLAUDE  = var.claude
+    }, var.claude == "anthropic" ? {
+    ANTHROPIC_FEDERATION_RULE_ID = var.anthropic_federation.rule_id
+    ANTHROPIC_ORGANIZATION_ID    = var.anthropic_federation.organization_id
+    ANTHROPIC_SERVICE_ACCOUNT_ID = var.anthropic_federation.service_account_id
+    ANTHROPIC_WORKSPACE_ID       = var.anthropic_federation.workspace_id
+  } : {})
 
   # A conversation that has gone quiet for 15 minutes is let go, and none lasts more than 2 hours.
   lifecycle_configuration {
     idle_runtime_session_timeout = 900
     max_lifetime                 = 7200
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.claude != "anthropic" || var.anthropic_federation != null
+      error_message = "claude = anthropic needs anthropic_federation, the IDs from the Claude Console (anthropic.tf)."
+    }
   }
 
   depends_on = [aws_iam_role_policy.runtime]

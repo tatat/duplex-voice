@@ -53,3 +53,4 @@ class Resolver:
             access_key_id=found["AccessKeyId"], secret_access_key=found["SecretAccessKey"], session_token=found.get("SessionToken"),
             expiration=datetime.fromisoformat(found["Expiration"]) if found.get("Expiration") else None,
         )
+
