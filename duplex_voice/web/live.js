@@ -3,6 +3,7 @@
 // over, answers it with Claude Opus; the page passes the answer back to be said.
 
 let liveTurns = []; // {role, text, el, start, end, wait}
+const voiceName = () => (engine.startsWith("nova-sonic") ? "sonic" : engine); // who said it, under each answer
 let liveQuiet = null, liveOpus = false, liveClosing = null;
 
 function liveLog(line) {
@@ -23,7 +24,7 @@ function liveSaid(role, event) {
     liveFlush(turn);
     turn = { role, text: "", el: addTurn(role), start: event.start_ms, end: event.end_ms, id: event.turn };
     if (role === "assistant") {
-      turn.el.dataset.models = engine;
+      turn.el.dataset.models = voiceName();
       // How long after the user's last word the voice began, by the transcripts' own clocks.
       const heard = liveTurns.findLast((t) => t.role === "user");
       if (heard?.end != null && event.start_ms != null && event.start_ms > heard.end) {
@@ -36,7 +37,7 @@ function liveSaid(role, event) {
   }
   if (role === "assistant" && liveOpus) {
     liveOpus = false;
-    turn.el.dataset.models = `${engine} → opus`;
+    turn.el.dataset.models = `${voiceName()} → opus`;
     setMeta(turn.el);
   }
   if (role === "user" && event.name) turn.el.dataset.name = event.name;
@@ -150,19 +151,10 @@ function liveHeard(event) {
   $("log").scrollTop = $("log").scrollHeight;
 }
 
-// Who is in the room (this page too: by the name the others see), and whose voice the model is hearing.
+// Who is in the room now that this page is too (app.js draws it).
+let liveMe = null; // what the room calls this page
 function liveRoom(event) {
-  const el = $("room");
-  el.hidden = false;
-  el.replaceChildren();
-  event.members.forEach((name, i) => {
-    if (i) el.append("、");
-    const who = document.createElement(name === event.floor ? "b" : "span"); // whose voice the model is hearing
-    who.textContent = name;
-    el.append(who);
-  });
-  el.append(` ・ 部屋 ${event.room}`);
-  el.title = `${location.origin}${location.pathname}?room=${event.room}`;
+  showMembers(event.members, event.floor, liveMe);
 }
 
 // The talk so far, for one who comes into a room where it has been going on.
@@ -256,7 +248,7 @@ async function startLiveSocket() {
   };
   const session = (live = { microphone, events, meter: context });
   liveTurns = [];
-  liveState = "thinking"; // until the session answers
+  liveState = "connecting"; // until the session answers
 
   // What is waiting to be played: AHEAD seconds are kept ahead so a late chunk leaves no gap,
   // and when more than BEHIND has piled up, silence is skipped until it is caught up.
@@ -271,6 +263,7 @@ async function startLiveSocket() {
     if (typeof data === "string") {
       const event = JSON.parse(data);
       if (event.type === "session.started") {
+        liveMe = event.name ?? null;
         started = true;
         liveState = "idle";
         show();
@@ -300,12 +293,10 @@ async function startLiveSocket() {
   };
   socket.onclose = () => live === session && liveEnd();
   mic.port.onmessage = ({ data }) => {
-    $("meter").firstElementChild.style.width = `${Math.min(100, Math.sqrt(data.peak) * 100)}%`;
+    level(data.peak);
     if (started && socket.readyState === 1) socket.send(data.pcm);
   };
 
-  $("toggle").textContent = "会話を終える";
-  $("toggle").classList.add("on");
   show();
 }
 
@@ -324,7 +315,7 @@ async function startLive() {
   audio.autoplay = true;
   live = { peer, microphone, audio, events: peer.createDataChannel("oai-events") };
   liveTurns = [];
-  liveState = "thinking"; // until the session answers
+  liveState = "connecting"; // until the session answers
   peer.ontrack = (event) => {
     audio.srcObject = new MediaStream([event.track]);
     audio.play().catch(() => addTurn("error", "音声を再生できません。ページをクリックしてからもう一度始めてください。"));
@@ -342,13 +333,11 @@ async function startLive() {
   live.frame = setInterval(() => {
     analyser.getFloatTimeDomainData(samples);
     const peak = samples.reduce((max, s) => Math.max(max, Math.abs(s)), 0);
-    $("meter").firstElementChild.style.width = `${Math.min(100, Math.sqrt(peak) * 100)}%`;
+    level(peak);
   }, 60);
 
   live.stats = setInterval(() => liveStats(peer).catch(() => {}), 15000);
 
-  $("toggle").textContent = "会話を終える";
-  $("toggle").classList.add("on");
   show();
 
   await peer.setLocalDescription(await peer.createOffer());
@@ -403,9 +392,5 @@ function liveEnd() {
   ended.events.close();
   ended.peer?.close();
   if (ended.audio) ended.audio.srcObject = null;
-  $("meter").firstElementChild.style.width = "0";
-  $("room").hidden = true;
-  $("toggle").textContent = "会話を始める";
-  $("toggle").classList.remove("on");
-  show();
+  leaveCall();
 }

@@ -85,7 +85,7 @@ async def main() -> None:
         if args.runtime:  # as the page does on opening: the room's container wakes meanwhile
             asked = time.monotonic()
             found = await asyncio.to_thread(
-                remote.ask, args.runtime, args.aws_region, args.aws_profile, remote.room_session(args.room), {"op": "speakers"},
+                remote.ask, args.runtime, args.aws_region, args.aws_profile, remote.room_session(args.room), {"op": "speakers", "room": args.room},
             )
             log("-", f"voices: {len(found.get('speakers', []))}, in {time.monotonic() - asked:.2f} s")
 

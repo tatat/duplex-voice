@@ -159,13 +159,18 @@ async def _index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(WEB / "index.html")
 
 
-async def _speakers(request: web.Request) -> web.Response:
+async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
+    """What a page needs before it starts: the voices, the person, and with Nova Sonic who is in its room already
+    (``room``, or ``?room=``)."""
+    if request.app["args"].sonic:
+        now = nova.room_now(nova.room_key(room if room is not None else request.query.get("room")))
     if request.app["args"].sonic and "tts" in request.app:
         speaker = request.app["args"].speaker
         return web.json_response(
             {
                 "speakers": await request.app["tts"].speakers(), "default": 3 if speaker is None else speaker,
                 "engine": "nova-sonic-voicevox", "persona": request.app["args"].persona or llm.DEFAULT_PERSONA, "gate": _gate(request.app["args"]),
+                "room": now,
             }
         )
     if request.app["args"].sonic:
@@ -173,6 +178,7 @@ async def _speakers(request: web.Request) -> web.Response:
             {
                 "speakers": [{"id": voice, "name": name} for voice, name in nova.VOICES], "default": nova.VOICES[0][0],
                 "engine": "nova-sonic", "persona": request.app["args"].persona or live.PERSONA, "gate": _gate(request.app["args"]),
+                "room": now,
             }
         )
     if request.app["args"].live:
@@ -208,7 +214,7 @@ async def _invocations(request: web.Request) -> web.Response:
     if asked.get("op") == "speakers":
         if "tts" in request.app:
             await asyncio.wait_for(request.app["ready"].wait(), 120)
-        return await _speakers(request)
+        return await _speakers(request, asked.get("room"))
     if asked.get("op") == "probe":
         return web.json_response(await probe.run(asked, request.app["args"].tts_url))
     return web.json_response({"error": f"unknown op: {asked.get('op')!r}"}, status=400)

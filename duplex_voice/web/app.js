@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const STATES = { off: "停止中", idle: "待機中", hearing: "聞いています", thinking: "考え中", speaking: "話しています" };
+const STATES = { off: "止まっています", connecting: "つないでいます", idle: "どうぞ", hearing: "聞いています", thinking: "考えています", speaking: "話しています" };
 
 let ctx = null, stream = null, ws = null, player = null;
 let serverState = "idle", playing = false;
@@ -13,12 +13,26 @@ const room = (new URLSearchParams(location.search).get("room") || "").replace(/[
   || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
 
 function show() {
-  const state = live ? liveState : !ws ? "off" : playing ? "speaking" : serverState;
+  const state = live ? liveState : !ws ? "off" : ws.readyState === 0 ? "connecting" : playing ? "speaking" : serverState;
   $("state").dataset.state = state;
-  $("state").textContent = STATES[state];
+  $("state-text").textContent = STATES[state];
+}
+
+// Which screen: "login", "lobby" (before a conversation) or "call".
+function showScreen(name) {
+  document.body.dataset.screen = name;
+}
+
+// How loud the microphone is, as a few bars beside the state.
+const LEVEL = [0.55, 0.85, 1, 0.75, 0.5];
+function level(peak) {
+  const loud = Math.min(1, Math.sqrt(peak) * 1.4);
+  [...$("meter").children].forEach((bar, i) => (bar.style.height = `${Math.max(3, Math.round(14 * loud * LEVEL[i]))}px`));
 }
 
 function addTurn(kind, text = "") {
+  // Before a conversation, a problem is told on the lobby's card: the log is not in sight there.
+  if (kind === "error" && document.body.dataset.screen !== "call") $("notice").textContent = text;
   const log = $("log");
   log.querySelector(".empty")?.remove();
   const turn = document.createElement("div");
@@ -151,16 +165,15 @@ async function start() {
       speaker: Number($("speaker").value),
       backchannel: $("backchannel").checked,
     }));
+    show();
     mic.port.onmessage = ({ data }) => {
-      $("meter").firstElementChild.style.width = `${Math.min(100, Math.sqrt(data.peak) * 100)}%`;
+      level(data.peak);
       if (ws?.readyState === 1) ws.send(data.pcm);
     };
   };
   ws.onmessage = ({ data }) => (typeof data === "string" ? onJSON(JSON.parse(data)) : onAudio(data));
   ws.onclose = () => stop();
   serverState = "idle";
-  $("toggle").textContent = "会話を終える";
-  $("toggle").classList.add("on");
   show();
 }
 
@@ -175,10 +188,37 @@ function stop() {
   playing = false;
   userTurn = assistantTurn = null;
   units.clear();
-  $("meter").firstElementChild.style.width = "0";
-  $("toggle").textContent = "会話を始める";
-  $("toggle").classList.remove("on");
+  leaveCall();
+}
+
+// Into the conversation: the log starts afresh (a room sends what was said before this page came in).
+function enterCall() {
+  $("notice").textContent = "";
+  $("timing").textContent = "";
+  $("log").replaceChildren(Object.assign(document.createElement("p"), {
+    className: "empty", textContent: "話しかけてください。イヤホンの利用をおすすめします。",
+  }));
+  $("call").insertBefore($("log"), $("activity"));
+  $("past").hidden = true;
+  $("activity").querySelector("ol").replaceChildren();
+  $("activity").hidden = true;
+  if (inRoom()) showMembers([], null);
+  showScreen("call");
   show();
+}
+
+// Back to the lobby, with what was said kept under the card; the room is asked again who is in it now.
+function leaveCall() {
+  level(0);
+  show();
+  if (document.body.dataset.screen !== "call") return;
+  $("log").querySelector(".empty")?.remove();
+  if ($("log").children.length) {
+    $("past").append($("log"));
+    $("past").hidden = false;
+  }
+  showScreen("lobby");
+  if (inRoom()) lookAtRoom();
 }
 
 async function listMics() {
@@ -188,52 +228,65 @@ async function listMics() {
   if ([...select.options].some((o) => o.value === chosen)) select.value = chosen;
 }
 
-async function listSpeakers() {
+// What the server (or the room's container on the Runtime) answers: its voices, and for a room who is in it.
+async function askSpeakers() {
   const direct = await directReady; // straight to the Runtime (direct.js), or this page's own server
-  $("toggle").disabled = Boolean(direct); // not before signing in: until then the page does not know whom it talks to
-  const { speakers, default: fallback, engine: name, persona, gate } = direct
-    ? await directSpeakers(direct, room)
-    : await (await fetch(`api/speakers?room=${room}`)).json();
-  $("toggle").disabled = false;
+  return direct ? directSpeakers(direct, room) : (await fetch(`api/speakers?room=${room}`)).json();
+}
+
+const inRoom = () => engine.startsWith("nova-sonic");
+
+async function listSpeakers() {
+  const { speakers, default: fallback, engine: name, persona, gate, room: present, signed } = await askSpeakers();
   // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
-  $("gate-row").hidden = !gate;
+  $("gate-row").hidden = $("gate-call-row").hidden = !gate;
   if (gate) {
-    $("gate-name").textContent = `「${gate.name}」`;
-    $("gate").checked = localStorage.gate == null ? gate.on : localStorage.gate === "1";
+    for (const el of document.querySelectorAll(".gate-name")) el.textContent = `「${gate.name}」`;
+    $("gate-call-row").title = `「${gate.name}」と呼ばれたときだけ答える`;
+    setGate(localStorage.gate == null ? gate.on : localStorage.gate === "1");
   }
   // Each speech engine has its own voices, and a person to go with them.
   engine = name;
   // Which engine this page talks to, where it cannot be missed: several may be open side by side.
   const label = { "gpt-live": "GPT-Live", "nova-sonic": "Nova Sonic", "nova-sonic-voicevox": "Nova Sonic × VOICEVOX", polly: "Polly", voicevox: "VOICEVOX" }[engine] ?? engine;
   document.title = `${label} · Duplex Voice`;
-  document.querySelector("h1").textContent = `Duplex Voice · ${label}`;
-  $("backchannel").closest("label").hidden = duplex(); // the model decides that itself
+  $("engine").textContent = label;
+  $("backchannel-row").hidden = duplex(); // the model decides that itself
   $("transport-row").hidden = engine !== "gpt-live";
-  $("name-row").hidden = !engine.startsWith("nova-sonic"); // a room: what the others see this one called
-  $("name").value = localStorage.name ?? "";
+  showAccount(signed);
+  if (inRoom()) showRoom(present); // a room, which others may come into
   key = (name) => (engine === "voicevox" ? name : `${name}.${engine}`);
   $("speaker").replaceChildren(...speakers.map((s) => new Option(s.name, s.id)));
   $("persona").value = localStorage[key("persona")] ?? persona;
   const chosen = localStorage[key("speaker")] ?? String(fallback);
   $("speaker").value = [...$("speaker").options].some((o) => o.value === chosen) ? chosen : String(fallback);
+  $("enter").textContent = inRoom() ? "会話に入る" : "会話を始める";
+  $("enter").disabled = false;
+  showScreen("lobby");
 }
 
-$("toggle").onclick = () => {
-  if (ws || live) return stop();
+$("enter").onclick = () => {
+  if (ws || live) return;
+  enterCall();
   start().catch((error) => {
     live ? liveEnd() : stop();
     addTurn("error", error.name === "NotAllowedError" ? "マイクの使用が許可されていません。" : String(error));
   });
 };
+$("end").onclick = () => stop();
 // A browser names the microphones only once the page may use one.
-$("settings").ontoggle = async () => {
-  if (!$("settings").open || $("mic").options.length > 1 || stream) return;
+let probing = false;
+$("mic").onpointerdown = $("mic").onfocus = async () => {
+  if ($("mic").options.length > 1 || stream || live || probing) return;
+  probing = true;
   try {
     const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
     probe.getTracks().forEach((track) => track.stop());
     await listMics();
   } catch {
     addTurn("error", "マイクの使用が許可されていないため、マイクの一覧を出せません。");
+  } finally {
+    probing = false;
   }
 };
 navigator.mediaDevices.ondevicechange = listMics;
@@ -241,16 +294,82 @@ $("mic").onchange = () => (localStorage.mic = $("mic").value);
 $("speaker").onchange = () => (localStorage[key("speaker")] = $("speaker").value);
 $("backchannel").onchange = () => (localStorage.backchannel = $("backchannel").checked ? "1" : "0");
 $("persona").onchange = () => (localStorage[key("persona")] = $("persona").value);
-// Unlike the other settings, this one takes effect at once: who is in the room changes during a conversation.
 $("name").onchange = () => { localStorage.name = $("name").value.trim(); };
 
-$("gate").onchange = () => {
-  localStorage.gate = $("gate").checked ? "1" : "0";
+// Who this page is: signed in (direct.js), shown in the bar; or, in a room on this page's own server, a name of its own.
+function showAccount(signed) {
+  $("account").hidden = !signed;
+  if (signed) $("account-name").textContent = signed;
+  $("name-row").hidden = Boolean(signed) || !inRoom();
+  if (!signed) $("name").value = localStorage.name ?? "";
+}
+
+// The room, before the conversation begins: its name to pass on, and who is in it now.
+function showRoom(present) {
+  $("room-part").hidden = $("where").hidden = $("peoplebar").hidden = false;
+  for (const el of document.querySelectorAll(".room-id")) el.textContent = room;
+  // The address says the room from now on: a reload, or the link passed on, comes back to it.
+  const params = new URLSearchParams(location.search);
+  if (params.get("room") !== room) {
+    params.set("room", room);
+    history.replaceState(null, "", `${location.pathname}?${params}`);
+  }
+  showMembers(present?.members ?? [], present?.floor ?? null);
+}
+
+async function lookAtRoom() {
+  try {
+    const { room: present } = await askSpeakers();
+    if (document.body.dataset.screen === "lobby") showMembers(present?.members ?? [], present?.floor ?? null);
+  } catch {} // what was shown stays
+}
+
+// Who is in the room, as chips: whose voice the model is hearing marked with a dot, and this page as "you".
+function showMembers(members, floor, me = null) {
+  const chip = (name) => {
+    const el = document.createElement("span");
+    el.className = `person${name === floor ? " floor" : ""}${name === me ? " me" : ""}`;
+    el.textContent = name + (name === me ? "（あなた）" : "");
+    return el;
+  };
+  const nobody = () => Object.assign(document.createElement("span"), { className: "nobody", textContent: "まだ誰もいません" });
+  for (const id of ["lobby-people", "people"]) $(id).replaceChildren(...(members.length ? members.map(chip) : [nobody()]));
+}
+
+async function copyLink(button) {
+  const link = `${location.origin}${location.pathname}?room=${room}`;
+  let copied = await navigator.clipboard?.writeText(link).then(() => true, () => false);
+  if (!copied) { // not allowed here: the old way, through a selection
+    const field = Object.assign(document.createElement("textarea"), { value: link });
+    document.body.append(field);
+    field.select();
+    copied = document.execCommand("copy");
+    field.remove();
+  }
+  button.textContent = copied ? "コピーしました" : "コピーできません";
+  button.title = link;
+  setTimeout(() => (button.textContent = "リンクをコピー"), 2000);
+}
+for (const button of document.querySelectorAll(".copy")) button.onclick = () => copyLink(button);
+$("logout").onclick = async () => directLogout(await directReady);
+
+// The meeting mode: chosen in the lobby, and switched in the conversation too (it changes at once).
+function setGate(on) {
+  $("gate").checked = $("gate-call").checked = on;
+  localStorage.gate = on ? "1" : "0";
+}
+$("gate").onchange = () => setGate($("gate").checked);
+$("gate-call").onchange = () => {
+  setGate($("gate-call").checked);
   if (live?.events.readyState === "open") live.events.send(JSON.stringify({ type: "session.gate", on: $("gate").checked }));
 };
 $("transport").onchange = () => (localStorage.transport = $("transport").value);
 $("transport").value = localStorage.transport === "webrtc" ? "webrtc" : "ws";
 $("backchannel").checked = localStorage.backchannel !== "0";
-listSpeakers().catch((error) => addTurn("error", `声の一覧を取得できません: ${error}`));
+listSpeakers().catch((error) => {
+  showScreen("lobby");
+  $("enter").textContent = "会話を始められません";
+  addTurn("error", `声の一覧を取得できません: ${error}`);
+});
 listMics();
 show();
