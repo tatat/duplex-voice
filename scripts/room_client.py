@@ -107,7 +107,7 @@ async def main() -> None:
                 page.ws = await http.ws_connect(f"{args.url}?room={args.room}")
                 await page.ws.send_json({"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate})
                 page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
-                await asyncio.wait_for(page.started.wait(), 30)
+                await asyncio.wait_for(page.started.wait(), 120)  # a Runtime may have to start first
             elif "say" in step:
                 page = pages[step["say"]]
                 page.speech = await synthesize(http, args.engine, step["text"], page.voice)
