@@ -79,6 +79,7 @@ async def client(region: str, profile: str | None):
 RENEW = 6.5 * 60  # seconds after which a stream is replaced: the model ends one at 8 minutes
 REMEMBERED = 60  # turns of the conversation a new stream is told of, word for word, at most
 DIGEST, KEEP = 40, 20  # with more turns than DIGEST not yet summarized, all but the last KEEP are
+RECENT = 10  # turns a page coming into a room is shown word for word; what came before, it is given as a summary
 
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
 TAPE = 15.0  # seconds of the microphone kept, to be played to the model from where an utterance that names it began
@@ -101,6 +102,14 @@ _SUMMARY = """音声会話の書き起こしの古い部分を、会話を続け
 - 「これまでの覚え書き」があれば、その内容も落とさずに新しい分と合わせて書き直す。
 - かっこ書きの「別の聞き取り」は、同じ発言を別の音声認識が聞いたもの。合わせて読んで、もっともらしいほうを取る。
 - 日本語の短い文で、全部で400字まで。前置きや見出しは書かない。"""
+
+_RECAP = """音声会話の書き起こしの前のほうを、途中からこの会話に入ってきた人のために、ここまでの話としてまとめる。
+
+- 誰が何の話をして、どうなったかを、名前を使って書く（名前がなければ「話した人」）。声の主の発言は「声の主」とする。
+- 相づちや言い直しは省く。書き起こしは音声認識の結果なので、誤りは文脈で補う。書かれていないことは足さない。
+- 「これまでの覚え書き」があれば、それは声の主が自分用に書いたメモ。その内容も落とさずに、新しい分と合わせて書く。
+- かっこ書きの「別の聞き取り」は、同じ発言を別の音声認識が聞いたもの。合わせて読んで、もっともらしいほうを取る。
+- 日本語の短い文で、全部で300字まで。前置きや見出しは書かない。"""
 
 
 _ROOM = """
@@ -409,8 +418,14 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         await room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": room.key, "name": p.name}, to=[p])
         await room.send_json(avatar.state(), to=[p])  # where the creature is now, walking or not
         if len(people) > 1:
-            past = [{"role": t["role"], "text": t["text"].strip(), **named(t)} for t in turns if t["text"].strip()]
-            await room.send_json({"type": "room.history", "turns": past}, to=[p])
+            # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
+            cut = max(0, len(turns) - RECENT)
+            past = [{"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **named(t)}
+                    for t in turns[cut:] if t["text"].strip()]
+            await room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
+            if cut:
+                summing = asyncio.ensure_future(catch_up(p, cut))
+                summing.add_done_callback(lambda task: task.cancelled() or task.exception())
             tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
         else:
             tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if args.sonic_transcribe else ""))
@@ -575,18 +590,59 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 last["heard"] += p.ear["partial"][1]
         return [{"role": turn["role"], "text": spoken(turn)} for turn in copy]
 
+    async def summarize(base: dict, upto: int, readers: bool = False) -> str:
+        """Haiku's summary of turns[:upto], from ``base`` (one of turns[:base["upto"]]) and the turns after it; empty if it wrote none.
+
+        For the model to go on from (memo), or, with ``readers``, for people coming into the room (recap).
+        """
+        user, voice = ("話した人", "声の主") if readers else ("相手", "話し手")
+        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t)}" for t in turns[base["upto"]:upto])
+        known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
+        reply = await llm.client().messages.create(
+            model=llm.FAST, max_tokens=800, system=_RECAP if readers else _SUMMARY,
+            messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
+        )
+        text = "".join(block.text for block in reply.content if block.type == "text").strip()
+        return text if reply.stop_reason == "end_turn" else ""
+
+    # What a page coming into the room is told of the turns before the last RECENT: a summary for people, which
+    # goes on from the last one, or from memo (the model's own notes) where that reaches further.
+    recap: dict = {"text": "", "upto": 0, "making": None, "readers": True}
+
+    async def recalled(upto: int) -> str:
+        """A summary of turns[:upto] for people, made once however many come in meanwhile; empty if none could be made."""
+        if recap["upto"] >= upto and recap["text"]:
+            return recap["text"]
+        if recap["making"] is None or recap["making"][0] != upto:
+            base = recap if recap["text"] and recap["upto"] >= memo["upto"] else memo
+            recap["making"] = (upto, asyncio.ensure_future(summarize(dict(base), upto, readers=True)))
+        making = recap["making"][1]
+        try:
+            text = await asyncio.shield(making)
+        except Exception as error:  # noqa: BLE001 - the page goes without
+            print(f"  (no summary for a page coming in: {error})", flush=True)
+            text = ""
+        finally:
+            if recap["making"] and recap["making"][1] is making:
+                recap["making"] = None
+        if text and upto > recap["upto"]:
+            recap["text"], recap["upto"] = text, upto
+            print(f"  [haiku] summary of the first {upto} turns, for a page coming in: {text}", flush=True)
+        return text
+
+    async def catch_up(p: Participant, upto: int) -> None:
+        """Tell a page that has come in what was said before what it was shown."""
+        text = await recalled(upto)
+        if p in members:
+            await room.send_json({"type": "room.summary", "text": text}, to=[p])
+
     async def digest() -> None:
         """Haiku writes down what the older turns said, so that a new stream need not be told them word for word."""
         upto = len(turns) - keep
         tell("Haiku が古い会話を要約している", "digest")
-        script = "\n".join(f"{'相手' if t['role'] == 'user' else '話し手'}: {spoken(t)}" for t in turns[memo["upto"]:upto])
         try:
-            reply = await llm.client().messages.create(
-                model=llm.FAST, max_tokens=800, system=_SUMMARY,
-                messages=[{"role": "user", "content": (f"これまでの覚え書き:\n{memo['text']}\n\n" if memo["text"] else "") + f"書き起こし:\n{script}"}],
-            )
-            text = "".join(block.text for block in reply.content if block.type == "text").strip()
-            if reply.stop_reason == "end_turn" and text:
+            text = await summarize(memo, upto)
+            if text:
                 memo["text"], memo["upto"] = text, upto
                 print(f"  [haiku] summary of the first {upto} turns: {text}", flush=True)
                 tell(f"Haiku が最初の {upto} 発言を要約した", "digest", done=True)

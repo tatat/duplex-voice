@@ -182,18 +182,32 @@ function liveRoom(event) {
   showMembers(event.members, event.floor, liveMe);
 }
 
-// The talk so far, for one who comes into a room where it has been going on.
+// The talk so far, for one who comes into a room where it has been going on: the last few turns,
+// and, if there was more, a summary of it that comes after (room.summary).
+let liveEarlier = null; // where that summary goes
 function liveHistory(event) {
-  for (const { role, text, name } of event.turns) {
+  liveEarlier = null;
+  if (event.earlier) {
+    liveEarlier = addTurn("summary", "前の話を要約しています…");
+    liveEarlier.dataset.name = "ここまでの話";
+  }
+  for (const { role, text, name, id } of event.turns) {
     const el = addTurn(role, text);
     if (name) el.dataset.name = name;
-    liveTurns.push({ role, text, el, logged: true });
+    liveTurns.push({ role, text, el, id, logged: true });
   }
+}
+
+function liveSummary(event) {
+  if (!liveEarlier) return;
+  liveEarlier.firstChild.textContent = event.text || "前の話は要約できませんでした。";
+  liveEarlier = null;
 }
 
 function liveEvent(event) {
   if (event.type === "room.members") return liveRoom(event);
   if (event.type === "room.history") return liveHistory(event);
+  if (event.type === "room.summary") return liveSummary(event);
   if (event.type === "session.input_transcript.other") return liveHeard(event);
   if (event.type === "activity") return liveActivity(event);
   if (event.type === "character.state") return roomState(event); // where the creature is, the same for everyone (room.js)

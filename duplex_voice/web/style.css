@@ -114,6 +114,8 @@ textarea { resize: vertical; }
 .turn.user.tentative { opacity: .55; }
 .turn.user[data-name]::before { content: attr(data-name); display: block; font-size: 11px; color: var(--muted); }
 .turn.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
+.turn.summary { align-self: stretch; max-width: none; font-size: 13px; color: var(--muted); background: none; border: 1px dashed var(--line); }
+.turn.summary::before { content: attr(data-name); display: block; font-size: 11px; }
 .turn.error { align-self: center; color: var(--warn); font-size: 13px; background: none; }
 .turn .meta { display: block; font-size: 11px; color: var(--muted); }
 .turn .meta:empty { display: none; }

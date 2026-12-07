@@ -112,7 +112,7 @@ async def main() -> None:
                     log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
                 elif kind == "character.state":
                     log(page.name, f"creature        {event['from']} -> {event['to']}  {event.get('act')}  {event.get('mode')}  {event.get('expression')}")
-                elif kind in ("activity", "error", "session.closed", "clear", "opus"):
+                elif kind in ("activity", "error", "session.closed", "clear", "opus", "room.summary"):
                     log(page.name, f"{kind} {event.get('text') or event.get('error') or event.get('usage') or ''}")
 
         async def microphone(page: Page) -> None:
