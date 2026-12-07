@@ -7,7 +7,6 @@ principal with ``bedrock-agentcore:InvokeWebSearch`` may call it. Billed per que
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 
 TOOL = {
     "name": "web_search",
@@ -22,7 +21,6 @@ EXTRACT = 1200  # characters of each page handed to the model
 
 _where: tuple[str, str | None] | None = None  # (region, profile); None: no web search
 _client = None
-_expires: datetime | None = None
 
 
 def enable(region: str, profile: str | None) -> None:
@@ -35,21 +33,13 @@ def enabled() -> bool:
 
 
 def _agentcore():
-    """A client on what the AWS CLI would sign with, asked again shortly before that runs out."""
-    global _client, _expires
-    import boto3
+    """A client on the profile's session, which renews what it signs with by itself."""
+    global _client
+    from .aws import session
 
-    region, profile = _where
-    now = datetime.now(timezone.utc)
-    if _client is None or (_expires and now > _expires - timedelta(minutes=5)):
-        from .aws import exported as export
-
-        exported = export(profile)
-        _expires = datetime.fromisoformat(exported["Expiration"]) if exported.get("Expiration") else None
-        _client = boto3.client(
-            "bedrock-agentcore", region_name=region, aws_access_key_id=exported["AccessKeyId"],
-            aws_secret_access_key=exported["SecretAccessKey"], aws_session_token=exported.get("SessionToken"),
-        )
+    if _client is None:
+        region, profile = _where
+        _client = session(profile).client("bedrock-agentcore", region_name=region)
     return _client
 
 

@@ -17,7 +17,6 @@ import json
 import os
 import random
 import re
-import shutil
 import time
 import uuid
 from collections import deque
@@ -26,6 +25,16 @@ from types import SimpleNamespace
 import aiohttp
 import numpy as np
 from aiohttp import web
+# Here, not where they are first used: that is when a room's first stream opens, and on a container just
+# started the import holds the event loop for a second or so, which the person joining waits through.
+from aws_sdk_bedrock_runtime.aio.client import AsyncBedrockRuntimeClient
+from aws_sdk_bedrock_runtime.aio.config import AsyncBedrockRuntimeConfig
+from aws_sdk_bedrock_runtime.models import (
+    BidirectionalInputPayloadPart,
+    InvokeModelWithBidirectionalStreamInputChunk,
+    InvokeModelWithBidirectionalStreamOperationInput,
+)
+from smithy_http.aio.crt import AWSCRTHTTPClient
 
 from . import aws, live, llm
 from .recognizers import TranscribeSession
@@ -59,16 +68,11 @@ _DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody
 _AUDIO = {"mediaType": "audio/lpcm", "sampleRateHertz": 24000, "sampleSizeBits": 16, "channelCount": 1, "audioType": "SPEECH", "encoding": "base64"}
 
 async def client(region: str, profile: str | None):
-    """A Bedrock client signed in as the AWS CLI is. One per conversation: a connection kept
+    """A Bedrock client signed in as botocore finds the profile. One per conversation: a connection kept
     from an earlier one may have died meanwhile (the machine slept), and then says nothing."""
-    from aws_sdk_bedrock_runtime.aio.client import AsyncBedrockRuntimeClient
-    from aws_sdk_bedrock_runtime.aio.config import AsyncBedrockRuntimeConfig
-    from smithy_aws_core.aio.identity.process import AsyncProcessCredentialsResolver
-    from smithy_http.aio.crt import AWSCRTHTTPClient
-
-    command = ["aws", "configure", "export-credentials", "--format", "process"] + (["--profile", profile] if profile else [])
-    resolver = AsyncProcessCredentialsResolver(command) if shutil.which("aws") else aws.Resolver(profile)  # no CLI: a container on AWS
-    config = await AsyncBedrockRuntimeConfig.resolve(region=region, transport=AWSCRTHTTPClient(), aws_credentials_identity_resolver=resolver)
+    config = await AsyncBedrockRuntimeConfig.resolve(
+        region=region, transport=AWSCRTHTTPClient(), aws_credentials_identity_resolver=aws.Resolver(profile),
+    )
     return AsyncBedrockRuntimeClient(config=config)
 
 
@@ -178,12 +182,6 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
 
 
 async def _conversation(room: Room, asked: dict, args, tts) -> None:
-    from aws_sdk_bedrock_runtime.models import (
-        BidirectionalInputPayloadPart,
-        InvokeModelWithBidirectionalStreamInputChunk,
-        InvokeModelWithBidirectionalStreamOperationInput,
-    )
-
     # With another voice (VOICEVOX) the model's own is thrown away, and what it writes is read out instead.
     if tts:
         voice, speaker = VOICES[0][0], int(asked["voice"]) if str(asked.get("voice", "")).isdigit() else 3
@@ -1198,12 +1196,6 @@ async def _record(args, voice: str) -> None:
 
 async def _say(args, voice: str, phrase: str) -> bytes:
     """One short session in which the model is asked, in writing, to say ``phrase`` and nothing else."""
-    from aws_sdk_bedrock_runtime.models import (
-        BidirectionalInputPayloadPart,
-        InvokeModelWithBidirectionalStreamInputChunk,
-        InvokeModelWithBidirectionalStreamOperationInput,
-    )
-
     bedrock = await client(args.aws_region, args.aws_profile)
     stream = await bedrock.invoke_model_with_bidirectional_stream(InvokeModelWithBidirectionalStreamOperationInput(model_id=MODEL))
 
