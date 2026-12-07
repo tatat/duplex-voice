@@ -1,6 +1,10 @@
 """Several pages in one Nova Sonic room, saying what they are told to, and what each of them got back.
 
     python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] SCRIPT
+    python scripts/room_client.py --runtime ARN --aws-profile PROFILE SCRIPT      # the app on AgentCore Runtime
+
+With --runtime the pages go straight to the Runtime that takes SigV4 (``terraform output -raw runtime_arn``),
+signed as the AWS profile, and the room's container is asked for the voices first, as the page does.
 
 SCRIPT is a JSON list of steps, each one of:
 
@@ -24,6 +28,9 @@ from pathlib import Path
 
 import aiohttp
 import numpy as np
+from yarl import URL
+
+from duplex_voice import remote
 
 RATE, FRAME = 24_000, 480  # 20 ms frames, as the page's worklet sends them
 VOICES = [8, 2, 13, 14]  # VOICEVOX speakers for the pages: not the room's own voice
@@ -56,6 +63,9 @@ async def main() -> None:
     parser.add_argument("--engine", default="http://127.0.0.1:50021")
     parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
     parser.add_argument("--gate", action="store_true", help="begin as a meeting")
+    parser.add_argument("--runtime", metavar="ARN", help="the app on AgentCore Runtime (AWS_IAM), instead of --url")
+    parser.add_argument("--aws-profile")
+    parser.add_argument("--aws-region", default="ap-northeast-1")
     args = parser.parse_args()
     steps = json.loads(Path(args.script).read_text(encoding="utf-8"))
     began = time.monotonic()
@@ -64,7 +74,21 @@ async def main() -> None:
     def log(name: str, text: str) -> None:
         print(f"{time.monotonic() - began:7.2f}  {name:>6}  {text}", flush=True)
 
+    async def connect(http: aiohttp.ClientSession):
+        if not args.runtime:
+            return await http.ws_connect(f"{args.url}?room={args.room}")
+        session = remote.room_session(args.room)
+        url, headers = await asyncio.to_thread(remote.signed, args.runtime, args.aws_region, args.aws_profile, session)
+        return await http.ws_connect(URL(url, encoded=True), headers=headers, max_msg_size=0, heartbeat=20)
+
     async with aiohttp.ClientSession() as http:
+        if args.runtime:  # as the page does on opening: the room's container wakes meanwhile
+            asked = time.monotonic()
+            found = await asyncio.to_thread(
+                remote.ask, args.runtime, args.aws_region, args.aws_profile, remote.room_session(args.room), {"op": "speakers"},
+            )
+            log("-", f"voices: {len(found.get('speakers', []))}, in {time.monotonic() - asked:.2f} s")
+
         async def receive(page: Page) -> None:
             async for message in page.ws:
                 if message.type == aiohttp.WSMsgType.BINARY:
@@ -104,7 +128,7 @@ async def main() -> None:
         for step in steps:
             if "join" in step:
                 page = pages[step["join"]] = Page(step["join"], VOICES[len(pages) % len(VOICES)])
-                page.ws = await http.ws_connect(f"{args.url}?room={args.room}")
+                page.ws = await connect(http)
                 await page.ws.send_json({"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate})
                 page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
                 await asyncio.wait_for(page.started.wait(), 120)  # a Runtime may have to start first

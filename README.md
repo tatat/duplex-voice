@@ -86,11 +86,14 @@ http://127.0.0.1:8787 を開く。
 
 ```mermaid
 flowchart LR
-    Browser["ブラウザー"] -- "HTTP / WebSocket" --> Relay["中継（手元）<br/>--remote"]
-    Relay -- "SigV4 署名付き WebSocket" --> Runtime
+    Browser["ブラウザー<br/>build/page を静的に配る"] -- "ログイン" --> Cognito["Cognito<br/>ユーザープール"]
+    Browser -- "トークン付き WebSocket<br/>と /invocations" --> RuntimeJWT
+    Script["スクリプト<br/>room_client.py"] -- "SigV4 署名付き" --> RuntimeIAM
 
     subgraph AWS["AWS"]
-        Runtime["AgentCore Runtime<br/>アプリ本体<br/>(Dockerfile.slim)"]
+        RuntimeJWT["AgentCore Runtime（JWT 認証）<br/>人が使う入口"]
+        RuntimeIAM["AgentCore Runtime（IAM 認証）<br/>スクリプトで試す入口"]
+        App["アプリ本体<br/>(Dockerfile.slim)"]
         Sonic["Nova 2.5 Sonic"]
         Transcribe["Transcribe"]
         Bedrock["Claude (Bedrock)"]
@@ -99,18 +102,23 @@ flowchart LR
         ECR["ECR"]
     end
 
-    Runtime --> Sonic
-    Runtime --> Transcribe
-    Runtime --> Bedrock
-    Runtime -.-> Search
-    Runtime -- "署名付きで呼ぶ" --> Lambda
-    ECR -. イメージ .-> Runtime
+    RuntimeJWT --> App
+    RuntimeIAM --> App
+    App --> Sonic
+    App --> Transcribe
+    App --> Bedrock
+    App -.-> Search
+    App -- "署名付きで呼ぶ" --> Lambda
+    ECR -. イメージ .-> App
     ECR -. イメージ .-> Lambda
 ```
 
-- **AgentCore Runtime**：アプリ本体のコンテナ（`deploy/Dockerfile.slim`）。`--runtime` で Runtime の決まりの形（8080、`/ping`、`/invocations`、`/ws`）になる。
+- **AgentCore Runtime**：アプリ本体のコンテナ（`deploy/Dockerfile.slim`）。`--runtime` で Runtime の決まりの形（8080、`/ping`、`/invocations`、`/ws`）になる。同じイメージで入口が 2 つある。1 つの Runtime は JWT と SigV4 の片方しか受け付けないため。
+  - **JWT 認証**（`deploy/terraform/cognito.tf`）：人が使う。ページが Cognito でログインし、トークンを付けて直接つなぐ。
+  - **IAM 認証**（`deploy/terraform/main.tf`）：スクリプトから試すときに使う。AWS の資格情報で署名する。
+- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の場所）を `build/page/` に作る。静的に配るだけでよい（[direct.js](duplex_voice/web/direct.js)）。
+- **Cognito**：ユーザーは管理者が入れる。自分で登録はできない。Entra ID とのつなぎ込みはまだ（[docs/cognito.md](docs/cognito.md)）。
 - **Lambda**：VOICEVOX のエンジンだけ（`deploy/Dockerfile.voicevox-lambda`）。公式イメージに Lambda Web Adapter を足したもので、関数 URL から署名付きで呼ぶ。arm64、10GB、4 スレッド、応答はできた分から返す。
-- **中継**：Runtime は AWS の署名がないと呼べないので、手元のサーバーがページを出し、WebSocket に署名を付けて渡す。
 
 ```bash
 export AWS_PROFILE=PROFILE TF_VAR_profile=PROFILE                                    # 使う AWS CLI のプロファイル
@@ -118,11 +126,20 @@ cd deploy/terraform
 terraform init
 terraform apply -target=aws_ecr_repository.app -target=aws_ecr_repository.voicevox   # 1. イメージの置き場所
 ../push.sh v1 && ../push-voicevox.sh                                                 # 2. イメージを作って上げる
-terraform apply -var image_tag=v1                                                    # 3. ロール、Lambda、Runtime
-cd ../.. && .venv/bin/python -m duplex_voice --remote "$(cd deploy/terraform && terraform output -raw runtime_arn)" --aws-profile "$AWS_PROFILE" --port 8792
+terraform apply -var image_tag=v1                                                    # 3. ロール、Lambda、Runtime、Cognito
+POOL=$(terraform output -raw user_pool_id)
+aws cognito-idp admin-create-user --user-pool-id "$POOL" --username NAME --message-action SUPPRESS
+aws cognito-idp admin-set-user-password --user-pool-id "$POOL" --username NAME --password 'PASSWORD' --permanent   # 4. 使う人
+cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d build/page 8795                        # 5. ページ
 ```
 
-http://127.0.0.1:8792 を開く。消すときは `terraform destroy`。
+http://127.0.0.1:8795 を開き、4 のユーザーでログインする。同じアドレス（`?room=…` 付き）を開いた人は同じ会話に入る。消すときは `terraform destroy`。
+
+スクリプトから試すとき（ログインなし、IAM 認証の Runtime）：
+
+```bash
+.venv/bin/python scripts/room_client.py --runtime "$(cd deploy/terraform && terraform output -raw runtime_arn)" --aws-profile "$AWS_PROFILE" SCRIPT.json
+```
 
 測ってわかったこと：
 
@@ -135,7 +152,7 @@ http://127.0.0.1:8792 を開く。消すときは `terraform destroy`。
 
 - 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。
 - Sonic は相手の声で話を止める。止めるのを弱める設定はないので、`--sonic-asides over` では届いている分を最後まで流す。
-- 実運用（Cognito のトークンでブラウザーから Runtime に直接つなぐ形）はまだ試していない。案は [docs/cognito.md](docs/cognito.md)。
+- ページはまだ手元から配っている。CloudFront と S3 に置くこと、Entra ID とつなぐことはまだ（[docs/cognito.md](docs/cognito.md)）。
 - 部屋は Runtime のセッションごとに分かれるので、新しい部屋ではコンテナが起きるまで待つ。ページを開いたときに起こし始めるので、話し始めるまでに 3〜4 秒あれば待たない（[docs/rooms.md](docs/rooms.md)）。
 
 ## ファイル
@@ -145,8 +162,9 @@ http://127.0.0.1:8792 を開く。消すときは `terraform destroy`。
 - `duplex_voice/tts.py` VOICEVOX（手元、または Lambda の URL）と Polly
 - `duplex_voice/recognizers.py` Whisper と Transcribe
 - `duplex_voice/websearch.py` AgentCore の Web 検索
-- `duplex_voice/aws.py` AWS の資格情報（CLI があれば CLI、なければコンテナのロール）
-- `duplex_voice/remote.py` 手元のページから Runtime への中継
+- `duplex_voice/aws.py` AWS の資格情報（botocore がプロファイルかコンテナのロールから取る）
+- `duplex_voice/remote.py` スクリプトから Runtime へ（SigV4 の署名、部屋のセッション）
+- `duplex_voice/web/direct.js` ページから Cognito でログインし、Runtime に直接つなぐ
 - `duplex_voice/probe.py` Runtime の中で CPU と合成の速さを測る
 - `duplex_voice/server.py` 起動とフラグ
 - `duplex_voice/conversation.py` `vad.py` `text.py` `llm.py` 最初のパイプライン（認識 → Haiku → 声、先回りと割り込み）

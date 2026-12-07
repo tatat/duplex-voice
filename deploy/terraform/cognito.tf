@@ -1,6 +1,6 @@
 # A trial of docs/cognito.md, without Entra ID: people in a Cognito user pool, and a second Runtime that lets
-# in whoever brings a token from it. The Runtime above (AWS_IAM, for the relay) stays as it is: one Runtime
-# takes either signatures or tokens, not both.
+# in whoever brings a token from it. The Runtime in main.tf (AWS_IAM) stays, for scripts that sign as the AWS
+# identity (scripts/room_client.py --runtime): one Runtime takes either signatures or tokens, not both.
 #
 #   aws cognito-idp admin-create-user --user-pool-id POOL --username NAME --message-action SUPPRESS
 #   aws cognito-idp admin-set-user-password --user-pool-id POOL --username NAME --password '…' --permanent

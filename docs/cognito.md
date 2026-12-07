@@ -1,6 +1,6 @@
 # Cognito（Entra ID 連携）で使う構成案
 
-いまは手元の中継（`--remote`）が AWS の署名を付けて Runtime につないでいる。これを、利用者が Entra ID でログインし、ブラウザーから Runtime に直接つなぐ形にする案。
+もとは手元の中継（`--remote`）が AWS の署名を付けて Runtime につないでいた。これを、利用者が Entra ID でログインし、ブラウザーから Runtime に直接つなぐ形にする案。Cognito だけで直接つなぐところまで作り、中継はなくした（下の「いま」は中継があったころの形）。
 
 **Entra ID なしの Cognito で、ページから Runtime に直接つないで話せた**（下の「試したこと」）。CloudFront と S3 にはまだ置いていない。Entra ID のところは、公式の文書を読んでわかったこと。
 
