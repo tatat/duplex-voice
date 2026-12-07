@@ -36,7 +36,7 @@ from aws_sdk_bedrock_runtime.models import (
 )
 from smithy_http.aio.crt import AWSCRTHTTPClient
 
-from . import aws, live, llm
+from . import aws, character, live, llm
 from .recognizers import TranscribeSession
 from .stretch import Stretch
 
@@ -325,7 +325,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
             {"contentStart": {"promptName": prompt, "contentName": "system", "type": "TEXT", "interactive": False, "role": "SYSTEM",
                               "textInputConfiguration": plain}},
             {"textInput": {"promptName": prompt, "contentName": "system",
-                           "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace])
+                           "content": _INSTRUCTIONS.format(persona=persona, pace=live.PACES[args.pace]) + character.BODY
                            + (_MEETING.format(name=names[0]) if names else "")
                            + (_ROOM if room.many else "")
                            + (_script(history) if how == "script" and history else "")
@@ -350,6 +350,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         return _history(those, named=room.many)
 
     turns: list[dict] = _seeded()  # the transcript, for Opus and for the next stream
+    director = character.Director(room.send_json)  # the creature in the pages' room, moved on what the voice says
     opening = time.monotonic()
     try:
         current = await connect(history_of(turns))
@@ -804,6 +805,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                         said = note("assistant", text + " ")
                         if state["opus"]:  # what was asked of the expert for it, and answered
                             said.setdefault("asked", []).append(state["opus"])
+                        director.said(turns)
                     gate["answered"] = True
                     state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
                     wait = now() - state["heard"]

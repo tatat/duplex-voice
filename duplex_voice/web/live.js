@@ -50,12 +50,33 @@ function liveSaid(role, event) {
   if (event.end_ms != null) turn.end = event.end_ms;
   turn.el.firstChild.textContent = turn.text;
   $("log").scrollTop = $("log").scrollHeight;
-  if (role === "assistant") roomSaid(turn, turn.text, { opus: (turn.el.dataset.models ?? "").includes("opus") });
+  if (role === "assistant") {
+    roomSaid(turn, turn.text, { opus: (turn.el.dataset.models ?? "").includes("opus") });
+    if (engine === "gpt-live") liveMoveSoon(); // Nova Sonic's server asks for itself
+  }
   else roomHeard(turn, turn.text, turn.el.dataset.name);
   liveState = role === "user" ? "hearing" : "speaking";
   clearTimeout(liveQuiet);
   liveQuiet = setTimeout(() => { liveState = "idle"; show(); }, 1200);
   show();
+}
+
+// What the creature in the room is to do on what GPT-Live has just said (character.py, by Haiku): asked once the
+// words have paused, one question at a time.
+let liveMoveTimer = null, liveMoving = false;
+function liveMoveSoon() {
+  clearTimeout(liveMoveTimer);
+  liveMoveTimer = setTimeout(async () => {
+    if (liveMoving) return liveMoveSoon();
+    liveMoving = true;
+    try {
+      const turns = liveTurns.slice(-6).map(({ role, text }) => ({ role, text }));
+      const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }) });
+      const moved = response.ok ? await response.json() : null;
+      if (moved) roomEvent(moved);
+    } catch {} // the conversation goes on without it
+    finally { liveMoving = false; }
+  }, 500);
 }
 
 async function liveDelegated(delegation) {

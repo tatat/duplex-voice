@@ -22,7 +22,7 @@ from typing import AsyncIterator
 import aiohttp
 from aiohttp import web
 
-from . import llm, websearch
+from . import character, llm, websearch
 
 SESSIONS = "https://api.openai.com/v1/live/sessions"
 KEYCHAIN = "duplex-voice-openai"
@@ -82,7 +82,7 @@ def _config(model: str, asked: dict, pace: str = "normal") -> dict:
     voice = asked.get("voice") if asked.get("voice") in dict(VOICES) else VOICES[0][0]
     return {
         "model": model,
-        "instructions": _INSTRUCTIONS.format(persona=(asked.get("persona") or "").strip() or PERSONA, pace=PACES[pace]),
+        "instructions": _INSTRUCTIONS.format(persona=(asked.get("persona") or "").strip() or PERSONA, pace=PACES[pace]) + character.BODY,
         "audio": {"output": {"voice": voice}},
         "delegation": {"type": "client"},
     }
@@ -259,6 +259,16 @@ async def _delegate(request: web.Request) -> web.StreamResponse:
     return response
 
 
+async def _move(request: web.Request) -> web.Response:
+    """What the creature in the page's room is to do on what GPT-Live said last (character.py): an event, or null."""
+    turns = (await request.json()).get("turns") or []
+    began = time.monotonic()
+    moved = await character.direct(turns)
+    if moved:
+        print(f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+    return web.json_response(moved)
+
+
 async def _log(request: web.Request) -> web.Response:
     """A line from the page: who said what, and how long the reply took."""
     print((await request.json()).get("line", ""), flush=True)
@@ -271,4 +281,5 @@ def routes() -> list[web.RouteDef]:
         web.get("/ws/live", _relay),
         web.post("/api/live/delegate", _delegate),
         web.post("/api/live/log", _log),
+        web.post("/api/live/move", _move),
     ]
