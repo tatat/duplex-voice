@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import uuid
 from collections import deque
@@ -46,18 +47,14 @@ class Room:
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
         for one in list(self.members if to is None else to):
             if not one.ws.closed:
-                try:
+                with contextlib.suppress(Exception):  # gone meanwhile: its socket's end is heard elsewhere
                     await one.ws.send_json(data)
-                except Exception:  # noqa: BLE001, S110 - gone meanwhile: its socket's end is heard elsewhere
-                    pass
 
     async def send_bytes(self, data: bytes) -> None:
         for one in list(self.members):
             if not one.ws.closed:
-                try:
+                with contextlib.suppress(Exception):
                     await one.ws.send_bytes(data)
-                except Exception:  # noqa: BLE001, S110
-                    pass
 
 
 ROOMS: dict[str, Room] = {}

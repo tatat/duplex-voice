@@ -4,7 +4,7 @@ and what a (possibly unfinished) user utterance looks like."""
 from __future__ import annotations
 
 import re
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
 
 _BREAK = re.compile(r"[、。！？!?,.…\n]+")
 _SENTENCE_END = re.compile(r"[。！？!?\n]")
@@ -71,7 +71,7 @@ _CLOSED = re.compile(
 
 
 def turn_state(text: str) -> str:
-    """"closed": the utterance reads as finished; "open": the user is likely to go on; "unknown"."""
+    """ "closed": the utterance reads as finished; "open": the user is likely to go on; "unknown"."""
     if re.search(r"[？?]\s*$", text):
         return "closed"
     body = _TAIL.sub("", text)

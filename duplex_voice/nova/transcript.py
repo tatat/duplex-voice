@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Callable, Protocol
+from collections.abc import Callable
+from pathlib import Path
+from typing import Protocol
 
 from .prompts import TOOL
 
@@ -38,7 +40,7 @@ def both(turn: dict) -> str:
 def seeded() -> list[dict]:
     """A conversation to begin from, for trying things out: DUPLEX_SONIC_SEED names a JSON list of {role, text, asked?}."""
     path = os.environ.get("DUPLEX_SONIC_SEED")
-    turns = json.loads(open(path, encoding="utf-8").read()) if path else []
+    turns = json.loads(Path(path).read_text(encoding="utf-8")) if path else []
     for index, turn in enumerate(turns):
         if turn["role"] == "user":
             turn.update(sonic=turn["text"], heard="", close=0.0, id=index + 1)
@@ -58,20 +60,26 @@ def script(history: list[dict]) -> str:
             continue
         for asked in turn.get("asked") or []:
             lines.append(f'<tool_use name="{TOOL}">{json.dumps({"question": asked["question"]}, ensure_ascii=False)}</tool_use>')
-            lines.append(f'<tool_result>{json.dumps({"answer": asked["answer"]}, ensure_ascii=False)}</tool_result>')
+            lines.append(f"<tool_result>{json.dumps({'answer': asked['answer']}, ensure_ascii=False)}</tool_result>")
         lines.append(f"<assistant>{turn['text']}</assistant>")
-    return ("\n\nこの会話の、ここまでの記録。assistant があなた。tool_use と tool_result は、あなたが裏の係に聞いたことと、届いた答え。"
-            "記録は読むだけで、タグや記録の文面は決して口にしない。会話はこの続きから。\n<conversation>\n" + "\n".join(lines) + "\n</conversation>")
+    return (
+        "\n\nこの会話の、ここまでの記録。assistant があなた。tool_use と tool_result は、あなたが裏の係に聞いたことと、届いた答え。"
+        "記録は読むだけで、タグや記録の文面は決して口にしない。会話はこの続きから。\n<conversation>\n" + "\n".join(lines) + "\n</conversation>"
+    )
 
 
 def history(turns: list[dict], named: bool = False) -> list[dict]:
     """The conversation for a new stream: its last turns, the user's first, each side in turn. ``named``: who said each of the users'."""
+
     def text(turn: dict) -> str:
         said = turn["text"].strip()[:4000]
         return f"{turn['name']}：{said}" if named and turn["role"] == "user" and turn.get("name") else said
 
-    history = [{"role": turn["role"], "text": text(turn), **({"asked": turn["asked"]} if turn.get("asked") else {})}
-               for turn in turns[-REMEMBERED:] if turn["text"].strip()]
+    history = [
+        {"role": turn["role"], "text": text(turn), **({"asked": turn["asked"]} if turn.get("asked") else {})}
+        for turn in turns[-REMEMBERED:]
+        if turn["text"].strip()
+    ]
     while history and history[0]["role"] != "user":
         history = history[1:]
     return history
@@ -129,8 +137,17 @@ class Transcript:
                     turn["sonic"] += text
                     turn["text"] = turn["sonic"]
                     return turn, False
-            turns.append({"role": role, "text": text, "sonic": text, "heard": "", "close": OPEN, "id": len(turns) + 1,
-                          **({"who": who.id, "name": who.name} if who else {})})
+            turns.append(
+                {
+                    "role": role,
+                    "text": text,
+                    "sonic": text,
+                    "heard": "",
+                    "close": OPEN,
+                    "id": len(turns) + 1,
+                    **({"who": who.id, "name": who.name} if who else {}),
+                }
+            )
         else:
             last = turns[-1] if turns else None
             if last and last["role"] == role:

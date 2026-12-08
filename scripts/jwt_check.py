@@ -37,15 +37,19 @@ async def attempt(name: str, url: str, offered: list[str]) -> None:
             return
         # A browser drops a connection whose answer names no protocol it offered.
         chosen = ws.protocol
-        print(f"{name:>8}: connected in {time.monotonic() - began:.2f} s, subprotocol answered: "
-              f"{'none' if not chosen else 'the bare name' if chosen == 'base64UrlBearerAuthorization' else 'the one with the token'}")
+        print(
+            f"{name:>8}: connected in {time.monotonic() - began:.2f} s, subprotocol answered: "
+            f"{'none' if not chosen else 'the bare name' if chosen == 'base64UrlBearerAuthorization' else 'the one with the token'}"
+        )
         await ws.send_json({"type": "start", "voice": "3", "name": "jwt"})
         async for message in ws:
             if message.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
                 if event.get("type") in ("session.started", "error"):
-                    print(f"{name:>8}: {event['type']} in {time.monotonic() - began:.2f} s"
-                          f"{' ' + json.dumps(event.get('error'), ensure_ascii=False) if event['type'] == 'error' else ''}")
+                    print(
+                        f"{name:>8}: {event['type']} in {time.monotonic() - began:.2f} s"
+                        f"{' ' + json.dumps(event.get('error'), ensure_ascii=False) if event['type'] == 'error' else ''}"
+                    )
                     break
             elif message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                 print(f"{name:>8}: closed before the conversation began ({ws.close_code})")
@@ -63,8 +67,7 @@ async def main() -> None:
     args = parser.parse_args()
     token = args.token_file.read_text().strip()
     session = f"duplex-voice-jwt-{uuid.uuid4()}"
-    url = (f"wss://bedrock-agentcore.{args.region}.amazonaws.com/runtimes/{quote(args.arn, safe='')}/ws"
-           f"?X-Amzn-Bedrock-AgentCore-Runtime-Session-Id={session}")
+    url = f"wss://bedrock-agentcore.{args.region}.amazonaws.com/runtimes/{quote(args.arn, safe='')}/ws?X-Amzn-Bedrock-AgentCore-Runtime-Session-Id={session}"
     head, payload, signature = token.split(".")
     spoiled = f"{head}.{payload}.{signature[:-4]}{'AAAA' if signature[-4:] != 'AAAA' else 'BBBB'}"
     await attempt("token", url, protocols(token))

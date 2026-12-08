@@ -41,9 +41,7 @@ def voice_span(audio: np.ndarray) -> tuple[float, float]:
 
 
 async def transcribe(client: TranscribeStreamingClient, audio: np.ndarray, language: str) -> dict:
-    stream = await client.start_stream_transcription(
-        language_code=language, media_sample_rate_hz=RATE, media_encoding="pcm"
-    )
+    stream = await client.start_stream_transcription(language_code=language, media_sample_rate_hz=RATE, media_encoding="pcm")
     begin, end = voice_span(audio)
     pcm = (np.clip(np.concatenate([audio, np.zeros(2 * RATE, dtype=np.float32)]), -1, 1) * 32767).astype("<i2")
     started = time.monotonic()
@@ -80,9 +78,7 @@ async def transcribe(client: TranscribeStreamingClient, audio: np.ndarray, langu
 def credentials() -> StaticCredentialResolver:
     """What botocore finds (AWS_PROFILE included): it knows more sign-in kinds than the library."""
     exported = aws.exported()
-    return StaticCredentialResolver(
-        exported["AccessKeyId"], exported["SecretAccessKey"], exported.get("SessionToken")
-    )
+    return StaticCredentialResolver(exported["AccessKeyId"], exported["SecretAccessKey"], exported.get("SessionToken"))
 
 
 async def main() -> None:
@@ -103,10 +99,7 @@ async def main() -> None:
             cloud = await transcribe(client, audio, args.language)
             print(f"{file.name}  ({len(audio) / RATE:.1f} s)")
             print(f"  Whisper     {local['text']}   [{local['seconds']:.2f} s]")
-            print(
-                f"  Transcribe  {cloud['text']}   "
-                f"[first {fmt(cloud['first'])}  settled {fmt(cloud['settled'])}  final {fmt(cloud['final'])}]"
-            )
+            print(f"  Transcribe  {cloud['text']}   [first {fmt(cloud['first'])}  settled {fmt(cloud['settled'])}  final {fmt(cloud['final'])}]")
     finally:
         whisper.close()
 

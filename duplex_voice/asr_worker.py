@@ -25,8 +25,12 @@ def main() -> None:
 
     def transcribe(audio: np.ndarray, language: str | None) -> dict:
         return mlx_whisper.transcribe(
-            audio, path_or_hf_repo=repo, language=language, temperature=0.0,
-            condition_on_previous_text=False, verbose=None,
+            audio,
+            path_or_hf_repo=repo,
+            language=language,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            verbose=None,
         )
 
     transcribe(np.zeros(16_000, dtype=np.float32), "en")  # loads the model

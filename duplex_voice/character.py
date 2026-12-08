@@ -10,6 +10,7 @@ offers exactly what the page can draw. A call becomes one event for the pages, `
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import random
 import time
@@ -35,8 +36,10 @@ def _where() -> str:
 
 def _description(whose: str) -> str:
     return (
-        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n" + _where()
-        + "\n表情: " + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
+        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n"
+        + _where()
+        + "\n表情: "
+        + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
     )
 
 
@@ -107,7 +110,7 @@ async def direct(turns: list[dict]) -> dict | None:
         start = len(said) - 1
         while start > 0 and said[start - 1]["role"] != "user":
             start -= 1
-        said = said[max(0, start - 1):]
+        said = said[max(0, start - 1) :]
     lines = [f"{'user' if t['role'] == 'user' else 'assistant'}: {t['text'].strip()}" for t in said[-4:]]
     if not lines:
         return None
@@ -150,7 +153,10 @@ class Director:
                     print(f"  (the creature was not moved: {error})", flush=True)
                     moved = None
                 if moved:
-                    print(f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+                    print(
+                        f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}",
+                        flush=True,
+                    )
                     await self.send(moved)
                 recent, self.next = self.next, None
         finally:
@@ -171,7 +177,7 @@ def route(start: dict, place: str) -> list[dict]:
 
 def along(points: list[dict], walked: float) -> tuple[dict, bool]:
     """Where one is, ``walked`` tiles along ``points``, and whether that is the end."""
-    for a, b in zip(points, points[1:]):
+    for a, b in itertools.pairwise(points):
         length = ((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5
         if walked < length:
             k = walked / length
@@ -212,8 +218,12 @@ class Body:
     def state(self) -> dict:
         now = time.monotonic()
         return {
-            "type": "character.state", "from": self.start, "to": self.place, "elapsed": round(now - self.began, 3),
-            "act": self.act, "mode": self.mode,
+            "type": "character.state",
+            "from": self.start,
+            "to": self.place,
+            "elapsed": round(now - self.began, 3),
+            "act": self.act,
+            "mode": self.mode,
             "expression": self.expression if now < self.expression_until else "neutral",
             "expression_left": round(max(0.0, self.expression_until - now), 2),
         }

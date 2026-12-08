@@ -11,6 +11,7 @@ import re
 import time
 import uuid
 from collections import deque
+from collections.abc import Coroutine
 
 import aiohttp
 import numpy as np
@@ -19,8 +20,8 @@ from .. import character, live, llm
 from ..recognizers import TranscribeSession
 from ..stretch import Stretch
 from . import prompts, speech, transcript, wire
-from .memory import Memory
 from .asides import Asides, is_loud
+from .memory import Memory
 from .rooms import ROOMS, Participant, Room
 from .watcher import unasked
 
@@ -53,7 +54,9 @@ class Session:
             self.clips_of = self.voice
         # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
         # room: the page says so when the conversation starts, and may say otherwise at any time during it.
-        self.callable_by = [transcript.plain(name) for name in (self.args.sonic_gate or "").split(",") if transcript.plain(name)] if self.args.sonic_transcribe else []
+        self.callable_by = (
+            [transcript.plain(name) for name in (self.args.sonic_gate or "").split(",") if transcript.plain(name)] if self.args.sonic_transcribe else []
+        )
         gated = self.asked.get("gate") if isinstance(self.asked.get("gate"), bool) else self.args.sonic_gate_start == "on"
         self.names = list(self.callable_by) if gated else []  # empty: everything said is for the model
 
@@ -88,6 +91,7 @@ class Session:
 
         self.overseeing: set[asyncio.Future] = set()  # kept: a task nobody holds may be thrown away before it is done
 
+        self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation (aside)
         self.current: wire.Link | None = None  # the stream the conversation is on; set in run()
         self.pumps: dict[int, asyncio.Future] = {}  # what hears each stream out, by the stream's id
         self.began = 0.0  # when the first stream was open
@@ -115,12 +119,18 @@ class Session:
         if self.clips_of not in speech.HOLD:
             speech.HOLD[self.clips_of] = []
             # Kept: a task nobody holds may be thrown away before it is done.
-            speech.MAKING.append(asyncio.ensure_future(speech.synthesize(self.tts, self.speaker, self.holds, speech.HOLD[self.clips_of]) if self.tts else speech.record(self.args, self.voice)))
+            speech.MAKING.append(
+                asyncio.ensure_future(
+                    speech.synthesize(self.tts, self.speaker, self.holds, speech.HOLD[self.clips_of]) if self.tts else speech.record(self.args, self.voice)
+                )
+            )
         print(f"sonic session  {wire.MODEL}  {f'VOICEVOX {self.speaker}' if self.tts else self.voice}  room {self.room.key}", flush=True)
 
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
 
-        tasks = [asyncio.ensure_future(self.up()), asyncio.ensure_future(self.renew()), asyncio.ensure_future(self.avatar.live())] + ([asyncio.ensure_future(self.read())] if self.tts else [])
+        tasks = [asyncio.ensure_future(self.up()), asyncio.ensure_future(self.renew()), asyncio.ensure_future(self.avatar.live())] + (
+            [asyncio.ensure_future(self.read())] if self.tts else []
+        )
         if self.callable_by:
             tasks.append(asyncio.ensure_future(self.watch()))
         failure: Exception | None = None
@@ -175,6 +185,12 @@ class Session:
             if not p.ws.closed:
                 await p.ws.close()
 
+    def aside(self, work: Coroutine) -> None:
+        """Something to be done beside the conversation, which does not wait for it."""
+        task = asyncio.ensure_future(work)
+        self.loose.add(task)  # kept: a task nobody holds may be thrown away before it is done
+        task.add_done_callback(self.loose.discard)
+
     def post(self, data: dict) -> None:
         """To every page, without waiting for it."""
         sending = asyncio.ensure_future(self.room.send_json(data))
@@ -191,8 +207,13 @@ class Session:
         return {"name": turn["name"]} if self.room.many and turn.get("name") else {}
 
     def roster(self) -> dict:
-        return {"type": "room.members", "room": self.room.key, "members": [p.name for p in self.members],
-                "floor": self.floor["p"].name if self.floor["p"] else None, "many": self.room.many}
+        return {
+            "type": "room.members",
+            "room": self.room.key,
+            "members": [p.name for p in self.members],
+            "floor": self.floor["p"].name if self.floor["p"] else None,
+            "many": self.room.many,
+        }
 
     def give(self, p: Participant | None) -> None:
         """The model hears ``p``'s microphone from now on (None: nobody's)."""
@@ -217,31 +238,49 @@ class Session:
             if how == "reminder" and turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
                 said += "\n<system-reminder>この発言には ask_expert を呼んで、届いた答えを伝えた。</system-reminder>"
             past += wire.text(f"past-{index}", "USER" if turn["role"] == "user" else "ASSISTANT", said)
-        tools = [wire.tool(prompts.TOOL, "知識、計算、調べもの、考える必要のある質問を、裏の係に聞く。",
-                           {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]})]
+        tools = [
+            wire.tool(
+                prompts.TOOL,
+                "知識、計算、調べもの、考える必要のある質問を、裏の係に聞く。",
+                {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
+            )
+        ]
         if self.names:
-            tools.append(wire.tool(prompts.LEAVE, "自分とのやりとりが終わったとき、または聞こえた発言が自分に向けたものでないときに、会話から下がって聞くだけに戻る。",
-                                   {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}))
+            tools.append(
+                wire.tool(
+                    prompts.LEAVE,
+                    "自分とのやりとりが終わったとき、または聞こえた発言が自分に向けたものでないときに、会話から下がって聞くだけに戻る。",
+                    {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]},
+                )
+            )
         if self.args.sonic_body == "sonic":
             tools.append(character.SPEC)
         await link.send(
-            {"sessionStart": {
-                "inferenceConfiguration": {"maxTokens": 1024, "topP": 0.9, "temperature": 0.7},
-                "turnDetectionConfiguration": {"endpointingSensitivity": self.args.sonic_endpointing},
-            }},
-            {"promptStart": {
-                "promptName": wire.PROMPT,
-                "textOutputConfiguration": wire.PLAIN,
-                "audioOutputConfiguration": {**wire.AUDIO, "voiceId": self.voice},
-                "toolUseOutputConfiguration": {"mediaType": "application/json"},
-                "toolConfiguration": {"tools": tools},
-            }},
-            *wire.text("system", "SYSTEM", prompts.INSTRUCTIONS.format(persona=self.persona, pace=live.PACES[self.args.pace])
-                       + (character.BODY_TOOL if self.args.sonic_body == "sonic" else character.BODY)
-                       + (prompts.MEETING.format(name=self.names[0]) if self.names else "")
-                       + (prompts.ROOM if self.room.many else "")
-                       + (transcript.script(history) if how == "script" and history else "")
-                       + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else "")),
+            {
+                "sessionStart": {
+                    "inferenceConfiguration": {"maxTokens": 1024, "topP": 0.9, "temperature": 0.7},
+                    "turnDetectionConfiguration": {"endpointingSensitivity": self.args.sonic_endpointing},
+                }
+            },
+            {
+                "promptStart": {
+                    "promptName": wire.PROMPT,
+                    "textOutputConfiguration": wire.PLAIN,
+                    "audioOutputConfiguration": {**wire.AUDIO, "voiceId": self.voice},
+                    "toolUseOutputConfiguration": {"mediaType": "application/json"},
+                    "toolConfiguration": {"tools": tools},
+                }
+            },
+            *wire.text(
+                "system",
+                "SYSTEM",
+                prompts.INSTRUCTIONS.format(persona=self.persona, pace=live.PACES[self.args.pace])
+                + (character.BODY_TOOL if self.args.sonic_body == "sonic" else character.BODY)
+                + (prompts.MEETING.format(name=self.names[0]) if self.names else "")
+                + (prompts.ROOM if self.room.many else "")
+                + (transcript.script(history) if how == "script" and history else "")
+                + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else ""),
+            ),
             *past,
             wire.microphone(),
         )
@@ -252,11 +291,14 @@ class Session:
 
     def to_tell(self) -> list[dict]:
         """What a new stream is told word for word: the turns after the notes."""
-        return self.history_of(self.turns[self.memory.upto:])
+        return self.history_of(self.turns[self.memory.upto :])
 
     async def moved(self, event: dict) -> None:
         """The creature in the pages' room is to move: said when, after the last words heard."""
-        print(f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+        print(
+            f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}",
+            flush=True,
+        )
         await self.avatar.move(event)
 
     async def send(self, *events: dict) -> None:
@@ -286,8 +328,11 @@ class Session:
         if len(self.people) > 1:
             # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
             cut = max(0, len(self.turns) - RECENT)
-            past = [{"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **self.named(t)}
-                    for t in self.turns[cut:] if t["text"].strip()]
+            past = [
+                {"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **self.named(t)}
+                for t in self.turns[cut:]
+                if t["text"].strip()
+            ]
             await self.room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
             if cut:
                 summing = asyncio.ensure_future(self.catch_up(p, cut))
@@ -320,7 +365,7 @@ class Session:
         """The voice, to every page; and until when they will be playing it, as far as can be told from here."""
         self.state["until"] = max(time.monotonic() + 0.25, self.state["until"]) + len(pcm) / 48000
         for at in range(0, len(pcm), FRAME):  # a sentence in one frame is more than some carriers pass
-            await self.room.send_bytes(pcm[at:at + FRAME])
+            await self.room.send_bytes(pcm[at : at + FRAME])
 
     async def hush(self) -> None:
         """Someone has cut in: what is waiting to be played, or to be read out, is dropped, on every page."""
@@ -392,10 +437,20 @@ class Session:
         turn, begun = self.log.heard(p, middle, text)
         if begun:
             self.memory.grown()
-        print(f"transcribe <- {f'{p.name}: ' if self.room.many else ''}{text}"
-              + (f"   (sonic: {turn['sonic'].strip()})" if turn["sonic"].strip() else "   (sonic: nothing)"), flush=True)
-        self.post({"type": "session.input_transcript.other", "turn": turn["id"], "text": turn["heard"], "same": transcript.same(turn["heard"], turn["sonic"]),
-              **self.named(turn)})
+        print(
+            f"transcribe <- {f'{p.name}: ' if self.room.many else ''}{text}"
+            + (f"   (sonic: {turn['sonic'].strip()})" if turn["sonic"].strip() else "   (sonic: nothing)"),
+            flush=True,
+        )
+        self.post(
+            {
+                "type": "session.input_transcript.other",
+                "turn": turn["id"],
+                "text": turn["heard"],
+                "same": transcript.same(turn["heard"], turn["sonic"]),
+                **self.named(turn),
+            }
+        )
 
     async def script(self) -> list[dict]:
         """The transcript for Opus: both hearings of what was said, the ears' of the words just said final or not."""
@@ -479,8 +534,11 @@ class Session:
                 last = self.log.last_user()
                 if last and last["id"] != self.watching["turn"] and not self.state["asking"] and self.gate["open"] and not link.fresh:
                     began = time.monotonic()
-                    recent = [{"role": t["role"], "text": self.spoken(t), **({"asked": t["asked"]} if t.get("asked") else {})}
-                              for t in self.turns[-6:] if t["text"].strip()]
+                    recent = [
+                        {"role": t["role"], "text": self.spoken(t), **({"asked": t["asked"]} if t.get("asked") else {})}
+                        for t in self.turns[-6:]
+                        if t["text"].strip()
+                    ]
                     try:
                         kind, question = await unasked(recent)
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
@@ -501,8 +559,15 @@ class Session:
                     while question and time.monotonic() < patience and (not self.lines.empty() or time.monotonic() < self.state["until"] + 0.3):
                         await asyncio.sleep(0.1)
                     still = self.log.last_user()
-                    if (question and link is self.current and asks == self.state["asks"] and not self.state["asking"] and still is last
-                            and not self.state["hearing"] and self.gate["open"]):
+                    if (
+                        question
+                        and link is self.current
+                        and asks == self.state["asks"]
+                        and not self.state["asking"]
+                        and still is last
+                        and not self.state["hearing"]
+                        and self.gate["open"]
+                    ):
                         self.watching["turn"], self.watching["wrote"] = last["id"], question
                         print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
                         self.tell(f"Haiku: 裏の係に聞いていなかったので、聞き直させた: {question}")
@@ -527,7 +592,7 @@ class Session:
         while True:
             try:
                 p, message = await (asyncio.wait_for(self.room.inbox.get(), GRACE) if not self.members and self.people else self.room.inbox.get())
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 print(f"room {self.room.key}: nobody came back", flush=True)
                 return
             if message == "join":
@@ -572,12 +637,11 @@ class Session:
                 return
         else:
             loud = is_loud(data)
-            if self.floor["p"] is None:
-                if len(self.members) == 1 or loud:
-                    self.give(p)
-                    for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough
-                        self.recent.append(frame)
-                        await self.send(wire.audio(frame))
+            if self.floor["p"] is None and (len(self.members) == 1 or loud):
+                self.give(p)
+                for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough
+                    self.recent.append(frame)
+                    await self.send(wire.audio(frame))
             p.lately.append(data)
             if self.floor["p"] is not p:
                 if self.floor["p"] is None and pacer:
@@ -621,8 +685,15 @@ class Session:
 
     async def down(self, link: wire.Link) -> None:
         """What a stream sends, each kind of event to its own method below."""
-        on = {"audioOutput": self.voiced, "userSpeechStart": self.speech_began, "userSpeechEnd": self.speech_ended,
-              "contentStart": self.content_began, "textOutput": self.written, "toolUse": self.tool_used, "contentEnd": self.content_ended}
+        on = {
+            "audioOutput": self.voiced,
+            "userSpeechStart": self.speech_began,
+            "userSpeechEnd": self.speech_ended,
+            "contentStart": self.content_began,
+            "textOutput": self.written,
+            "toolUse": self.tool_used,
+            "contentEnd": self.content_ended,
+        }
         async for kind, body in link.events():
             if link is not self.current:
                 continue  # let go: only heard out to its end
@@ -691,8 +762,9 @@ class Session:
         await self.avatar.heard()
         self.state["speaking"] = False
         print(f"user       <- {text}", flush=True)
-        await self.room.send_json({"type": "session.input_transcript.delta", "delta": text, "end_ms": max(self.state["heard"], 1),
-                                   "turn": turn["id"], **self.named(turn)})
+        await self.room.send_json(
+            {"type": "session.input_transcript.delta", "delta": text, "end_ms": max(self.state["heard"], 1), "turn": turn["id"], **self.named(turn)}
+        )
 
     async def about_to_say(self, text: str) -> None:
         """What is about to be said; the same text comes again as FINAL once it has been."""
@@ -750,8 +822,11 @@ class Session:
             # Named, and it steps back without a word (going by how the talk before had ended): it is told to answer.
             print(f"  (the model would step back just after being named: told to answer instead: {reason})", flush=True)
             self.gate["answered"] = True
-            await link.send(*wire.tool_result(
-                body["toolUseId"], {"error": "いま名前を呼ばれたところなので、下がれない。呼ばれたことに声で応える。"}, "tool-" + uuid.uuid4().hex[:8]))
+            await link.send(
+                *wire.tool_result(
+                    body["toolUseId"], {"error": "いま名前を呼ばれたところなので、下がれない。呼ばれたことに声で応える。"}, "tool-" + uuid.uuid4().hex[:8]
+                )
+            )
         elif self.gate["open"] and self.names:
             self.gate["open"], link.fresh = False, True  # and whatever it says after all goes unsaid
             self.shut()
@@ -790,7 +865,7 @@ class Session:
         history = self.to_tell()
         fresh = await self.connect(history, self.memory.text)
         if calm and (self.state["asking"] or self.state["opus"] or self.gate["opening"] or history != self.to_tell()):
-            asyncio.ensure_future(fresh.close())
+            self.aside(fresh.close())
             return False
         if self.state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
             fresh.fresh = False
@@ -802,9 +877,12 @@ class Session:
         if spare:
             print(f"  (a spare stream told {len(history)} turns is ready)", flush=True)
         else:
-            print(f"sonic stream renewed at {int(time.monotonic() - self.began)} s, with {len(history)} turns{' and a summary' if self.memory.text else ''}", flush=True)
+            print(
+                f"sonic stream renewed at {int(time.monotonic() - self.began)} s, with {len(history)} turns{' and a summary' if self.memory.text else ''}",
+                flush=True,
+            )
             self.tell(f"接続をつなぎ直した（直近 {len(history)} 発言{'と要約' if self.memory.text else ''}を引き継ぎ）", "renew", done=True)
-        asyncio.ensure_future(self.retire(old))
+        self.aside(self.retire(old))
         return True
 
     async def call(self, p: Participant, start: float, end: float) -> None:
@@ -834,16 +912,21 @@ class Session:
             if link is not old:
                 self.current = link
                 self.pumps[id(link)] = asyncio.ensure_future(self.pump(link))
-                asyncio.ensure_future(self.retire(old))
+                self.aside(self.retire(old))
             link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to
             if p not in self.members:
                 raise RuntimeError(f"{p.name} は出ていった")
             self.give(p)
             self.gate["open"], self.gate["touched"], self.gate["answered"] = True, time.monotonic(), False
-            print(f"gate opened{f' by {p.name}' if self.room.many else ''}: the name was heard {end - start:.1f} s into the utterance; "
-                  f"{'the spare stream was ready' if ready else f'a stream told {len(history)} turns was opened in {opened - seen:.2f} s'}; "
-                  f"{played / 50:.1f} s of the microphone played to it in {time.monotonic() - opened:.2f} s", flush=True)
-            self.tell(f"{f'{p.name} に' if self.room.many else ''}呼ばれたので Nova Sonic に聞かせている（{'予備の接続' if ready else f'接続に {opened - seen:.1f} 秒'}）")
+            print(
+                f"gate opened{f' by {p.name}' if self.room.many else ''}: the name was heard {end - start:.1f} s into the utterance; "
+                f"{'the spare stream was ready' if ready else f'a stream told {len(history)} turns was opened in {opened - seen:.2f} s'}; "
+                f"{played / 50:.1f} s of the microphone played to it in {time.monotonic() - opened:.2f} s",
+                flush=True,
+            )
+            self.tell(
+                f"{f'{p.name} に' if self.room.many else ''}呼ばれたので Nova Sonic に聞かせている（{'予備の接続' if ready else f'接続に {opened - seen:.1f} 秒'}）"
+            )
         except Exception as error:  # noqa: BLE001
             print(f"gate not opened: {error}", flush=True)
             self.tell(f"呼ばれたが、Nova Sonic に聞かせられなかった: {error}")
@@ -893,7 +976,9 @@ class Session:
             self.tell("接続のつなぎ直しを待っている（会話の切れ目で行う）", "renew")
             try:
                 while True:
-                    while time.monotonic() < patience and (self.state["asking"] or self.state["opus"] or self.state["hearing"] or time.monotonic() < self.state["until"] + 0.5):
+                    while time.monotonic() < patience and (
+                        self.state["asking"] or self.state["opus"] or self.state["hearing"] or time.monotonic() < self.state["until"] + 0.5
+                    ):
                         await asyncio.sleep(0.1)
                     if await self.switch(calm=time.monotonic() < patience):
                         break

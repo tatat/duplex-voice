@@ -20,7 +20,9 @@ class Transcriber:
         self.sample_rate = sample_rate
         self._lock = threading.Lock()
         self._process = subprocess.Popen(
-            [sys.executable, "-m", "duplex_voice.asr_worker", repo], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [sys.executable, "-m", "duplex_voice.asr_worker", repo],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
         )
         if not self._process.stdout.readline():
             raise RuntimeError("the speech recognizer did not start")

@@ -38,9 +38,9 @@ async def run(asked: dict, url: str) -> dict:
         "load": os.getloadavg(),
     }
     try:
-        with open("/proc/meminfo") as memory:
+        with open("/proc/meminfo") as memory:  # noqa: ASYNC230 - two lines of /proc, asked for once
             found["memory"] = memory.readline().split(":")[1].strip()
-        with open("/proc/cpuinfo") as cpu:
+        with open("/proc/cpuinfo") as cpu:  # noqa: ASYNC230
             found["cpu"] = sorted({line.split(":")[1].strip() for line in cpu if line.startswith(("model name", "CPU part", "BogoMIPS"))})
     except OSError:
         pass
@@ -50,8 +50,17 @@ async def run(asked: dict, url: str) -> dict:
         return found
     port = 50031
     engine = await asyncio.create_subprocess_exec(
-        "gosu", "user", ENGINE, "--host", "127.0.0.1", "--port", str(port), "--cpu_num_threads", str(int(threads)),
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        "gosu",
+        "user",
+        ENGINE,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--cpu_num_threads",
+        str(int(threads)),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     try:
         other = f"http://127.0.0.1:{port}"

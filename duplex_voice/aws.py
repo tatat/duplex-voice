@@ -32,7 +32,9 @@ def exported(profile: str | None = None) -> dict:
     frozen = found.get_frozen_credentials()
     expires = getattr(found, "_expiry_time", None)
     return {
-        "AccessKeyId": frozen.access_key, "SecretAccessKey": frozen.secret_key, "SessionToken": frozen.token,
+        "AccessKeyId": frozen.access_key,
+        "SecretAccessKey": frozen.secret_key,
+        "SessionToken": frozen.token,
         "Expiration": expires.isoformat() if expires else None,
     }
 
@@ -50,7 +52,8 @@ class Resolver:
 
         found = await asyncio.get_running_loop().run_in_executor(None, exported, self.profile)
         return AWSCredentialsIdentity(
-            access_key_id=found["AccessKeyId"], secret_access_key=found["SecretAccessKey"], session_token=found.get("SessionToken"),
+            access_key_id=found["AccessKeyId"],
+            secret_access_key=found["SecretAccessKey"],
+            session_token=found.get("SessionToken"),
             expiration=datetime.fromisoformat(found["Expiration"]) if found.get("Expiration") else None,
         )
-

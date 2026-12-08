@@ -49,8 +49,14 @@ def test_a_sound_that_lasts_is_let_through_from_its_beginning():
 
 def test_events_for_the_wire():
     start, said, end = wire.text("line", "USER", "やあ", interactive=True)
-    assert start["contentStart"] == {"promptName": "prompt", "contentName": "line", "type": "TEXT", "interactive": True, "role": "USER",
-                                     "textInputConfiguration": {"mediaType": "text/plain"}}
+    assert start["contentStart"] == {
+        "promptName": "prompt",
+        "contentName": "line",
+        "type": "TEXT",
+        "interactive": True,
+        "role": "USER",
+        "textInputConfiguration": {"mediaType": "text/plain"},
+    }
     assert said == {"textInput": {"promptName": "prompt", "contentName": "line", "content": "やあ"}}
     assert end == {"contentEnd": {"promptName": "prompt", "contentName": "line"}}
     start, result, _ = wire.tool_result("use-1", {"answer": "富士山"}, "tool-1")

@@ -17,7 +17,7 @@ import json
 import os
 import re
 import time
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
 
 import aiohttp
 from aiohttp import web
@@ -69,8 +69,13 @@ async def api_key() -> str:
         _key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not _key:
         process = await asyncio.create_subprocess_exec(
-            "security", "find-generic-password", "-s", KEYCHAIN, "-w",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            "security",
+            "find-generic-password",
+            "-s",
+            KEYCHAIN,
+            "-w",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         out, _ = await process.communicate()
         _key = out.decode().strip() if process.returncode == 0 else ""
@@ -106,7 +111,10 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
     async with aiohttp.ClientSession() as http:
         try:
             upstream = await http.ws_connect(
-                SESSIONS.replace("https://", "wss://"), headers={"Authorization": f"Bearer {key}"}, max_msg_size=0, heartbeat=20,
+                SESSIONS.replace("https://", "wss://"),
+                headers={"Authorization": f"Bearer {key}"},
+                max_msg_size=0,
+                heartbeat=20,
             )
         except aiohttp.WSServerHandshakeError as error:
             print(f"live session failed: {error.status} {error.message}", flush=True)
@@ -125,9 +133,7 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
                     if seconds > allowance:
                         continue
                     allowance -= seconds
-                    await upstream.send_str(
-                        '{"type":"session.input_audio.append","audio":"' + base64.b64encode(message.data).decode() + '"}'
-                    )
+                    await upstream.send_str('{"type":"session.input_audio.append","audio":"' + base64.b64encode(message.data).decode() + '"}')
                 elif message.type == aiohttp.WSMsgType.TEXT:
                     await upstream.send_str(message.data)
 
@@ -166,10 +172,15 @@ async def _session(request: web.Request) -> web.Response:
         return web.json_response({"error": "OpenAI の API キーがサーバーに設定されていません。"}, status=503)
     args = request.app["args"]
     session = _config(args.live_model, body, args.pace)
-    async with aiohttp.ClientSession() as http, http.post(
-        SESSIONS, json={"session": session, "transport": {"type": "webrtc", "sdp": body["sdp"]}},
-        headers={"Authorization": f"Bearer {key}"}, timeout=aiohttp.ClientTimeout(total=30),
-    ) as response:
+    async with (
+        aiohttp.ClientSession() as http,
+        http.post(
+            SESSIONS,
+            json={"session": session, "transport": {"type": "webrtc", "sdp": body["sdp"]}},
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response,
+    ):
         result = await response.json(content_type=None)
         if response.status >= 300:
             message = (result.get("error") or {}).get("message") if isinstance(result, dict) else None
@@ -196,9 +207,7 @@ async def think(turns: list[dict], question: str = "", tell=None) -> AsyncIterat
         return text
 
     system = _BACKEND.format(now=llm.now()) + (_SEARCH if websearch.enabled() else "")
-    messages: list[dict] = [
-        {"role": "user", "content": f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")}
-    ]
+    messages: list[dict] = [{"role": "user", "content": f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")}]
     written, first = "", False
     try:
         for _ in range(4):  # an answer, or searches and then an answer
@@ -217,7 +226,7 @@ async def think(turns: list[dict], question: str = "", tell=None) -> AsyncIterat
                     if not first and end and written[: end.end()].strip():
                         first = True
                         yield said(written[: end.end()].strip())
-                        written = written[end.end():]
+                        written = written[end.end() :]
                 final = await stream.get_final_message()
             if final.stop_reason != "tool_use":
                 break
@@ -229,9 +238,10 @@ async def think(turns: list[dict], question: str = "", tell=None) -> AsyncIterat
             found = await asyncio.gather(*(websearch.search(str(call.input.get("query", ""))) for call in calls))
             messages += [
                 {"role": "assistant", "content": final.content},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": call.id, "content": text} for call, text in zip(calls, found)
-                ]},
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": call.id, "content": text} for call, text in zip(calls, found, strict=True)],
+                },
             ]
         if final.stop_reason == "refusal":
             written, first = ("" if first else "その内容には答えられない。"), True

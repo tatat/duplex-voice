@@ -24,9 +24,20 @@ MODEL = "amazon.nova-2-5-sonic"
 VOICES = [("tiffany", "tiffany（女性・多言語）"), ("matthew", "matthew（男性・多言語）")] + [
     (name, f"{name}（{locale}）")
     for name, locale in (
-        ("amy", "英"), ("olivia", "豪"), ("kiara", "印・女性"), ("arjun", "印・男性"), ("ambre", "仏・女性"),
-        ("florian", "仏・男性"), ("beatrice", "伊・女性"), ("lorenzo", "伊・男性"), ("tina", "独・女性"),
-        ("lennart", "独・男性"), ("lupe", "西・女性"), ("carlos", "西・男性"), ("carolina", "葡・女性"), ("leo", "葡・男性"),
+        ("amy", "英"),
+        ("olivia", "豪"),
+        ("kiara", "印・女性"),
+        ("arjun", "印・男性"),
+        ("ambre", "仏・女性"),
+        ("florian", "仏・男性"),
+        ("beatrice", "伊・女性"),
+        ("lorenzo", "伊・男性"),
+        ("tina", "独・女性"),
+        ("lennart", "独・男性"),
+        ("lupe", "西・女性"),
+        ("carlos", "西・男性"),
+        ("carolina", "葡・女性"),
+        ("leo", "葡・男性"),
     )
 ]
 
@@ -39,7 +50,9 @@ async def client(region: str, profile: str | None):
     """A Bedrock client signed in as botocore finds the profile. One per conversation: a connection kept
     from an earlier one may have died meanwhile (the machine slept), and then says nothing."""
     config = await AsyncBedrockRuntimeConfig.resolve(
-        region=region, transport=AWSCRTHTTPClient(), aws_credentials_identity_resolver=aws.Resolver(profile),
+        region=region,
+        transport=AWSCRTHTTPClient(),
+        aws_credentials_identity_resolver=aws.Resolver(profile),
     )
     return AsyncBedrockRuntimeClient(config=config)
 
@@ -47,8 +60,16 @@ async def client(region: str, profile: str | None):
 def text(name: str, role: str, content: str, interactive: bool = False) -> list[dict]:
     """Something in writing: the instructions, a turn of the past, or (``interactive``) words put to the model as if said now."""
     return [
-        {"contentStart": {"promptName": PROMPT, "contentName": name, "type": "TEXT", "interactive": interactive, "role": role,
-                          "textInputConfiguration": PLAIN}},
+        {
+            "contentStart": {
+                "promptName": PROMPT,
+                "contentName": name,
+                "type": "TEXT",
+                "interactive": interactive,
+                "role": role,
+                "textInputConfiguration": PLAIN,
+            }
+        },
         {"textInput": {"promptName": PROMPT, "contentName": name, "content": content}},
         {"contentEnd": {"promptName": PROMPT, "contentName": name}},
     ]
@@ -57,8 +78,16 @@ def text(name: str, role: str, content: str, interactive: bool = False) -> list[
 def tool_result(use: str, result: dict, name: str) -> list[dict]:
     """What a tool the model called (``use``: the call's id) came back with."""
     return [
-        {"contentStart": {"promptName": PROMPT, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
-                          "toolResultInputConfiguration": {"toolUseId": use, "type": "TEXT", "textInputConfiguration": PLAIN}}},
+        {
+            "contentStart": {
+                "promptName": PROMPT,
+                "contentName": name,
+                "type": "TOOL",
+                "role": "TOOL",
+                "interactive": False,
+                "toolResultInputConfiguration": {"toolUseId": use, "type": "TEXT", "textInputConfiguration": PLAIN},
+            }
+        },
         {"toolResult": {"promptName": PROMPT, "contentName": name, "content": json.dumps(result, ensure_ascii=False)}},
         {"contentEnd": {"promptName": PROMPT, "contentName": name}},
     ]
@@ -70,8 +99,16 @@ def tool(name: str, description: str, schema: dict) -> dict:
 
 def microphone() -> dict:
     """The microphone opens: from here on the model listens."""
-    return {"contentStart": {"promptName": PROMPT, "contentName": MICROPHONE, "type": "AUDIO", "interactive": True, "role": "USER",
-                             "audioInputConfiguration": AUDIO}}
+    return {
+        "contentStart": {
+            "promptName": PROMPT,
+            "contentName": MICROPHONE,
+            "type": "AUDIO",
+            "interactive": True,
+            "role": "USER",
+            "audioInputConfiguration": AUDIO,
+        }
+    }
 
 
 def audio(frame: bytes) -> dict:
@@ -121,11 +158,16 @@ class Link:
 
     async def close(self) -> None:
         try:
-            await asyncio.wait_for(self.send(
-                {"contentEnd": {"promptName": PROMPT, "contentName": MICROPHONE}}, {"promptEnd": {"promptName": PROMPT}}, {"sessionEnd": {}},
-            ), 3)
+            await asyncio.wait_for(
+                self.send(
+                    {"contentEnd": {"promptName": PROMPT, "contentName": MICROPHONE}},
+                    {"promptEnd": {"promptName": PROMPT}},
+                    {"sessionEnd": {}},
+                ),
+                3,
+            )
             await self.stream.input_stream.close()
-        except Exception:  # noqa: BLE001, S110 - already gone
+        except Exception:  # noqa: BLE001 - already gone
             pass
 
 

@@ -55,6 +55,7 @@ def pieces(text: str) -> list[str]:
 
 async def record(args, voice: str) -> None:
     """Have the voice say each holding word once, and keep the recordings."""
+
     async def one(phrase: str) -> None:
         try:
             pcm = await asyncio.wait_for(say(args, voice, phrase), 20)
@@ -72,8 +73,7 @@ async def say(args, voice: str, phrase: str) -> bytes:
     link = await wire.open(args.aws_region, args.aws_profile)
     await link.send(
         {"sessionStart": {"inferenceConfiguration": {"maxTokens": 200, "topP": 0.9, "temperature": 0.3}}},
-        {"promptStart": {"promptName": wire.PROMPT, "textOutputConfiguration": wire.PLAIN,
-                         "audioOutputConfiguration": {**wire.AUDIO, "voiceId": voice}}},
+        {"promptStart": {"promptName": wire.PROMPT, "textOutputConfiguration": wire.PLAIN, "audioOutputConfiguration": {**wire.AUDIO, "voiceId": voice}}},
         *wire.text("system", "SYSTEM", "相手が書いた言葉を、そのまま、くだけた明るい調子で声に出す。ほかのことは言わない。"),
         wire.microphone(),
         *wire.text("line", "USER", phrase, interactive=True),

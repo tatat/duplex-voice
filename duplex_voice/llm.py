@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import datetime
 import re
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
 
 import anthropic
 
@@ -139,16 +139,21 @@ def federate(region: str, profile: str | None) -> None:
 
     def signed() -> str:  # a new one each time: one with a jti is taken only once
         return sts.get_web_identity_token(
-            Audience=["https://api.anthropic.com"], SigningAlgorithm="RS256", DurationSeconds=900,
+            Audience=["https://api.anthropic.com"],
+            SigningAlgorithm="RS256",
+            DurationSeconds=900,
         )["WebIdentityToken"]
 
-    _client = anthropic.AsyncAnthropic(timeout=30.0, credentials=WorkloadIdentityCredentials(
-        identity_token_provider=signed,
-        federation_rule_id=os.environ["ANTHROPIC_FEDERATION_RULE_ID"],
-        organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
-        service_account_id=os.environ.get("ANTHROPIC_SERVICE_ACCOUNT_ID") or None,
-        workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID") or None,
-    ))
+    _client = anthropic.AsyncAnthropic(
+        timeout=30.0,
+        credentials=WorkloadIdentityCredentials(
+            identity_token_provider=signed,
+            federation_rule_id=os.environ["ANTHROPIC_FEDERATION_RULE_ID"],
+            organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
+            service_account_id=os.environ.get("ANTHROPIC_SERVICE_ACCOUNT_ID") or None,
+            workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID") or None,
+        ),
+    )
 
 
 def bedrock(region: str, profile: str | None, deep: str | None = None, fast: str | None = None) -> None:

@@ -17,6 +17,7 @@ async def unasked(turns: list[dict]) -> tuple[str, str]:
 
     ``turns``: the last few, {role, text, asked?}, asked being what the expert was asked for an assistant's turn.
     """
+
     def line(turn: dict) -> str:
         asked = "".join(f"［裏の係に聞いた: {one['question']}］" for one in turn.get("asked") or [])
         return f"{turn['role']}: {turn['text']}{asked}"
@@ -27,7 +28,9 @@ async def unasked(turns: list[dict]) -> tuple[str, str]:
         model=llm.FAST,
         max_tokens=1000,
         system=WATCH,
-        messages=[{"role": "user", "content": (f"その前:\n{before}\n\n" if before else "") + f"最後のやりとり:\n{after}\n\nいま裏の係に聞いている最中の質問: なし"}],
+        messages=[
+            {"role": "user", "content": (f"その前:\n{before}\n\n" if before else "") + f"最後のやりとり:\n{after}\n\nいま裏の係に聞いている最中の質問: なし"}
+        ],
         tools=[REPORT],
         tool_choice={"type": "tool", "name": "report"},
         thinking={"type": "disabled"},

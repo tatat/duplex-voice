@@ -37,10 +37,14 @@ A のときは、user がいま知りたがっていることを、もう一度�
 REPORT = {
     "name": "report",
     "description": "裏の係に聞くべきなのに聞かれていない質問を知らせる。なければ question を空にする。",
-    "input_schema": {"type": "object", "properties": {
-        "kind": {"type": "string", "enum": ["none", "A", "B"], "description": "A に当たれば A、B に当たれば B、どちらでもなければ none"},
-        "question": {"type": "string"},
-    }, "required": ["kind", "question"]},
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["none", "A", "B"], "description": "A に当たれば A、B に当たれば B、どちらでもなければ none"},
+            "question": {"type": "string"},
+        },
+        "required": ["kind", "question"],
+    },
 }
 
 MEETING = """

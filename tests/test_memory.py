@@ -35,14 +35,18 @@ def haiku(monkeypatch):
         fake = Haiku(*replies)
         monkeypatch.setattr(llm, "client", lambda: fake)
         return fake
+
     return use
 
 
 def talk(turns: int) -> Transcript:
     log = Transcript(lambda who: 0.0)
     for n in range(turns):
-        log.turns.append({"role": "assistant", "text": f"返事{n}"} if n % 2 else
-                         {"role": "user", "text": f"発言{n}", "sonic": f"発言{n}", "heard": "", "close": 0.0, "id": n + 1, "name": "A"})
+        log.turns.append(
+            {"role": "assistant", "text": f"返事{n}"}
+            if n % 2
+            else {"role": "user", "text": f"発言{n}", "sonic": f"発言{n}", "heard": "", "close": 0.0, "id": n + 1, "name": "A"}
+        )
     return log
 
 
@@ -67,6 +71,7 @@ def test_the_notes_are_written_once_enough_turns_have_gathered(haiku):
         asked = fake.asked[0]["messages"][0]["content"]
         assert "相手: 発言0" in asked and "話し手: 返事3" in asked and "発言4" not in asked and "これまでの覚え書き" not in asked
         assert told[0] == (("Haiku が古い会話を要約している", "digest"), {}) and told[-1][1] == {"done": True}
+
     asyncio.run(run())
 
 
@@ -81,6 +86,7 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         assert (memory.text, memory.upto) == ("二回目", 10)
         asked = fake.asked[1]["messages"][0]["content"]
         assert asked.startswith("これまでの覚え書き:\n一回目\n\n書き起こし:\n") and asked.count("発言0") == 1  # only the turns since
+
     asyncio.run(run())
 
 
@@ -99,6 +105,7 @@ def test_notes_that_could_not_be_written_are_not_tried_again_at_once(haiku, repl
         memory.grown()
         await memory._task
         assert memory.text == "次は書けた"
+
     asyncio.run(run())
 
 
@@ -111,6 +118,7 @@ def test_those_who_come_in_together_are_given_one_summary(haiku):
         assert await memory.recalled(6) == "ここまでの話" and len(fake.asked) == 1  # it reaches further than was asked
         asked = fake.asked[0]
         assert asked["system"] == memory_module.prompts.RECAP and "話した人: A：発言0" in asked["messages"][0]["content"]
+
     asyncio.run(run())
 
 
@@ -125,6 +133,7 @@ def test_a_summary_for_people_goes_on_from_whichever_reaches_further(haiku):
         log.turns.extend(talk(4).turns)
         assert await memory.recalled(14) == "人向け 2"
         assert fake.asked[2]["messages"][0]["content"].startswith("ここまでの話:\n人向け\n\n")  # from its own last
+
     asyncio.run(run())
 
 
@@ -134,4 +143,5 @@ def test_a_page_goes_without_a_summary_that_could_not_be_made(haiku):
         memory, _ = make(talk(12))
         assert await memory.recalled(8) == ""
         assert await memory.recalled(8) == "今度は"  # and the next one to come in has it tried again
+
     asyncio.run(run())

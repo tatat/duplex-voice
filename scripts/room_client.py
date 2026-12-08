@@ -67,7 +67,7 @@ async def main() -> None:
     parser.add_argument("--aws-profile")
     parser.add_argument("--aws-region", default="ap-northeast-1")
     args = parser.parse_args()
-    steps = json.loads(Path(args.script).read_text(encoding="utf-8"))
+    steps = json.loads(Path(args.script).read_text(encoding="utf-8"))  # noqa: ASYNC240 - before anything is going on
     began = time.monotonic()
     pages: dict[str, Page] = {}
 
@@ -85,7 +85,12 @@ async def main() -> None:
         if args.runtime:  # as the page does on opening: the room's container wakes meanwhile
             asked = time.monotonic()
             found = await asyncio.to_thread(
-                remote.ask, args.runtime, args.aws_region, args.aws_profile, remote.room_session(args.room), {"op": "speakers", "room": args.room},
+                remote.ask,
+                args.runtime,
+                args.aws_region,
+                args.aws_profile,
+                remote.room_session(args.room),
+                {"op": "speakers", "room": args.room},
             )
             log("-", f"voices: {len(found.get('speakers', []))}, in {time.monotonic() - asked:.2f} s")
 

@@ -37,8 +37,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import llm
-from .tts import SAMPLE_RATE
 from .text import BACKCHANNEL, NOISE, phrases, turn_state
+from .tts import SAMPLE_RATE
 from .vad import Endpointer
 
 # Short sounds synthesized ahead, by what they are for.
@@ -55,14 +55,24 @@ CLIPS = {
     "any": ("あー、", "んー、", "うん、"),  # ... or picked blind: a sound that anything can follow
 }
 _CORRECTS = re.compile(r"^(?:いや|いえ|いいえ|ううん|違|ちが|そうじゃな|そうではな|じゃなくて|でも|だから|だって)")
-_REQUEST = re.compile(r"(?:て|で)(?:よ|ね|くれ(?:る|ない|ます|ません)?(?:か|かな)?|ください|下さい|ほしい(?:な|んだけど)?|欲しい(?:な|んだけど)?|もらえ(?:る|ます|ない|ません)(?:か|かな)?|みて)?$|お願い(?:します)?$|ちょうだい$|頼む$")
+_REQUEST = re.compile(
+    r"(?:て|で)(?:よ|ね|くれ(?:る|ない|ます|ません)?(?:か|かな)?|ください|下さい|ほしい(?:な|んだけど)?|欲しい(?:な|んだけど)?|もらえ(?:る|ます|ない|ません)(?:か|かな)?|みて)?$|お願い(?:します)?$|ちょうだい$|頼む$"
+)
 _RELIEF = re.compile(r"よかった|良かった|助かった|ほっとした")
 _CASUAL = re.compile(r"(?:知ってる|わかる|分かる|覚えてる|聞いてる|聞こえる|聞こえてる|言ってる|見える|いる|ある)(?:の|かな)?[?？]?$")
 _SHARED = re.compile(r"(?:よね|だよな|よな|でしょ|だろ|じゃない|じゃん|と思う(?:んだ)?(?:よ|けど)?|気がする|ね)$")
-_GREETING = re.compile(r"^(?:こんにち[はわ]|こんばん[はわ]|おはよう?|やっほー?|もしもし|ただいま|おやすみ|ありがとう?|はじめまして|どうも|ねえ|ハロー|hello|hi)", re.IGNORECASE)
+_GREETING = re.compile(
+    r"^(?:こんにち[はわ]|こんばん[はわ]|おはよう?|やっほー?|もしもし|ただいま|おやすみ|ありがとう?|はじめまして|どうも|ねえ|ハロー|hello|hi)", re.IGNORECASE
+)
 _WH = re.compile(r"なに|何|どこ|いつ|誰|だれ|どう|どれ|どの|どんな|どっち|なんで|なぜ|いくつ|いくら|だっけ|かな")
-_BAD = re.compile(r"(?:つら|辛|疲れ|忙し|しんど|大変|面白くな|おもしろくな|つまらな|残念|最悪|痛|だめ|ダメ|困|嫌|悲し|寂し|さみし|眠|休めな|休めて(?:い)?な|できな|失敗|怒られ|寒|暑|落ち込|不安|心配|落とし|なくし|無くし|壊|忘れ|遅刻|風邪|熱が|負け|怪我|けが|振られ|フラれ)" + r"(?!.{0,4}(?:なく|ない|なかっ|ません))")
-_GOOD = re.compile(r"(?:楽し|嬉し|うれし|かわい|可愛|おいし|美味|よかった|良かった|最高|すご|面白かった|おもしろかった|好き|できた|受かっ|勝っ|もらっ|買っ)" + r"(?!.{0,4}(?:なく|ない|なかっ|ません))")
+_BAD = re.compile(
+    r"(?:つら|辛|疲れ|忙し|しんど|大変|面白くな|おもしろくな|つまらな|残念|最悪|痛|だめ|ダメ|困|嫌|悲し|寂し|さみし|眠|休めな|休めて(?:い)?な|できな|失敗|怒られ|寒|暑|落ち込|不安|心配|落とし|なくし|無くし|壊|忘れ|遅刻|風邪|熱が|負け|怪我|けが|振られ|フラれ)"
+    + r"(?!.{0,4}(?:なく|ない|なかっ|ません))"
+)
+_GOOD = re.compile(
+    r"(?:楽し|嬉し|うれし|かわい|可愛|おいし|美味|よかった|良かった|最高|すご|面白かった|おもしろかった|好き|できた|受かっ|勝っ|もらっ|買っ)"
+    + r"(?!.{0,4}(?:なく|ない|なかっ|ません))"
+)
 
 
 @dataclass
@@ -365,16 +375,18 @@ class Conversation:
                 draft.kind = "speech"
             state = turn_state(draft.text) if draft.kind == "speech" else "closed"
             if self.draft is draft and not draft.committed.is_set():
-                self.endpointer.commit_ms = {"closed": options.closed_ms, "open": options.open_ms}.get(
-                    state, options.commit_ms
-                )
+                self.endpointer.commit_ms = {"closed": options.closed_ms, "open": options.open_ms}.get(state, options.commit_ms)
             draft.recognized.set()
             if draft.kind != "speech":
                 return
             await self._send(type="user", text=draft.text, final=False)
             if (
-                state == "open" and self.backchannel and not self.nodded and not self.replying
-                and not draft.committed.is_set() and len(draft.audio) > 1.5 * self.endpointer.sample_rate
+                state == "open"
+                and self.backchannel
+                and not self.nodded
+                and not self.replying
+                and not draft.committed.is_set()
+                and len(draft.audio) > 1.5 * self.endpointer.sample_rate
             ):
                 self.nodded = True  # "go on": once per utterance
                 await self._send_clip("nod")
@@ -396,6 +408,7 @@ class Conversation:
             if options.opener in ("clip", "any"):
                 print(f"opener {begun or '-':10} <- {draft.text}", flush=True)  # kept, to see where the pick is off
             if options.body == "opus" and not _wordless(draft.text):
+
                 async def react() -> None:
                     word = await llm.reaction(self.base, messages, begun)
                     draft.writing = True
@@ -420,6 +433,7 @@ class Conversation:
                 finally:
                     reacting.cancel()
             else:
+
                 async def reply():
                     async for delta in llm.fast(self.base, messages, begun, options.opener == "any"):
                         draft.writing = True
@@ -510,7 +524,7 @@ class Conversation:
                 if more:
                     try:
                         item = await asyncio.wait_for(draft.queue.get(), again)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         if draft.writing:
                             more = 0
                             continue
@@ -522,7 +536,7 @@ class Conversation:
                 elif first and filler:
                     try:
                         item = await asyncio.wait_for(draft.queue.get(), filler)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         filler = 0
                         await self._send_clip("filler")
                         continue
@@ -538,8 +552,10 @@ class Conversation:
                 if first:
                     first = False
                     await self._send(
-                        type="timing", wait=round(time.monotonic() - draft.last_voice, 2),
-                        asr=round(draft.asr_seconds, 2), model=model or "clip",
+                        type="timing",
+                        wait=round(time.monotonic() - draft.last_voice, 2),
+                        asr=round(draft.asr_seconds, 2),
+                        model=model or "clip",
                     )
                 await self._send_audio(text, pcm, model=model)
                 if text:
@@ -555,8 +571,9 @@ class Conversation:
 
 
 def _record(directory: str, audio: np.ndarray, rate: int, text: str) -> None:
-    import soundfile as sf
     from pathlib import Path
+
+    import soundfile as sf
 
     folder = Path(directory).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
@@ -616,5 +633,5 @@ def _ends_sentence(unit: str) -> bool:
 async def make_clips(tts, speaker: int) -> dict[str, list[tuple[str, np.ndarray]]]:
     """The short sounds that fill a wait, synthesized ahead."""
     texts = [text for kind in CLIPS.values() for text in kind]
-    audio = dict(zip(texts, await asyncio.gather(*(tts.synthesize(text, speaker) for text in texts))))
+    audio = dict(zip(texts, await asyncio.gather(*(tts.synthesize(text, speaker) for text in texts)), strict=True))
     return {kind: [(text, audio[text]) for text in members] for kind, members in CLIPS.items()}

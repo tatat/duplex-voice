@@ -56,7 +56,7 @@ def test_a_turn_of_nobodys_is_closed_at_nought():
 
 
 def test_the_other_hearing_goes_with_the_turn_it_falls_in():
-    log, clocks = make({"a": 5.0})
+    log, _ = make({"a": 5.0})
     a = person("a", "A")
     first, _ = log.note("user", "東京の天気は", a)
     log.note("assistant", "調べるね")  # closes the first at 5.0
@@ -131,8 +131,12 @@ def test_a_name_is_looked_up_without_marks_and_in_hiragana():
 
 
 def test_a_new_stream_is_told_the_last_turns_the_users_first():
-    turns = [{"role": "assistant", "text": "先に"}, {"role": "user", "text": " やあ ", "name": "A"}, {"role": "assistant", "text": ""},
-             {"role": "assistant", "text": "はい", "asked": [{"question": "q", "answer": "a"}]}]
+    turns = [
+        {"role": "assistant", "text": "先に"},
+        {"role": "user", "text": " やあ ", "name": "A"},
+        {"role": "assistant", "text": ""},
+        {"role": "assistant", "text": "はい", "asked": [{"question": "q", "answer": "a"}]},
+    ]
     assert transcript.history(turns) == [{"role": "user", "text": "やあ"}, {"role": "assistant", "text": "はい", "asked": [{"question": "q", "answer": "a"}]}]
     assert transcript.history(turns, named=True)[0]["text"] == "A：やあ"
     long = [{"role": "user", "text": str(n)} for n in range(transcript.REMEMBERED + 5)]
@@ -140,6 +144,8 @@ def test_a_new_stream_is_told_the_last_turns_the_users_first():
 
 
 def test_the_script_has_what_the_expert_was_asked_and_answered():
-    script = transcript.script([{"role": "user", "text": "高さは"}, {"role": "assistant", "text": "三千七百メートル", "asked": [{"question": "富士山の高さ", "answer": "3776m"}]}])
+    script = transcript.script(
+        [{"role": "user", "text": "高さは"}, {"role": "assistant", "text": "三千七百メートル", "asked": [{"question": "富士山の高さ", "answer": "3776m"}]}]
+    )
     assert "<user>高さは</user>" in script and '<tool_use name="ask_expert">{"question": "富士山の高さ"}</tool_use>' in script
     assert script.index("<tool_result>") < script.index("<assistant>")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Callable
+from collections.abc import Callable
 
 from .. import llm
 from . import prompts
@@ -52,18 +52,23 @@ class Memory:
         """
         user, voice = ("話した人", "声の主") if readers else ("相手", "話し手")
         many = self.many()
-        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t, many)}" for t in self.log.turns[base["upto"]:upto])
+        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t, many)}" for t in self.log.turns[base["upto"] : upto])
         known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
         reply = await llm.client().messages.create(
-            model=llm.FAST, max_tokens=4000, system=prompts.RECAP if readers else prompts.SUMMARY,
+            model=llm.FAST,
+            max_tokens=4000,
+            system=prompts.RECAP if readers else prompts.SUMMARY,
             messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
             # Left to think, it now and then thinks the tokens it may write away over something odd in the talk, and writes nothing.
             thinking={"type": "disabled"},
         )
         text = "".join(block.text for block in reply.content if block.type == "text").strip()
         if reply.stop_reason != "end_turn" or not text:
-            print(f"  (Haiku's summary not kept: it stopped on {reply.stop_reason} after {reply.usage.output_tokens} tokens, "
-                  f"with {len(text)} characters written, in {[block.type for block in reply.content]})", flush=True)
+            print(
+                f"  (Haiku's summary not kept: it stopped on {reply.stop_reason} after {reply.usage.output_tokens} tokens, "
+                f"with {len(text)} characters written, in {[block.type for block in reply.content]})",
+                flush=True,
+            )
             return ""
         return text
 
@@ -100,7 +105,7 @@ class Memory:
                 memo["text"], memo["upto"] = text, upto
                 print(f"  [haiku] summary of the first {upto} turns: {text}", flush=True)
                 tell(f"Haiku が最初の {upto} 発言を要約した", "digest", done=True)
-        except BaseException as error:  # noqa: BLE001 - the turns are still there, word for word
+        except BaseException as error:
             print(f"  (not summarized: {type(error).__name__}: {error})", flush=True)
             if not isinstance(error, Exception):
                 raise

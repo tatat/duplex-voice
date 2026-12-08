@@ -64,15 +64,20 @@ class Voicevox:
         data = json.loads(await self._call("GET", "/speakers"))
         return [
             {"id": style["id"], "name": f"{speaker['name']}（{style['name']}）"}
-            for speaker in data for style in speaker["styles"] if style.get("type", "talk") in ("talk", "streaming_talk")  # the latter: what 0.26 calls them
+            for speaker in data
+            for style in speaker["styles"]
+            if style.get("type", "talk") in ("talk", "streaming_talk")  # the latter: what 0.26 calls them
         ]
 
     async def _query(self, text: str, speaker: int) -> bytes:
         """How ``text`` is to be read, as the engine works it out and this app wants it said."""
         query = json.loads(await self._call("POST", "/audio_query", {"text": text, "speaker": speaker}))
         query.update(
-            outputSamplingRate=SAMPLE_RATE, outputStereo=False, speedScale=self.speed,
-            prePhonemeLength=0.03, postPhonemeLength=0.12,
+            outputSamplingRate=SAMPLE_RATE,
+            outputStereo=False,
+            speedScale=self.speed,
+            prePhonemeLength=0.03,
+            postPhonemeLength=0.12,
         )
         return json.dumps(query).encode()
 
@@ -144,7 +149,9 @@ class Polly:
 
         if self._client is None:
             self._client = aws.session(self.profile).client(
-                "polly", region_name=self.region, config=Config(retries={"max_attempts": 8, "mode": "standard"}),
+                "polly",
+                region_name=self.region,
+                config=Config(retries={"max_attempts": 8, "mode": "standard"}),
             )
         return self._client
 
@@ -167,16 +174,16 @@ class Polly:
                 key=lambda pair: (pair[0] != "neural", pair[1]["Id"]),
             )
             self._voices = [
-                {"id": n, "voice": v["Id"], "engine": engine,
-                 "name": f"{v['Id']}（{gender.get(v['Gender'], v['Gender'])}・{kinds[engine]}）"}
+                {"id": n, "voice": v["Id"], "engine": engine, "name": f"{v['Id']}（{gender.get(v['Gender'], v['Gender'])}・{kinds[engine]}）"}
                 for n, (engine, v) in enumerate(pairs)
             ]
         return [{"id": v["id"], "name": v["name"]} for v in self._voices]
 
     async def synthesize(self, text: str, speaker: int) -> np.ndarray:
         """float32 audio at 24 kHz."""
-        import soundfile as sf
         from xml.sax.saxutils import escape
+
+        import soundfile as sf
 
         await self.speakers()
         chosen = self._voices[speaker if 0 <= speaker < len(self._voices) else 0]
@@ -184,10 +191,19 @@ class Polly:
         ssml = f'<speak><prosody rate="{round(self.speed * 100)}%">{escape(text)}</prosody></speak>'
 
         def request() -> bytes:
-            return self._polly().synthesize_speech(
-                Engine=chosen["engine"], VoiceId=chosen["voice"], LanguageCode=self.language,
-                OutputFormat="ogg_vorbis", SampleRate=str(native), Text=ssml, TextType="ssml",
-            )["AudioStream"].read()
+            return (
+                self._polly()
+                .synthesize_speech(
+                    Engine=chosen["engine"],
+                    VoiceId=chosen["voice"],
+                    LanguageCode=self.language,
+                    OutputFormat="ogg_vorbis",
+                    SampleRate=str(native),
+                    Text=ssml,
+                    TextType="ssml",
+                )["AudioStream"]
+                .read()
+            )
 
         audio, rate = sf.read(io.BytesIO(await self._call(request)), dtype="float32", always_2d=True)
         audio = audio[:, 0]
@@ -217,8 +233,13 @@ class Polly:
         def request() -> None:
             try:
                 body = self._polly().synthesize_speech(
-                    Engine=chosen["engine"], VoiceId=chosen["voice"], LanguageCode=self.language,
-                    OutputFormat="pcm", SampleRate="16000", Text=ssml, TextType="ssml",
+                    Engine=chosen["engine"],
+                    VoiceId=chosen["voice"],
+                    LanguageCode=self.language,
+                    OutputFormat="pcm",
+                    SampleRate="16000",
+                    Text=ssml,
+                    TextType="ssml",
                 )["AudioStream"]
                 for chunk in body.iter_chunks(3200):  # 100 ms
                     loop.call_soon_threadsafe(pieces.put_nowait, chunk)
