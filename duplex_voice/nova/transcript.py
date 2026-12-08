@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from typing import Callable, Protocol
 
 from .prompts import TOOL
 
@@ -74,3 +75,92 @@ def history(turns: list[dict], named: bool = False) -> list[dict]:
     while history and history[0]["role"] != "user":
         history = history[1:]
     return history
+
+
+def spoken(turn: dict, many: bool) -> str:
+    """A turn for a reader of the transcript: both hearings, and with several in the room, who said it."""
+    text = both(turn)
+    return f"{turn['name']}：{text}" if many and turn["role"] == "user" and turn.get("name") else text
+
+
+OPEN = float("inf")  # where a user's turn closes, while what is heard may still belong to it
+
+
+class Speaker(Protocol):
+    id: str
+    name: str
+
+
+class Transcript:
+    """The turns of a conversation, as they are begun, gone on with and closed.
+
+    A user's turn is heard twice: by the model (``sonic``) and, where there is one, by a second recognizer
+    (``heard``), which is later and better at some things. The second hearing is put with the turn it falls in by
+    time: a turn is open until something is said back, and then closes at where its speaker's ears were (``clock``,
+    by the speaker's id: each has their own, and no two are compared). ``text`` is the model's hearing, or the other
+    where the model made nothing of it.
+    """
+
+    def __init__(self, clock: Callable[[str], float], turns: list[dict] | None = None) -> None:
+        self.clock = clock
+        self.turns: list[dict] = turns if turns is not None else []
+
+    def close(self, turn: dict, at: float | None = None) -> None:
+        """What is heard from here on belongs to a later turn: closed on its speaker's clock (or ``at``)."""
+        turn["close"] = self.clock(turn.get("who", "")) if at is None else at
+
+    def close_open(self, of: str | None = None, but: str | None = None, at: float | None = None) -> None:
+        """Close the users' turns still open: everyone's, only ``of``'s, or everyone's ``but`` one's."""
+        for turn in self.turns:
+            if turn["role"] != "user" or turn["close"] != OPEN:
+                continue
+            if (of is None or turn.get("who") == of) and (but is None or turn.get("who") != but):
+                self.close(turn, at)
+
+    def note(self, role: str, text: str, who: Speaker | None = None) -> tuple[dict, bool]:
+        """A turn begun or gone on with, and whether it was begun. A user's is someone's (``who``): what the model heard,
+        until the other ears say otherwise."""
+        turns = self.turns
+        if role == "user":
+            for turn in reversed(turns):  # this one's turn still open, if nothing has been said back since
+                if turn["role"] != "user":
+                    break
+                if turn.get("who") == (who.id if who else None) and turn["close"] == OPEN:
+                    turn["sonic"] += text
+                    turn["text"] = turn["sonic"]
+                    return turn, False
+            turns.append({"role": role, "text": text, "sonic": text, "heard": "", "close": OPEN, "id": len(turns) + 1,
+                          **({"who": who.id, "name": who.name} if who else {})})
+        else:
+            last = turns[-1] if turns else None
+            if last and last["role"] == role:
+                last["text"] += text
+                return last, False
+            self.close_open()
+            turns.append({"role": role, "text": text})
+        return turns[-1], True
+
+    def heard(self, who: Speaker, at: float, text: str) -> tuple[dict, bool]:
+        """What the other ears made of something ``who`` said (``at``: its middle, on who's clock): it goes with the
+        turn of who's it falls in. A turn is begun for it where the model made nothing of it: an aside kept from it, a
+        word it let pass, or someone it was not hearing. The turn, and whether it was begun."""
+        turn = next((t for t in self.turns if t["role"] == "user" and t.get("who") == who.id and t["close"] > at), None)
+        begun = turn is None
+        if turn is None:
+            turn, _ = self.note("user", "", who)
+        turn["heard"] += text
+        turn["text"] = turn["sonic"] if turn["sonic"].strip() else turn["heard"]
+        return turn, begun
+
+    def last_user(self) -> dict | None:
+        return next((turn for turn in reversed(self.turns) if turn["role"] == "user"), None)
+
+    def with_partials(self, partials: dict[str, tuple[float, str]]) -> list[dict]:
+        """A copy of the turns, with what the other ears have heard so far of words not yet final (by speaker: where,
+        and what) added to that speaker's last turn, if it falls in it."""
+        copy = [dict(turn) for turn in self.turns]
+        for who, (at, text) in partials.items():
+            last = next((turn for turn in reversed(copy) if turn["role"] == "user" and turn.get("who") == who), None)
+            if last and at < last["close"]:
+                last["heard"] += text
+        return copy

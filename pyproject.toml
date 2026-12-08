@@ -33,3 +33,11 @@ override-dependencies = ["awscrt~=0.32.0"]
 name = "takumi-guard"
 url = "https://pypi.flatt.tech/simple/"
 default = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

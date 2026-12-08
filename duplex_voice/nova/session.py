@@ -19,6 +19,7 @@ from .. import character, live, llm
 from ..recognizers import TranscribeSession
 from ..stretch import Stretch
 from . import prompts, speech, transcript, wire
+from .memory import Memory
 from .asides import Asides, is_loud
 from .rooms import ROOMS, Participant, Room
 from .watcher import unasked
@@ -27,7 +28,6 @@ DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody 
 
 RENEW = 6.5 * 60  # seconds after which a stream is replaced: the model ends one at 8 minutes
 DIGEST, KEEP = 40, 20  # with more turns than DIGEST not yet summarized, all but the last KEEP are
-RETRY = 6  # turns after a summary that could not be made before another is tried
 RECENT = 10  # turns a page coming into a room is shown word for word; what came before, it is given as a summary
 
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
@@ -68,9 +68,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
     asides = [Asides(kept=args.sonic_asides == "keep")]  # of whoever has the floor
 
     def spoken(turn: dict) -> str:
-        """A turn for a reader of the transcript: both hearings, and with several in the room, who said it."""
-        text = transcript.both(turn)
-        return f"{turn['name']}：{text}" if room.many and turn["role"] == "user" and turn.get("name") else text
+        return transcript.spoken(turn, room.many)
 
     def named(turn: dict) -> dict:
         return {"name": turn["name"]} if room.many and turn.get("name") else {}
@@ -135,7 +133,15 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
     def history_of(those: list[dict]) -> list[dict]:
         return transcript.history(those, named=room.many)
 
-    turns: list[dict] = transcript.seeded()  # the transcript, for Opus and for the next stream
+    # The transcript, for Opus and for the next stream; and what is kept of its older turns in fewer words.
+    log = transcript.Transcript(lambda who: people[who].at() if who in people else 0.0, transcript.seeded())
+    turns = log.turns
+    digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
+    memory = Memory(log, lambda: room.many, tell, digest_over, keep)
+
+    def to_tell() -> list[dict]:
+        """What a new stream is told word for word: the turns after the notes."""
+        return history_of(turns[memory.upto:])
 
     async def moved(event: dict) -> None:
         """The creature in the pages' room is to move: said when, after the last words heard."""
@@ -212,9 +218,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
         if p not in members:
             return
         members.remove(p)
-        for turn in turns:
-            if turn["role"] == "user" and turn.get("who") == p.id and turn["close"] == float("inf"):
-                turn["close"] = p.at()
+        log.close_open(of=p.id)
         if floor["p"] is p:
             give(None)
         if p.ears:
@@ -230,8 +234,6 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
 
     # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
     faster = Stretch(args.speed) if args.speed and args.speed > 1.01 and not tts else None
-    memo = {"text": "", "upto": 0, "busy": False, "after": 0}  # the summary of turns[:upto]; after: no new try before this many turns
-    digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
     state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0, "asks": 0}
     lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
     # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
@@ -293,40 +295,12 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
                 if cut != state["cut"]:
                     break
 
-    def close(turn: dict) -> None:
-        """What is heard from here on belongs to a later turn: closed on its speaker's clock."""
-        who = people.get(turn.get("who", ""))
-        turn["close"] = who.at() if who else 0.0
-
     def note(role: str, text: str, who: Participant | None = None) -> dict:
-        """A turn of the transcript, begun or gone on with. The user's: what the model heard, until the ears say otherwise.
-
-        A user's turn is someone's: ``who``, or whoever the model is hearing (or heard last).
-        """
-        if role == "user":
-            who = who or floor["p"] or floor["was"]
-            for turn in reversed(turns):  # this one's turn still open, if nothing has been said back since
-                if turn["role"] != "user":
-                    break
-                if turn.get("who") == (who.id if who else None) and turn["close"] == float("inf"):
-                    turn["sonic"] += text
-                    turn["text"] = turn["sonic"]
-                    return turn
-            turns.append({"role": role, "text": text, "sonic": text, "heard": "", "close": float("inf"), "id": len(turns) + 1,
-                          **({"who": who.id, "name": who.name} if who else {})})
-        else:
-            last = turns[-1] if turns else None
-            if last and last["role"] == role:
-                last["text"] += text
-                return last
-            for turn in turns:
-                if turn["role"] == "user" and turn["close"] == float("inf"):
-                    close(turn)
-            turns.append({"role": role, "text": text})
-        if len(turns) - memo["upto"] > digest_over and not memo["busy"] and len(turns) >= memo["after"]:
-            memo["busy"] = True
-            memo["task"] = asyncio.ensure_future(digest())  # kept: a task nobody holds may be thrown away before it is done
-        return turns[-1]
+        """A turn of the transcript, begun or gone on with. A user's is someone's: ``who``, or whoever the model is hearing (or heard last)."""
+        turn, begun = log.note(role, text, (who or floor["p"] or floor["was"]) if role == "user" else None)
+        if begun:
+            memory.grown()
+        return turn
 
     def heard(p: Participant, start: float, end: float, text: str, partial: bool) -> None:
         """What ``p``'s ears made of a stretch of its microphone: it replaces the model's hearing of the turn of p's it falls in."""
@@ -343,11 +317,9 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
             return
         p.ear["partial"] = None
         middle = (start + end) / 2
-        turn = next((t for t in turns if t["role"] == "user" and t.get("who") == p.id and t["close"] > middle), None)
-        if turn is None:  # the model made nothing of it: an aside kept from it, a word it let pass, or someone it was not hearing
-            turn = note("user", "", who=p)
-        turn["heard"] += text
-        turn["text"] = turn["sonic"] if turn["sonic"].strip() else turn["heard"]
+        turn, begun = log.heard(p, middle, text)
+        if begun:
+            memory.grown()
         print(f"transcribe <- {f'{p.name}: ' if room.many else ''}{text}"
               + (f"   (sonic: {turn['sonic'].strip()})" if turn["sonic"].strip() else "   (sonic: nothing)"), flush=True)
         post({"type": "session.input_transcript.other", "turn": turn["id"], "text": turn["heard"], "same": transcript.same(turn["heard"], turn["sonic"]),
@@ -359,84 +331,14 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
         patience = time.monotonic() + 0.6
         while any(p.ear["reach"] < p.ear["ended"] - 0.5 for p in listening) and time.monotonic() < patience:
             await asyncio.sleep(0.02)
-        copy = [dict(turn) for turn in turns]
-        for p in listening:
-            last = next((turn for turn in reversed(copy) if turn["role"] == "user" and turn.get("who") == p.id), None)
-            if last and p.ear["partial"] and p.ear["partial"][0] < last["close"]:
-                last["heard"] += p.ear["partial"][1]
+        copy = log.with_partials({p.id: p.ear["partial"] for p in listening if p.ear["partial"]})
         return [{"role": turn["role"], "text": spoken(turn)} for turn in copy]
-
-    async def summarize(base: dict, upto: int, readers: bool = False) -> str:
-        """Haiku's summary of turns[:upto], from ``base`` (one of turns[:base["upto"]]) and the turns after it; empty if it wrote none.
-
-        For the model to go on from (memo), or, with ``readers``, for people coming into the room (recap).
-        """
-        user, voice = ("話した人", "声の主") if readers else ("相手", "話し手")
-        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t)}" for t in turns[base["upto"]:upto])
-        known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
-        reply = await llm.client().messages.create(
-            model=llm.FAST, max_tokens=4000, system=prompts.RECAP if readers else prompts.SUMMARY,
-            messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
-            # Left to think, it now and then thinks the tokens it may write away over something odd in the talk, and writes nothing.
-            thinking={"type": "disabled"},
-        )
-        text = "".join(block.text for block in reply.content if block.type == "text").strip()
-        if reply.stop_reason != "end_turn" or not text:
-            print(f"  (Haiku's summary not kept: it stopped on {reply.stop_reason} after {reply.usage.output_tokens} tokens, "
-                  f"with {len(text)} characters written, in {[block.type for block in reply.content]})", flush=True)
-            return ""
-        return text
-
-    # What a page coming into the room is told of the turns before the last RECENT: a summary for people, which
-    # goes on from the last one, or from memo (the model's own notes) where that reaches further.
-    recap: dict = {"text": "", "upto": 0, "making": None, "readers": True}
-
-    async def recalled(upto: int) -> str:
-        """A summary of turns[:upto] for people, made once however many come in meanwhile; empty if none could be made."""
-        if recap["upto"] >= upto and recap["text"]:
-            return recap["text"]
-        if recap["making"] is None or recap["making"][0] != upto:
-            base = recap if recap["text"] and recap["upto"] >= memo["upto"] else memo
-            recap["making"] = (upto, asyncio.ensure_future(summarize(dict(base), upto, readers=True)))
-        making = recap["making"][1]
-        try:
-            text = await asyncio.shield(making)
-        except Exception as error:  # noqa: BLE001 - the page goes without
-            print(f"  (no summary for a page coming in: {error})", flush=True)
-            text = ""
-        finally:
-            if recap["making"] and recap["making"][1] is making:
-                recap["making"] = None
-        if text and upto > recap["upto"]:
-            recap["text"], recap["upto"] = text, upto
-            print(f"  [haiku] summary of the first {upto} turns, for a page coming in: {text}", flush=True)
-        return text
 
     async def catch_up(p: Participant, upto: int) -> None:
         """Tell a page that has come in what was said before what it was shown."""
-        text = await recalled(upto)
+        text = await memory.recalled(upto)
         if p in members:
             await room.send_json({"type": "room.summary", "text": text}, to=[p])
-
-    async def digest() -> None:
-        """Haiku writes down what the older turns said, so that a new stream need not be told them word for word."""
-        upto = len(turns) - keep
-        tell("Haiku が古い会話を要約している", "digest")
-        try:
-            text = await summarize(memo, upto)
-            if text:
-                memo["text"], memo["upto"] = text, upto
-                print(f"  [haiku] summary of the first {upto} turns: {text}", flush=True)
-                tell(f"Haiku が最初の {upto} 発言を要約した", "digest", done=True)
-        except BaseException as error:  # noqa: BLE001 - the turns are still there, word for word
-            print(f"  (not summarized: {type(error).__name__}: {error})", flush=True)
-            if not isinstance(error, Exception):
-                raise
-        finally:
-            if memo["upto"] != upto:
-                memo["after"] = len(turns) + RETRY  # not again at every turn
-                tell("要約できなかった（発言はそのまま残る）", "digest", done=True)
-            memo["busy"] = False
 
     async def expert(use: dict, link: wire.Link) -> None:
         """Opus answers what the model asked, as the tool's result.
@@ -449,7 +351,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
         """
         state["asking"] += 1
         state["asks"] += 1
-        after = next((turn["id"] for turn in reversed(turns) if turn["role"] == "user"), 0)  # the turn it is asked for
+        after = (log.last_user() or {"id": 0})["id"]  # the turn it is asked for
         await avatar.asking(True)
         try:
             try:
@@ -504,7 +406,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
             while True:
                 watching["again"] = False
                 link, asks = current, state["asks"]
-                last = next((turn for turn in reversed(turns) if turn["role"] == "user"), None)
+                last = log.last_user()
                 if last and last["id"] != watching["turn"] and not state["asking"] and gate["open"] and not link.fresh:
                     began = time.monotonic()
                     recent = [{"role": t["role"], "text": spoken(t), **({"asked": t["asked"]} if t.get("asked") else {})}
@@ -528,7 +430,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
                     patience = time.monotonic() + 20
                     while question and time.monotonic() < patience and (not lines.empty() or time.monotonic() < state["until"] + 0.3):
                         await asyncio.sleep(0.1)
-                    still = next((turn for turn in reversed(turns) if turn["role"] == "user"), None)
+                    still = log.last_user()
                     if (question and link is current and asks == state["asks"] and not state["asking"] and still is last
                             and not state["hearing"] and gate["open"]):
                         watching["turn"], watching["wrote"] = last["id"], question
@@ -709,7 +611,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
                     if state["opus"]:  # what was asked of the expert for it, and answered
                         said.setdefault("asked", []).append({key: state["opus"][key] for key in ("question", "answer")})
                         # which turn of the user's it was asked for, and which is the last now that its answer is told
-                        watching["told"] = (state["opus"]["after"], next((turn["id"] for turn in reversed(turns) if turn["role"] == "user"), 0))
+                        watching["told"] = (state["opus"]["after"], (log.last_user() or {"id": 0})["id"])
                     if director:
                         director.said(turns)
                     watch_said()
@@ -786,9 +688,9 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
         """
         nonlocal current
         old = current
-        history = history_of(turns[memo["upto"]:])
-        fresh = await connect(history, memo["text"])
-        if calm and (state["asking"] or state["opus"] or gate["opening"] or history != history_of(turns[memo["upto"]:])):
+        history = to_tell()
+        fresh = await connect(history, memory.text)
+        if calm and (state["asking"] or state["opus"] or gate["opening"] or history != to_tell()):
             asyncio.ensure_future(fresh.close())
             return False
         if state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
@@ -801,8 +703,8 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
         if spare:
             print(f"  (a spare stream told {len(history)} turns is ready)", flush=True)
         else:
-            print(f"sonic stream renewed at {int(time.monotonic() - began)} s, with {len(history)} turns{' and a summary' if memo['text'] else ''}", flush=True)
-            tell(f"接続をつなぎ直した（直近 {len(history)} 発言{'と要約' if memo['text'] else ''}を引き継ぎ）", "renew", done=True)
+            print(f"sonic stream renewed at {int(time.monotonic() - began)} s, with {len(history)} turns{' and a summary' if memory.text else ''}", flush=True)
+            tell(f"接続をつなぎ直した（直近 {len(history)} 発言{'と要約' if memory.text else ''}を引き継ぎ）", "renew", done=True)
         asyncio.ensure_future(retire(old))
         return True
 
@@ -815,17 +717,13 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
         nonlocal current
         seen = gate["called"] = time.monotonic()
         try:
-            for turn in turns:  # the talk so far ends where this utterance begins
-                if turn["role"] == "user" and turn["close"] == float("inf"):
-                    if turn.get("who") == p.id:
-                        turn["close"] = start
-                    else:
-                        close(turn)
-            history = history_of(turns[memo["upto"]:])
+            log.close_open(of=p.id, at=start)  # the talk so far ends where this utterance begins
+            log.close_open()
+            history = to_tell()
             old, link = current, current
             ready = current.told == history and not pumps[id(current)].done()
             if not ready:
-                link = await connect(history, memo["text"])
+                link = await connect(history, memory.text)
             opened = time.monotonic()
             cursor, played = start - 0.3, 0
             while True:  # what was said meanwhile too, until the tape has been caught up with
@@ -856,9 +754,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
 
     def shut() -> None:
         """The gate has closed: what is heard from here on is the meeting's, not part of the exchange."""
-        for turn in turns:
-            if turn["role"] == "user" and turn["close"] == float("inf"):
-                close(turn)
+        log.close_open()
         give(None)
 
     async def watch() -> None:
@@ -875,7 +771,7 @@ async def conversation(room: Room, asked: dict, args, tts) -> None:
                 tell("やりとりが終わったので、聞くだけに戻った")
             elif not gate["open"] and not gate["opening"] and not busy and args.sonic_gate_spare:
                 quiet = all(p.at() - p.ear["reach"] > 1.5 and not p.ear["partial"] for p in members if p.ears)
-                if quiet and current.told != history_of(turns[memo["upto"]:]):
+                if quiet and current.told != to_tell():
                     try:
                         await switch(calm=True, spare=True)
                     except Exception as error:  # noqa: BLE001
