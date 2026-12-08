@@ -126,20 +126,31 @@ async def direct(turns: list[dict]) -> dict | None:
 
 class Director:
     """Asks ``direct`` after each thing the voice says, one question at a time: what comes in meanwhile is asked next,
-    the latest only. ``send(event)`` tells the pages."""
+    the latest only. ``send(event)`` tells the pages. ``await close()`` when the conversation is over: the question
+    being asked is the conversation's, and is not left to go on after it."""
 
     def __init__(self, send) -> None:
         self.send, self.busy = send, False
         self.next: list[dict] | None = None  # what was said meanwhile, to be looked at next
+        self.asking: asyncio.Task | None = None
+        self.closed = False
 
     def said(self, turns: list[dict]) -> None:
+        if self.closed:
+            return
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
         if self.busy:
             self.next = recent
             return
         self.busy = True
-        task = asyncio.ensure_future(self._run(recent))
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the conversation may end first
+        self.asking = asyncio.ensure_future(self._run(recent))
+
+    async def close(self) -> None:
+        """Nothing is asked, and nothing told, from here on."""
+        self.closed, self.next = True, None
+        if self.asking:
+            self.asking.cancel()
+            await asyncio.gather(self.asking, return_exceptions=True)
 
     async def _run(self, recent: list[dict] | None) -> None:
         try:

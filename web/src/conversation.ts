@@ -266,6 +266,9 @@ export class Conversation {
     this.scene.start();
     const engine = (this.engine = setup.duplex ? new Live(this, setup) : new Pipeline(this));
     engine.start().catch((error) => {
+      // A beginning given up because the conversation was ended meanwhile is not a problem to tell: least of all
+      // in the next conversation, should there be one by now.
+      if (this.engine !== engine) return;
       engine.drop();
       this.error(error?.name === "NotAllowedError" ? "マイクの使用が許可されていません。" : String(error));
     });

@@ -17,6 +17,8 @@ import contextlib
 import json
 import os
 import time
+from collections.abc import Coroutine
+from typing import Any
 
 import aiohttp
 from aiohttp import web
@@ -26,6 +28,7 @@ from .voice import PACES, PERSONA
 
 SESSIONS = "https://api.openai.com/v1/live/sessions"
 KEYCHAIN = "duplex-voice-openai"
+GONE = 0.5  # how often a page being answered is looked for, in seconds
 VOICES = [("harema", "harema（女性）"), ("shida", "shida（男性）"), ("marin", "marin（既定・英語圏）")]
 _INSTRUCTIONS = """{persona}
 
@@ -172,6 +175,25 @@ def _turns(asked: dict) -> list[dict]:
     ]
 
 
+async def _while_there[T](request: web.Request, work: Coroutine[Any, Any, T]) -> T:
+    """``work``, for as long as the page that asked is there to be answered; ``ConnectionResetError`` once it is not.
+
+    A handler goes on after its page has gone (aiohttp leaves it to), and a model being asked on its behalf would be
+    asked to the end, and paid for, with nobody to hear the answer: a call that is ended takes its questions with it.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        while not task.done():
+            if request.transport is None:
+                raise ConnectionResetError("the page has gone")
+            await asyncio.wait([task], timeout=GONE)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def _session(request: web.Request) -> web.Response:
     """Start a GPT-Live session from the page's SDP offer; answer with OpenAI's."""
     body = await _asked(request)
@@ -209,12 +231,21 @@ async def _delegate(request: web.Request) -> web.StreamResponse:
     turns = _turns(await _asked(request))
     response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
     await response.prepare(request)
-    notes: list[str] = []
-    async for text in expert.think(turns, tell=notes.append):
-        while notes:  # what was done before this part was written
-            await response.write((json.dumps({"activity": notes.pop(0)}, ensure_ascii=False) + "\n").encode())
-        await response.write((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
-    await response.write_eof()
+
+    async def answer() -> None:
+        notes: list[str] = []
+        # Closed here, whatever ends the answering: left to the collector, its request to the model would stay open.
+        async with contextlib.aclosing(expert.think(turns, tell=notes.append)) as parts:
+            async for text in parts:
+                while notes:  # what was done before this part was written
+                    await response.write((json.dumps({"activity": notes.pop(0)}, ensure_ascii=False) + "\n").encode())
+                await response.write((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
+        await response.write_eof()
+
+    try:
+        await _while_there(request, answer())
+    except ConnectionError:
+        print("  (the page left before the answer was all given: opus is asked no further)", flush=True)
     return response
 
 
@@ -222,7 +253,10 @@ async def _move(request: web.Request) -> web.Response:
     """What the creature in the page's room is to do on what GPT-Live said last (character.py): an event, or null."""
     turns = _turns(await _asked(request))
     began = time.monotonic()
-    moved = await character.direct(turns)
+    try:
+        moved = await _while_there(request, character.direct(turns))
+    except ConnectionError:
+        return web.json_response(None)  # to nobody
     if moved:
         print(f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
     return web.json_response(moved)

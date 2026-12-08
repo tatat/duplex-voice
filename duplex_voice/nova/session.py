@@ -183,6 +183,8 @@ class Session:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self.director:
+                await self.director.close()
             last = self.current
             self.current = None  # type: ignore[assignment]  # over: no stream is the conversation's any more
             await self.retire(last)
