@@ -85,6 +85,8 @@ def test_a_signed_request_names_what_it_sends(monkeypatch):
         signed = engine._sign("ap-northeast-1", "POST", f"{engine.url}/synthesis?speaker=3", body, {"Content-Type": "application/json"})
         assert signed["X-Amz-Content-SHA256"] == hashlib.sha256(body or b"").hexdigest()
         assert "x-amz-content-sha256" in signed["Authorization"].split("SignedHeaders=")[1].split(",")[0]
+
+
 def test_a_polly_request_given_up_keeps_its_slot_until_it_is_over():
     import threading
 
