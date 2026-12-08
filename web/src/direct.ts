@@ -62,9 +62,12 @@ async function cognito(config: Runtime, target: string, body: object): Promise<A
     body: JSON.stringify(body),
   });
   const answer = await response.json();
-  if (!response.ok) throw new Error(answer.message || answer.__type || response.status);
+  if (!response.ok) throw new Refused(answer.message || answer.__type || String(response.status));
   return answer.AuthenticationResult;
 }
+
+/** Cognito answered, and said no (as against not being reached at all). */
+export class Refused extends Error {}
 
 const kept = (): Kept => JSON.parse(sessionStorage.cognito || "{}");
 
@@ -87,16 +90,27 @@ function nameIn(token: string): string {
   }
 }
 
-// A token still good for a minute: the one kept, a new one from the refresh token, or one the person signs in for.
-async function token(config: Runtime): Promise<string> {
+let getting: Promise<string> | null = null;
+
+/** A token still good for a minute: the one kept, a new one from the refresh token, or one the person signs in for.
+ *  Asked for by several at once (the lobby looking at the room, a conversation beginning), it is got once, for all
+ *  of them: two forms, of which only the later could be answered, left the first asker waiting for good. */
+export function token(config: Runtime): Promise<string> {
   const had = kept();
-  if (had.access && Date.now() < (had.expires ?? 0)) return had.access;
+  if (had.access && Date.now() < (had.expires ?? 0)) return Promise.resolve(had.access);
+  getting ??= get(config, had).finally(() => (getting = null));
+  return getting;
+}
+
+async function get(config: Runtime, had: Kept): Promise<string> {
   if (had.refresh) {
     try {
       return keep(await cognito(config, "InitiateAuth", {
         AuthFlow: "REFRESH_TOKEN_AUTH", ClientId: config.client, AuthParameters: { REFRESH_TOKEN: had.refresh },
       }));
-    } catch {
+    } catch (error) {
+      // Not reached (offline, a moment's failure): what is kept is still good, and the asker is told to try again.
+      if (!(error instanceof Refused)) throw new Error("サインインを更新できません（ネットワークを確かめてください）。");
       delete sessionStorage.cognito; // run out or taken back: sign in again
     }
   }

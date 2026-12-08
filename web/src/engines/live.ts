@@ -45,7 +45,18 @@ interface Session {
   audio?: HTMLAudioElement;
   frame?: ReturnType<typeof setInterval>;
   stats?: ReturnType<typeof setInterval>;
+  /** What ends the session if something does not come in time: its beginning, or a lost connection's return. */
+  deadline?: ReturnType<typeof setTimeout>;
 }
+
+// A session over a socket answers once its server is ready, which on a container just started takes a while (it
+// waits up to two minutes for VOICEVOX itself): after this long there is no answer coming.
+const STARTED = 150_000;
+// A peer connection that has lost its way often finds it again (another network): this long is given for it.
+const RECONNECT = 8000;
+// More of the voice than this waiting to be played is not a reply but a player that stood still (the page put away):
+// it is dropped, not played minutes late.
+const MOST = 90;
 
 export class Live implements Engine {
   private live: Session | null = null;
@@ -58,6 +69,9 @@ export class Live implements Engine {
   private earlier: number | null = null; // where the summary of what came before goes
   private moveTimer: ReturnType<typeof setTimeout> | undefined;
   private moving = false;
+  // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
+  // an engine is one conversation, and nothing of it is to reach the page once it is over, or the next one.
+  private over = new AbortController();
 
   constructor(private c: Conversation, private setup: Setup) {}
 
@@ -84,9 +98,14 @@ export class Live implements Engine {
 
   private said(role: Said["role"], event: Transcript): void {
     const { c } = this;
-    let turn = this.turns.at(-1);
-    if (!turn || turn.role !== role || (event.turn != null && turn.id !== event.turn)) {
-      this.flush(turn);
+    const last = this.turns.at(-1);
+    // A user's turn in a room is the one the server says it is (by its number), wherever its line is by now: someone
+    // else's may have come after it, and more of this one comes still. Otherwise, the last line if it is this side's.
+    let turn = role === "user" && event.turn != null
+      ? this.turns.findLast((t) => t.role === "user" && t.id === event.turn)
+      : last?.role === role ? last : undefined;
+    if (!turn) {
+      this.flush(last);
       turn = { role, text: "", key: c.addTurn(role), start: event.start_ms, end: event.end_ms, id: event.turn };
       if (role === "assistant") {
         turn.models = this.voice;
@@ -132,10 +151,10 @@ export class Live implements Engine {
       this.moving = true;
       try {
         const turns = this.turns.slice(-6).map(({ role, text }) => ({ role, text }));
-        const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }) });
+        const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }), signal: this.over.signal });
         const moved: CharacterMove | null = response.ok ? await response.json() : null;
-        if (moved) void this.c.scene.event(moved);
-      } catch {} // the conversation goes on without it
+        if (moved && !this.dropped) void this.c.scene.event(moved);
+      } catch {} // the conversation goes on without it, or is over
       finally { this.moving = false; }
     }, 300);
   }
@@ -148,17 +167,19 @@ export class Live implements Engine {
     c.activity({ text: "Opus に質問している", key: `ask-${delegation.id}` });
     // The event names no task: the transcript so far is what there is to answer.
     await new Promise((resolve) => setTimeout(resolve, 150)); // the last words' transcript may still be arriving
+    if (this.dropped) return;
     const turns = this.turns.map(({ role, text }) => ({ role, text }));
     let first = true;
     try {
-      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }) });
+      // Given up with the conversation: the server then asks opus no further.
+      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }), signal: this.over.signal });
       if (!response.ok || !response.body) throw new Error(`api/live/delegate ${response.status}`);
       // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
       const lines = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = "";
       for (;;) {
         const { value, done } = await lines.read();
-        if (done) break;
+        if (done || this.dropped) break;
         pending += value;
         for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
           const { text, activity }: { text?: string; activity?: string } = JSON.parse(pending.slice(0, end));
@@ -218,6 +239,7 @@ export class Live implements Engine {
   private event(event: LiveEvent): void {
     const { c } = this;
     if (event.type === "room.members") c.members(event.members, event.floor, this.me);
+    else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
     else if (event.type === "room.summary") {
       if (this.earlier != null) c.patchTurn(this.earlier, { text: event.text || "前の話は要約できませんでした。" });
@@ -229,7 +251,8 @@ export class Live implements Engine {
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
     else if (event.type === "opus") this.opus = true;
     else if (event.type === "session.delegation.created") {
-      this.delegated(event.delegation).catch((error) => c.error(`裏の係に聞けませんでした: ${error}`));
+      // (Given up because the conversation ended, it is nobody's problem.)
+      this.delegated(event.delegation).catch((error) => this.dropped || c.error(`裏の係に聞けませんでした: ${error}`));
     } else if (event.type === "session.closed") {
       if (event.usage?.seconds != null) c.setTiming(`利用 ${Math.round(event.usage.seconds)} 秒`);
       this.log(`live session closed: ${JSON.stringify(event.usage ?? {})} ${event.reason ?? ""}`);
@@ -304,9 +327,16 @@ export class Live implements Engine {
     // and when more than BEHIND has piled up, silence is skipped until it is caught up.
     const AHEAD = 0.25, BEHIND = 0.8;
     let id = 0, pushed = 0, since = 0, running = false, started = false;
-    sound.onPlayer((event) => { if (event.type === "idle") running = false; });
+    // (Said of an earlier unit, after more was given: the player is not idle, and no quiet is put before the next.)
+    sound.onPlayer((event) => { if (event.type === "idle" && event.last === id - 1) running = false; });
+    session.deadline = setTimeout(() => {
+      if (this.live !== session || started) return;
+      c.error("会話を始められませんでした（サーバーが答えません）。");
+      this.drop();
+    }, STARTED);
     socket.onopen = () => socket.send(JSON.stringify({
-      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? settings.gate : undefined,
+      // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
+      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
@@ -314,7 +344,9 @@ export class Live implements Engine {
         const event: LiveEvent = JSON.parse(data);
         if (event.type === "session.started") {
           this.me = event.name ?? null;
+          if (event.gate != null) c.gateNow(event.gate); // the room's, which one who came in later did not choose
           started = true;
+          clearTimeout(session.deadline);
           c.setState("idle");
         } else if (event.type === "clear") {
           running = false;
@@ -332,6 +364,11 @@ export class Live implements Engine {
       }
       const waiting = pushed / 24000 - (sound.context.currentTime - since);
       if (steady && waiting > BEHIND && peak < 0.003) return;
+      if (waiting > MOST) {
+        running = false;
+        sound.play({ type: "clear" });
+        return; // this piece with the rest: the next begins afresh
+      }
       pushed += samples.length;
       sound.play({ type: "push", id: id++, samples });
     });
@@ -368,6 +405,19 @@ export class Live implements Engine {
     for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
     channel.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
     channel.onclose = () => this.live === session && this.drop();
+    // The channel can stay open while nothing gets through any more (the network changed, or went): the connection
+    // itself says so.
+    peer.onconnectionstatechange = () => {
+      if (this.live !== session) return;
+      const lost = () => {
+        if (this.live !== session) return;
+        c.error("GPT-Live との接続が切れました。");
+        this.drop();
+      };
+      clearTimeout(session.deadline);
+      if (peer.connectionState === "failed") lost();
+      else if (peer.connectionState === "disconnected") session.deadline = setTimeout(lost, RECONNECT);
+    };
 
     // The level meter, which the other engines get from their microphone worklet.
     const meter = (session.meter = new AudioContext());
@@ -381,17 +431,22 @@ export class Live implements Engine {
     session.stats = setInterval(() => this.stats(peer).catch(() => {}), 15000);
 
     await peer.setLocalDescription(await peer.createOffer());
-    if (peer.iceGatheringState !== "complete") {
+    const { signal } = this.over;
+    if (peer.iceGatheringState !== "complete" && !signal.aborted) {
       await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("接続の準備が時間切れになりました。")), 10000);
+        const settle = (how: () => void) => { clearTimeout(timeout); how(); };
         peer.addEventListener("icegatheringstatechange", () => {
-          if (peer.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); }
+          if (peer.iceGatheringState === "complete") settle(resolve);
         });
+        signal.addEventListener("abort", () => settle(() => reject(signal.reason)), { once: true });
       });
     }
+    signal.throwIfAborted(); // ended while it was being got ready: no session is asked for
     const response = await fetch("api/live/session", {
       method: "POST",
       body: JSON.stringify({ sdp: peer.localDescription!.sdp, persona: settings.persona, voice: settings.speaker }),
+      signal,
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error ?? response.status);
@@ -424,6 +479,7 @@ export class Live implements Engine {
     this.flush(this.turns.at(-1));
     clearInterval(ended.frame);
     clearInterval(ended.stats);
+    clearTimeout(ended.deadline);
     void ended.meter?.close();
     ended.microphone.getTracks().forEach((track) => track.stop());
     ended.events.onclose = null;
@@ -435,6 +491,7 @@ export class Live implements Engine {
   drop(): void {
     if (this.dropped) return;
     this.dropped = true;
+    this.over.abort();
     clearTimeout(this.closing);
     clearTimeout(this.quiet);
     clearTimeout(this.moveTimer);

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import threading
 from urllib.parse import quote, urlencode
 
 import aiohttp
@@ -155,16 +156,35 @@ class Polly:
             self._client = aws.session(self.profile).client(
                 "polly",
                 region_name=self.region,
-                config=Config(retries={"max_attempts": 8, "mode": "standard"}),
+                # A request that hangs holds one of the few slots: it is given up, and tried again, well before a reply is.
+                config=Config(retries={"max_attempts": 8, "mode": "standard"}, connect_timeout=5, read_timeout=20),
             )
         return self._client
+
+    async def _work(self, function, *args) -> asyncio.Future:
+        """``function`` begun in a thread, with one of the slots: the slot is the thread's until it ends, whoever is
+        still waiting for it (a request given up is still a request Polly is serving)."""
+        import asyncio
+
+        self._slots = slots = self._slots or asyncio.Semaphore(4)
+        await slots.acquire()
+        try:
+            job = asyncio.get_running_loop().run_in_executor(None, function, *args)
+        except BaseException:
+            slots.release()
+            raise
+
+        def over(done: asyncio.Future) -> None:
+            slots.release()
+            _ = done.cancelled() or done.exception()  # looked at, whoever still waits for it
+
+        job.add_done_callback(over)
+        return job
 
     async def _call(self, function, *args):
         import asyncio
 
-        self._slots = self._slots or asyncio.Semaphore(4)
-        async with self._slots:
-            return await asyncio.get_running_loop().run_in_executor(None, function, *args)
+        return await asyncio.shield(await self._work(function, *args))
 
     async def version(self) -> str:
         return f"Amazon Polly ({self.region}, {len(await self.speakers())} voices)"
@@ -238,8 +258,10 @@ class Polly:
         ssml = f'<speak><prosody rate="{round(self.speed * 100)}%">{escape(text)}</prosody></speak>'
         loop = asyncio.get_running_loop()
         pieces: asyncio.Queue[bytes | Exception | None] = asyncio.Queue()
+        unwanted = threading.Event()  # nobody is reading the pieces any more
 
         def request() -> None:
+            body = None
             try:
                 body = self._polly().synthesize_speech(
                     Engine=chosen["engine"],
@@ -251,14 +273,19 @@ class Polly:
                     TextType="ssml",
                 )["AudioStream"]
                 for chunk in body.iter_chunks(3200):  # 100 ms
+                    if unwanted.is_set():
+                        return
                     loop.call_soon_threadsafe(pieces.put_nowait, chunk)
                 loop.call_soon_threadsafe(pieces.put_nowait, None)
             except Exception as error:  # noqa: BLE001 - raised where the pieces are read
-                loop.call_soon_threadsafe(pieces.put_nowait, error)
+                if not unwanted.is_set():
+                    loop.call_soon_threadsafe(pieces.put_nowait, error)
+            finally:
+                if body is not None:
+                    body.close()
 
-        self._slots = self._slots or asyncio.Semaphore(4)
-        async with self._slots:
-            task = loop.run_in_executor(None, request)
+        await self._work(request)  # what goes wrong in it comes with the pieces
+        try:
             edge = 64  # samples of 16 kHz kept on both sides of a piece, so that the joins are not heard
             odd, held, begun, emitted = b"", np.zeros(edge, dtype=np.float32), False, 0
             kept = np.zeros(0, dtype=np.float32)
@@ -289,7 +316,10 @@ class Polly:
                     kept = kept[:0]
                 if last:
                     break
-            await task
+        finally:
+            unwanted.set()  # read to the end, or given up in the middle: the thread stops at its next piece
 
     async def close(self) -> None:
-        pass
+        if self._client is not None:
+            self._client.close()
+            self._client = None
