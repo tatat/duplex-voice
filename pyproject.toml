@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33,<2"]  # what the package is built with is not in the lock: kept to the version it was built with, and its fixes
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

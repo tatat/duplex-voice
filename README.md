@@ -161,6 +161,8 @@ http://127.0.0.1:8795 を開き、5 のユーザーでログインする。同�
 - Lambda（6 vCPU）では 4 スレッドが一番速く、1 文節 1〜2.5 秒。少しずつ受け取ると最初の音は 0.4〜0.7 秒で出る。
 - しばらく使わないと、最初の一言だけ数秒遅れる（Lambda と Runtime の起こし直し）。
 - Transcribe のカスタム語彙（`--transcribe-vocabulary`）は Terraform の外で作る（上の手順 3）。
+- VOICEVOX の Lambda が同時にいくつ動けるかは `-var voicevox_lambda_concurrency=N` で抑えられる（既定は -1 で、アカウントの上限まで）。予約するには、アカウントの同時実行数の上限に 100 以上の空きが要る。
+- Dockerfile の土台のイメージは、タグに加えてダイジェスト（`@sha256:…`）で固定してある。新しいものにするときは `docker buildx imagetools inspect イメージ:タグ` の Digest に書き換える。
 - `deploy/Dockerfile`（VOICEVOX 入り）は上の測定のための形で、この Terraform からは使わない。Terraform はいつも `DUPLEX_TTS_URL` に Lambda を入れるので、コンテナの中のエンジンは起動されず、`voicevox_args` も効かない。
 
 Claude を Bedrock でなく Anthropic の API で呼ぶとき（AWS のアカウントが新しいモデルを呼べないとき）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から自分が誰かを示す短命のトークンをもらい、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。変数は `deploy/terraform/terraform.tfvars`（git には入らない）に書いておけば、以後の `terraform apply` で付け忘れない（外すと Bedrock に戻る）。
