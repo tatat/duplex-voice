@@ -256,139 +256,159 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="duplex_voice", description=__doc__.splitlines()[0])
+def arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    """What was asked for on the command line, refused here if it cannot be had together."""
+    parser = argparse.ArgumentParser(prog="duplex_voice", description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--tts-url", default="http://127.0.0.1:50021", help="the VOICEVOX engine")
-    parser.add_argument(
+    parser.add_argument("--verbose", action="store_true")
+
+    engines = parser.add_argument_group(
+        "who listens and speaks", "Without either, the first pipeline: a recognizer, Claude writing the reply, and a voice reading it."
+    )
+    engines.add_argument(
+        "--live", action="store_true", help="GPT-Live does the listening and the speaking (OpenAI, full duplex); opus answers what it hands over"
+    )
+    engines.add_argument("--live-model", default="gpt-live-1.1")
+    engines.add_argument(
+        "--sonic", action="store_true", help="Amazon Nova 2.5 Sonic does the listening and the speaking (Bedrock, at --aws-region); opus answers what it asks"
+    )
+    engines.add_argument(
+        "--runtime",
+        action="store_true",
+        help="with --sonic: serve as Amazon Bedrock AgentCore Runtime asks of a container (0.0.0.0:8080, /ping, /invocations, /ws)",
+    )
+
+    speaking = parser.add_argument_group("the voice")
+    speaking.add_argument(
+        "--tts", choices=("voicevox", "polly"), default="voicevox", help="voicevox: the engine at --tts-url; polly: Amazon Polly's Japanese voices"
+    )
+    speaking.add_argument("--tts-url", default="http://127.0.0.1:50021", help="the VOICEVOX engine")
+    speaking.add_argument(
         "--tts-segment",
         type=float,
         default=0.7,
         metavar="SECONDS",
         help="VOICEVOX 0.26 on: the voice is played as it is made, this much at a time (0: a phrase whole, as older engines do)",
     )
-    parser.add_argument("--engine", help="the VOICEVOX engine's `run`, started if nothing answers at --tts-url")
-    parser.add_argument(
-        "--tts", choices=("voicevox", "polly"), default="voicevox", help="voicevox: the engine at --tts-url; polly: Amazon Polly's Japanese voices"
-    )
-    parser.add_argument("--speaker", type=int, help="the voice a page starts with (default: 3, ずんだもん; polly: 0)")
-    parser.add_argument(
+    speaking.add_argument("--engine", help="the VOICEVOX engine's `run`, started if nothing answers at --tts-url")
+    speaking.add_argument("--speaker", type=int, help="the voice a page starts with (default: 3, ずんだもん; polly: 0)")
+    speaking.add_argument(
         "--speed",
         type=float,
         help="how fast the voice speaks (default: 1.25; polly: 1.1; with --sonic: 1.0, and more shortens the model's voice as it arrives)",
     )
-    parser.add_argument("--persona", help="who the voice is when the page leaves it empty")
-    parser.add_argument("--asr", choices=("whisper", "transcribe"), default="whisper", help="whisper: on this machine; transcribe: Amazon Transcribe, streamed")
-    parser.add_argument("--asr-model", default=DEFAULT_MODEL, help="the Whisper model")
-    parser.add_argument("--aws-profile", help="for --asr transcribe and --tts polly (default: the AWS CLI's)")
-    parser.add_argument("--aws-region", default="ap-northeast-1")
-    parser.add_argument("--filler-ms", type=int, default=500, help="quiet after a turn before a filler is said; 0: never")
-    parser.add_argument(
+    speaking.add_argument("--persona", help="who the voice is when the page leaves it empty")
+    speaking.add_argument(
+        "--pace",
+        choices=tuple(voice.PACES),
+        default="normal",
+        help="with --live or --sonic: how fast the voice is asked to speak (there is no dial; the model is told)",
+    )
+
+    hearing = parser.add_argument_group("the ears")
+    hearing.add_argument(
+        "--asr", choices=("whisper", "transcribe"), default="whisper", help="whisper: on this machine; transcribe: Amazon Transcribe, streamed"
+    )
+    hearing.add_argument("--asr-model", default=DEFAULT_MODEL, help="the Whisper model")
+    hearing.add_argument(
+        "--transcribe-vocabulary", metavar="NAME", help="a custom vocabulary of the AWS account's that Transcribe is to use (names it would otherwise mishear)"
+    )
+    hearing.add_argument("--record-dir", help="keep the user's utterances here (WAV and recognized text)")
+
+    reply = parser.add_argument_group("the reply, in the first pipeline")
+    reply.add_argument("--filler-ms", type=int, default=500, help="quiet after a turn before a filler is said; 0: never")
+    reply.add_argument(
         "--opener",
         choices=("clip", "any", "model", "off"),
         default="clip",
         help="the first word of a reply: a prepared sound picked from what was said, one that says nothing picked at random (the model then reacts in its own words), one the fast model writes while the user speaks, or none",
     )
-    parser.add_argument(
+    reply.add_argument(
         "--body",
         choices=("haiku", "opus"),
         default="haiku",
         help="who writes the reply: haiku (which hands hard questions to opus), or opus, after a word from haiku that takes what was said",
     )
-    parser.add_argument(
+    reply.add_argument(
         "--stream", action="store_true", help="send a phrase on while it is still being synthesized (polly; at 16 kHz, which is what it streams)"
     )
-    parser.add_argument(
-        "--live", action="store_true", help="GPT-Live does the listening and the speaking (OpenAI, full duplex); opus answers what it hands over"
-    )
-    parser.add_argument(
-        "--sonic", action="store_true", help="Amazon Nova 2.5 Sonic does the listening and the speaking (Bedrock, at --aws-region); opus answers what it asks"
-    )
-    parser.add_argument(
+
+    sonic = parser.add_argument_group("Nova Sonic")
+    sonic.add_argument(
         "--sonic-voice", choices=("nova", "voicevox"), default="nova", help="with --sonic: its own voice, or VOICEVOX at --tts-url reading out what it writes"
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-transcribe",
         action="store_true",
         help="with --sonic: Amazon Transcribe listens alongside, and what it hears is what opus, the summary and the page are given",
     )
-    parser.add_argument(
-        "--transcribe-vocabulary", metavar="NAME", help="a custom vocabulary of the AWS account's that Transcribe is to use (names it would otherwise mishear)"
-    )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-gate",
         metavar="NAME[,NAME...]",
         help="with --sonic-transcribe: Nova Sonic is given the microphone only from an utterance in which Transcribe hears one of these names, until the exchange is over; the rest is only transcribed (a meeting)",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-gate-start",
         choices=("on", "off"),
         default="on",
         help="with --sonic-gate: whether a conversation begins as a meeting; the page can switch at any time",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-gate-linger",
         type=float,
         default=4.0,
         metavar="SECONDS",
         help="with --sonic-gate: without a word for this long after an exchange, the gate closes (if the model has not stepped back by itself)",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-gate-spare",
         action="store_true",
         help="with --sonic-gate: in pauses, a stream that has been told the talk so far is opened ahead of being called",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-asides",
         choices=("keep", "pass", "over"),
         default="keep",
         help="with --sonic: the user's short sounds while the voice is playing are kept from the model (which stops speaking at any sound); passed to it like everything else; or passed to it, while what it had begun to say is said to the end over them",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-history",
         choices=("events", "reminder", "script"),
         default="reminder",
         help="with --sonic: how a new stream is told the conversation so far: as the API's own history (what each side said, and nothing of the expert having been asked); the same, with a note after each question the expert was asked; or as one script in the instructions, the expert's part included",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-body",
         choices=("haiku", "sonic"),
         default="haiku",
         help="with --sonic: who moves the creature in the pages' room: Haiku, reading what Nova Sonic said; or Nova Sonic itself, through a tool",
     )
-    parser.add_argument(
+    sonic.add_argument(
         "--sonic-endpointing", choices=("HIGH", "MEDIUM", "LOW"), default="LOW", help="how soon Nova Sonic takes a pause for the end of a turn (HIGH: soonest)"
     )
-    parser.add_argument(
+
+    claude = parser.add_argument_group("Claude")
+    claude.add_argument(
         "--claude",
         choices=("anthropic", "bedrock"),
         default="anthropic",
         help="where Claude is asked: Anthropic's API, or Amazon Bedrock in --aws-region (signed as the AWS account)",
     )
-    parser.add_argument(
+    claude.add_argument(
         "--claude-federation",
         action="store_true",
         help="with --claude anthropic: no API key, but Workload Identity Federation: the AWS identity's STS token traded for Anthropic's (the IDs in ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID, ANTHROPIC_WORKSPACE_ID), as on AgentCore Runtime",
     )
-    parser.add_argument("--claude-deep", metavar="MODEL", help=f"with --claude bedrock: the model that thinks (default: {llm.BEDROCK_DEEP})")
-    parser.add_argument("--claude-fast", metavar="MODEL", help=f"with --claude bedrock: the model that summarizes (default: {llm.BEDROCK_FAST})")
-    parser.add_argument(
-        "--runtime",
-        action="store_true",
-        help="with --sonic: serve as Amazon Bedrock AgentCore Runtime asks of a container (0.0.0.0:8080, /ping, /invocations, /ws)",
-    )
-    parser.add_argument("--web-search", action="store_true", help="with --live or --sonic: opus may search the web (Amazon Bedrock AgentCore, at --aws-region)")
-    parser.add_argument(
-        "--pace",
-        choices=tuple(voice.PACES),
-        default="normal",
-        help="with --live or --sonic: how fast the voice is asked to speak (there is no dial; the model is told)",
-    )
-    parser.add_argument("--live-model", default="gpt-live-1.1")
-    parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--record-dir", help="keep the user's utterances here (WAV and recognized text)")
-    args = parser.parse_args()
+    claude.add_argument("--claude-deep", metavar="MODEL", help=f"with --claude bedrock: the model that thinks (default: {llm.BEDROCK_DEEP})")
+    claude.add_argument("--claude-fast", metavar="MODEL", help=f"with --claude bedrock: the model that summarizes (default: {llm.BEDROCK_FAST})")
+    claude.add_argument("--web-search", action="store_true", help="with --live or --sonic: opus may search the web (Amazon Bedrock AgentCore, at --aws-region)")
+
+    aws = parser.add_argument_group("AWS")
+    aws.add_argument("--aws-profile", help="for --asr transcribe and --tts polly (default: the AWS CLI's)")
+    aws.add_argument("--aws-region", default="ap-northeast-1")
+
+    args = parser.parse_args(argv)
 
     if args.sonic_gate and not args.sonic_transcribe:
         parser.error("--sonic-gate needs --sonic-transcribe: the names are heard by Transcribe")
@@ -396,16 +416,21 @@ def main() -> None:
         if not args.sonic:
             parser.error("--runtime needs --sonic")
         args.host, args.port = "0.0.0.0", 8080
+    if args.claude_federation and args.claude != "anthropic":
+        parser.error("--claude-federation needs --claude anthropic")
+    if not (WEB / "index.html").exists():
+        parser.error(f"the page has not been built ({WEB} is empty): npm --prefix web ci && npm --prefix web run build")
+    return args
+
+
+def application(args: argparse.Namespace) -> web.Application:
+    """The server as ``args`` ask for it: where Claude is asked, the voice, and the routes of the engine chosen."""
     if args.claude_federation:
-        if args.claude != "anthropic":
-            parser.error("--claude-federation needs --claude anthropic")
         llm.federate(args.aws_region, args.aws_profile)
     if args.claude == "bedrock":
         llm.bedrock(args.aws_region, args.aws_profile, args.claude_deep, args.claude_fast)
     if args.web_search:
         websearch.enable(args.aws_region, args.aws_profile)
-    if not (WEB / "index.html").exists():
-        parser.error(f"the page has not been built ({WEB} is empty): npm --prefix web ci && npm --prefix web run build")
     app = web.Application()
     app["args"] = args
     if args.sonic and args.sonic_voice == "voicevox":
@@ -447,4 +472,9 @@ def main() -> None:
         app.add_routes([web.get("/ws", _socket)])
     app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
-    web.run_app(app, host=args.host, port=args.port, print=None)
+    return app
+
+
+def main() -> None:
+    args = arguments()
+    web.run_app(application(args), host=args.host, port=args.port, print=None)
