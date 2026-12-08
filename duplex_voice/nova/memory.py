@@ -38,6 +38,10 @@ class Memory:
     def upto(self) -> int:
         return self.memo["upto"]
 
+    def pending(self) -> list[asyncio.Future]:
+        """What is being written now, for whoever ends the conversation to stop."""
+        return [task for task in (self._task, self._making[1] if self._making else None) if task and not task.done()]
+
     def grown(self) -> None:
         """A turn has been begun: the notes are written again if enough have gathered."""
         turns = self.log.turns
@@ -75,10 +79,13 @@ class Memory:
     async def recalled(self, upto: int) -> str:
         """A summary of turns[:upto] for people, made once however many come in meanwhile; empty if none could be made."""
         recap = self.recap
-        if recap["upto"] >= upto and recap["text"]:
+        if recap["upto"] == upto and recap["text"]:
             return recap["text"]
         if self._making is None or self._making[0] != upto:
-            base = recap if recap["text"] and recap["upto"] >= self.upto else self.memo
+            # From the summary that reaches furthest without going past ``upto``: the page is shown the turns after
+            # ``upto`` word for word, and one that went further would tell it those twice.
+            within = [one for one in (recap, self.memo) if one["text"] and one["upto"] <= upto]
+            base = max(within, key=lambda one: one["upto"]) if within else {"text": "", "upto": 0}
             self._making = (upto, asyncio.ensure_future(self.summarize(dict(base), upto, readers=True)))
         making = self._making[1]
         try:

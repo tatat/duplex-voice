@@ -117,9 +117,27 @@ def test_those_who_come_in_together_are_given_one_summary(haiku):
         memory, _ = make(talk(12), many=True)
         first, second = await asyncio.gather(memory.recalled(8), memory.recalled(8))
         assert first == second == "ここまでの話" and len(fake.asked) == 1
-        assert await memory.recalled(6) == "ここまでの話" and len(fake.asked) == 1  # it reaches further than was asked
+        assert await memory.recalled(8) == "ここまでの話" and len(fake.asked) == 1  # and whoever comes next, while it still holds
         asked = fake.asked[0]
         assert asked["system"] == memory_module.prompts.RECAP and "話した人: A：発言0" in asked["messages"][0]["content"]
+
+    asyncio.run(run())
+
+
+def test_a_summary_for_people_never_reaches_past_what_was_asked(haiku):
+    """The page is shown the turns after ``upto`` word for word: a summary that went further would tell it those twice."""
+
+    async def run():
+        fake = haiku("覚え書き", "8 まで", "6 まで")
+        log = talk(12)
+        memory, _ = make(log)
+        await memory.digest()  # the notes: of the first nine
+        assert memory.upto == 9
+        assert await memory.recalled(8) == "8 まで"
+        content = fake.asked[1]["messages"][0]["content"]
+        assert "覚え書き" not in content and "発言0" in content and "発言8" not in content  # from the beginning, not from the notes
+        assert await memory.recalled(6) == "6 まで"  # nor from the one of eight
+        assert "8 まで" not in fake.asked[2]["messages"][0]["content"] and "発言6" not in fake.asked[2]["messages"][0]["content"]
 
     asyncio.run(run())
 

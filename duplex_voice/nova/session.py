@@ -102,9 +102,11 @@ class Session:
 
         self.watching: dict[str, Any] = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
 
-        self.overseeing: set[asyncio.Future] = set()  # kept: a task nobody holds may be thrown away before it is done
-
-        self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation (aside)
+        self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation and outlives it (aside)
+        self.working: set[asyncio.Future] = set()  # what is being done for the conversation, and ends with it (spawn)
+        # One stream is put in another's place at a time: two at once would each let go of the same old one, and
+        # the first of the new ones would be left open with nobody hearing it.
+        self.replacing = asyncio.Lock()
         self.current: wire.Link  # the stream the conversation is on, from run() on
         self.pumps: dict[int, asyncio.Future] = {}  # what hears each stream out, by the stream's id
         self.began = 0.0  # when the first stream was open
@@ -141,9 +143,9 @@ class Session:
 
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
 
-        tasks = [asyncio.ensure_future(self.up()), asyncio.ensure_future(self.renew()), asyncio.ensure_future(self.avatar.live())] + (
-            [asyncio.ensure_future(self.read())] if self.tts else []
-        )
+        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.renew(), self.avatar.live())]
+        if self.tts:
+            tasks.append(asyncio.ensure_future(self.read()))
         if self.callable_by:
             tasks.append(asyncio.ensure_future(self.watch()))
         failure: BaseException | None = None
@@ -162,9 +164,6 @@ class Session:
                     break
                 recovered = time.monotonic()
                 print(f"sonic stream ended by itself ({reason}): starting another", flush=True)
-                if self.state["opus"]:
-                    print("  (the answer the expert had given it went with it: not told)", flush=True)
-                    self.state["opus"] = False
                 self.tell("接続が切れたので、つなぎ直している", "renew")
                 try:
                     await self.switch()
@@ -177,6 +176,8 @@ class Session:
         finally:
             if ROOMS.get(self.room.key) is self.room:
                 del ROOMS[self.room.key]  # whoever comes from now on begins another
+            # The expert being asked, a gate being opened, a summary being written: none of it has anyone to be for now.
+            tasks += list(self.working) + self.memory.pending()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -192,18 +193,26 @@ class Session:
             for p in self.members:
                 if p.ears:
                     await p.ears.close()
-        seconds = int(time.monotonic() - self.began)
-        print(f"sonic session closed: {seconds} s  room {self.room.key}", flush=True)
-        await self.room.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
-        for p in list(self.members):
-            if not p.ws.closed:
-                await p.ws.close()
+            seconds = int(time.monotonic() - self.began)
+            print(f"sonic session closed: {seconds} s  room {self.room.key}", flush=True)
+            await self.room.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
+            for p in list(self.members):
+                if not p.ws.closed:
+                    await p.ws.close()
 
     def aside(self, work: Coroutine) -> None:
         """Something to be done beside the conversation, which does not wait for it."""
         task = asyncio.ensure_future(work)
         self.loose.add(task)  # kept: a task nobody holds may be thrown away before it is done
         task.add_done_callback(self.loose.discard)
+
+    def spawn(self, work: Coroutine) -> asyncio.Future:
+        """Something done for the conversation beside its main course: it ends when the conversation does."""
+        task = asyncio.ensure_future(work)
+        self.working.add(task)
+        task.add_done_callback(self.working.discard)
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())  # looked at, so that it is not complained of
+        return task
 
     def post(self, data: dict) -> None:
         """To every page, without waiting for it."""
@@ -269,7 +278,8 @@ class Session:
             )
         if self.args.sonic_body == "sonic":
             tools.append(character.SPEC)
-        await link.send(
+        await self._begin(
+            link,
             {
                 "sessionStart": {
                     "inferenceConfiguration": {"maxTokens": 1024, "topP": 0.9, "temperature": 0.7},
@@ -300,6 +310,14 @@ class Session:
         )
         return link
 
+    async def _begin(self, link: wire.Link, *events: dict) -> None:
+        """The first things said on a stream just opened; one that cannot be told them is closed, nobody else having it."""
+        try:
+            await link.send(*events)
+        except BaseException:
+            self.aside(link.close())
+            raise
+
     def history_of(self, those: list[dict]) -> list[dict]:
         return transcript.history(those, named=self.room.many)
 
@@ -327,30 +345,36 @@ class Session:
 
     async def admit(self, p: Participant) -> None:
         """A page comes into the room: it gets its own ears, the talk so far, and who else is there."""
-        self.members.append(p)
-        self.people[p.id] = p
         if self.args.sonic_transcribe:
             # A second pair of ears: the model hears Japanese less well than Amazon Transcribe does, and what
             # it hears cannot be corrected; but what is kept of the conversation can be Transcribe's.
             p.ears = TranscribeSession(self.args.aws_region, self.args.aws_profile, vocabulary=self.args.transcribe_vocabulary)
             p.ears.on_result = lambda start, end, text, partial: self.heard(p, start, end, text, partial)
+        # What is told to everyone from here on waits for this page until it has been given the talk so far (as it
+        # stands at this moment): otherwise a turn being said just now would reach it twice, as it is said and in the past.
+        p.held = []
+        self.members.append(p)
+        self.people[p.id] = p
         if len(self.members) > 1 and not self.room.many:
             self.room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
+        # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
+        cut = max(0, len(self.turns) - RECENT)
+        past = [
+            {"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **self.named(t)}
+            for t in self.turns[cut:]
+            if t["text"].strip()
+        ]
         print(f"room {self.room.key}: {p.name} came in ({len(self.members)} in the room)", flush=True)
-        await self.room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name}, to=[p])
-        await self.room.send_json(self.avatar.state(), to=[p])  # where the creature is now, walking or not
+        try:
+            await self.room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name}, to=[p])
+            await self.room.send_json(self.avatar.state(), to=[p])  # where the creature is now, walking or not
+            if len(self.people) > 1:
+                await self.room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
+        finally:
+            await self.room.release(p)
         if len(self.people) > 1:
-            # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
-            cut = max(0, len(self.turns) - RECENT)
-            past = [
-                {"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **self.named(t)}
-                for t in self.turns[cut:]
-                if t["text"].strip()
-            ]
-            await self.room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
             if cut:
-                summing = asyncio.ensure_future(self.catch_up(p, cut))
-                summing.add_done_callback(lambda task: task.cancelled() or task.exception())
+                self.spawn(self.catch_up(p, cut))
             self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
         else:
             self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
@@ -377,8 +401,11 @@ class Session:
 
     async def play(self, pcm: bytes) -> None:
         """The voice, to every page; and until when they will be playing it, as far as can be told from here."""
+        cut = self.state["cut"]
         self.state["until"] = max(time.monotonic() + 0.25, self.state["until"]) + len(pcm) / 48000
         for at in range(0, len(pcm), FRAME):  # a sentence in one frame is more than some carriers pass
+            if cut != self.state["cut"]:
+                return  # cut in on between two frames: the pages have dropped what they had, and get no more of it
             await self.room.send_bytes(pcm[at : at + FRAME])
 
     async def hush(self) -> None:
@@ -439,10 +466,10 @@ class Session:
             return
         self.mark("Transcribe's first result")
         p.ear["reach"] = max(p.ear["reach"], end)
-        if self.names and not self.gate["open"] and not self.gate["opening"] and any(name in transcript.plain(text) for name in self.names):
+        called = p in self.members and any(name in transcript.plain(text) for name in self.names)  # not by the last words of one who has gone
+        if called and not self.gate["open"] and not self.gate["opening"]:
             self.gate["opening"] = True
-            calling = asyncio.ensure_future(self.call(p, start, end))
-            calling.add_done_callback(lambda task: task.cancelled() or task.exception())
+            self.spawn(self.call(p, start, end))
         if partial:
             p.ear["partial"] = ((start + end) / 2, text)
             return
@@ -522,9 +549,16 @@ class Session:
                 print("  (the answer came after the stream that asked was replaced: not told)", flush=True)
                 self.tell("Opus の答えが届いたが、つなぎ直しと重なって伝えられなかった", key, done=True)
                 return
-            self.state["opus"] = {"question": question, "answer": found, "after": after}
+            # Marked before it is given, for the model may begin to say it at once; unmarked if it could not be given.
+            given = self.state["opus"] = {"question": question, "answer": found, "after": after}
+            try:
+                await link.send(*wire.tool_result(use["toolUseId"], {"answer": found}, "tool-" + uuid.uuid4().hex[:8]))
+            except BaseException:
+                if self.state["opus"] is given:
+                    self.state["opus"] = False
+                self.tell("Opus の答えが届いたが、Nova Sonic に渡せなかった", key, done=True)
+                raise
             self.tell("Opus の答えが届いた。Nova Sonic が伝える", key, done=True)
-            await link.send(*wire.tool_result(use["toolUseId"], {"answer": found}, "tool-" + uuid.uuid4().hex[:8]))
         finally:
             self.state["asking"] -= 1
             if not self.state["asking"]:
@@ -595,10 +629,7 @@ class Session:
             self.watching["busy"] = False
 
     def watch_said(self) -> None:
-        task = asyncio.ensure_future(self.oversee())
-        self.overseeing.add(task)
-        task.add_done_callback(self.overseeing.discard)
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the conversation may end first
+        self.spawn(self.oversee())
 
     async def up(self) -> None:
         """What the pages send, in the order it arrives: who comes and goes, their microphones, what they ask for.
@@ -629,8 +660,7 @@ class Session:
                     await self.room.send_json({"type": "session.closed", "usage": {"seconds": int(time.monotonic() - self.began)}}, to=[p])
                     await p.ws.close()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":
-                    regating = asyncio.ensure_future(self.regate(bool(event.get("on"))))
-                    regating.add_done_callback(lambda task: task.cancelled() or task.exception())
+                    self.spawn(self.regate(bool(event.get("on"))))
 
     async def hear(self, p: Participant, data: bytes) -> None:
         """A frame of ``p``'s microphone: its ears hear all of it; the model, only whoever has the floor.
@@ -784,6 +814,7 @@ class Session:
 
     async def about_to_say(self, text: str) -> None:
         """What is about to be said; the same text comes again as FINAL once it has been."""
+        cut = self.state["cut"]  # as of now: cut in on while the pages are being told, it is not to be read out after all
         said = self.note("assistant", text + " ")
         if self.state["opus"]:  # what was asked of the expert for it, and answered
             said.setdefault("asked", []).append({key: self.state["opus"][key] for key in ("question", "answer")})
@@ -807,7 +838,8 @@ class Session:
         await self.room.send_json({"type": "session.output_transcript.delta", "delta": text + " ", "start_ms": self.now(), "wait_ms": wait})
         if self.tts:
             self.state["speaking"] = True
-            self.lines.put_nowait((self.state["cut"], text))
+            if cut == self.state["cut"]:
+                self.lines.put_nowait((cut, text))
 
     async def tool_used(self, link: wire.Link, body: dict) -> None:
         """A tool called: to move, to step back, or (any other) to ask the expert, which takes its time beside the stream."""
@@ -817,8 +849,7 @@ class Session:
         elif name == prompts.LEAVE:
             await self.step_back(link, body)
         else:
-            asking = asyncio.ensure_future(self.expert(body, link))
-            asking.add_done_callback(lambda task: task.cancelled() or task.exception())  # the conversation may end first
+            self.spawn(self.expert(body, link))
 
     async def move_self(self, link: wire.Link, body: dict) -> None:
         """The voice moves itself: done at once, and told so at once, so that it need not wait to go on."""
@@ -880,18 +911,30 @@ class Session:
         or the expert has been asked (whose answer only the stream that asked can be given),
         the new stream is given up, and False returned.
         """
+        async with self.replacing:
+            return await self._switch(calm, spare)
+
+    async def _switch(self, calm: bool, spare: bool) -> bool:
         old = self.current
         history = self.to_tell()
         fresh = await self.connect(history, self.memory.text)
         if calm and (self.state["asking"] or self.state["opus"] or self.gate["opening"] or history != self.to_tell()):
             self.aside(fresh.close())
             return False
-        if self.state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
-            fresh.fresh = False
-            for frame in list(self.recent):
-                await fresh.send(wire.audio(frame))
+        try:
+            if self.state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
+                fresh.fresh = False
+                for frame in list(self.recent):
+                    await fresh.send(wire.audio(frame))
+        except BaseException:
+            self.aside(fresh.close())  # never the conversation's: nobody else would close it
+            raise
         self.current = fresh
         self.state["hearing"] = False
+        if self.state["opus"]:
+            # Only the stream that asked can be given the answer, and say it: what the next one says is its own.
+            print("  (the answer the expert had given went with the stream that asked: not told)", flush=True)
+            self.state["opus"] = False
         self.pumps[id(fresh)] = asyncio.ensure_future(self.pump(fresh))
         if spare:
             print(f"  (a spare stream told {len(history)} turns is ready)", flush=True)
@@ -912,29 +955,38 @@ class Session:
         """
         seen = self.gate["called"] = time.monotonic()
         try:
-            self.log.close_open(of=p.id, at=start)  # the talk so far ends where this utterance begins
-            self.log.close_open()
-            history = self.to_tell()
-            old, link = self.current, self.current
-            ready = self.current.told == history and not self.pumps[id(self.current)].done()
-            if not ready:
-                link = await self.connect(history, self.memory.text)
-            opened = time.monotonic()
-            cursor, played = start - 0.3, 0
-            while True:  # what was said meanwhile too, until the tape has been caught up with
-                frames = [(at, frame) for at, frame in p.tape if at > cursor]
-                if not frames:
-                    break
-                for at, frame in frames:
-                    await link.send(wire.audio(frame))
-                    cursor, played = at, played + 1
-            if link is not old:
-                self.current = link
-                self.pumps[id(link)] = asyncio.ensure_future(self.pump(link))
-                self.aside(self.retire(old))
-            link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to
-            if p not in self.members:
-                raise RuntimeError(f"{p.name} は出ていった")
+            async with self.replacing:
+                self.log.close_open(of=p.id, at=start)  # the talk so far ends where this utterance begins
+                self.log.close_open()
+                history = self.to_tell()
+                old, link = self.current, self.current
+                ready = self.current.told == history and not self.pumps[id(self.current)].done()
+                if not ready:
+                    link = await self.connect(history, self.memory.text)
+                opened = time.monotonic()
+                try:
+                    cursor, played = start - 0.3, 0
+                    while True:  # what was said meanwhile too, until the tape has been caught up with
+                        frames = [(at, frame) for at, frame in p.tape if at > cursor]
+                        if not frames:
+                            break
+                        for at, frame in frames:
+                            await link.send(wire.audio(frame))
+                            cursor, played = at, played + 1
+                    # Opening and playing took a moment, in which the one who called may have gone, or the meeting ended.
+                    if p not in self.members:
+                        raise RuntimeError(f"{p.name} は出ていった")
+                    if not self.names:
+                        raise RuntimeError("会議モードではなくなった")
+                except BaseException:
+                    if link is not old:
+                        self.aside(link.close())  # never the conversation's: nobody else would close it
+                    raise
+                if link is not old:
+                    self.current = link
+                    self.pumps[id(link)] = asyncio.ensure_future(self.pump(link))
+                    self.aside(self.retire(old))
+                link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to
             self.give(p)
             self.gate["open"], self.gate["touched"], self.gate["answered"] = True, time.monotonic(), False
             print(
@@ -985,6 +1037,7 @@ class Session:
         if gone:
             await asyncio.wait([gone], timeout=5)
             gone.cancel()
+            await asyncio.gather(gone, return_exceptions=True)
 
     async def renew(self) -> None:
         """Before the model ends the stream, move to a new one, in a moment when nothing is going on."""

@@ -1,0 +1,158 @@
+"""The conversation between its streams: one put in another's place, an answer that could not be given, a voice cut in on."""
+
+import asyncio
+from typing import Any, cast
+
+import pytest
+
+from duplex_voice import expert, server
+from duplex_voice.nova import session as session_module
+from duplex_voice.nova import wire
+from duplex_voice.nova.rooms import Participant, Room
+from duplex_voice.nova.session import FRAME, Session
+
+
+class Link:
+    """Stands in for a stream to the model: keeps what it is sent, and says nothing until it is closed."""
+
+    def __init__(self, told=None, fail: bool = False):
+        self.told, self.fresh, self.role, self.stage = told or [], bool(told), "", ""
+        self.sent: list[dict] = []
+        self.closed, self.fail = False, fail
+        self._over = asyncio.Event()
+
+    async def send(self, *events: dict) -> None:
+        await asyncio.sleep(0)
+        if self.fail:
+            raise RuntimeError("the stream is gone")
+        self.sent += events
+
+    async def events(self):
+        await self._over.wait()
+        return
+        yield  # an async generator, though it yields nothing
+
+    async def close(self) -> None:
+        self.closed = True
+        self._over.set()
+
+
+class Socket:
+    def __init__(self):
+        self.closed, self.got, self.on_bytes = False, [], None
+
+    async def send_json(self, data):
+        self.got.append(data)
+
+    async def send_bytes(self, data):
+        self.got.append(data)
+        if self.on_bytes:
+            self.on_bytes()
+
+
+@pytest.fixture
+def opened(monkeypatch, tmp_path):
+    """Every stream opened, in order; a second or so each, as in life, shortened."""
+    (tmp_path / "index.html").write_text("")
+    monkeypatch.setattr(server, "WEB", tmp_path)
+    links: list[Link] = []
+
+    async def open_(region, profile, told=None):
+        await asyncio.sleep(0.01)
+        links.append(Link(told))
+        return links[-1]
+
+    monkeypatch.setattr(wire, "open", open_)
+    return links
+
+
+async def begun(*flags: str) -> tuple[Session, Socket]:
+    """A conversation on its first stream, with one page in the room."""
+    room, socket = Room("r"), Socket()
+    room.members.append(Participant(cast(Any, socket), "A"))
+    session = Session(room, {}, server.arguments(["--sonic", *flags]), None)
+    session.current = await session.connect([])
+    session.pumps[id(session.current)] = asyncio.ensure_future(session.pump(session.current))
+    return session, socket
+
+
+async def settled(session: Session) -> None:
+    """Until what was left to be done beside the conversation has been."""
+    while session.loose:
+        await asyncio.gather(*session.loose, return_exceptions=True)
+
+
+def test_two_replacements_at_once_leave_one_stream_open(opened):
+    async def run():
+        session, _ = await begun()
+        assert await asyncio.gather(session.switch(), session.switch()) == [True, True]
+        await settled(session)
+        assert len(opened) == 3 and session.current is opened[-1]
+        assert [link.closed for link in opened] == [True, True, False]  # the one between was let go of too
+        assert set(session.pumps) == {id(session.current)}
+
+    asyncio.run(run())
+
+
+def test_a_stream_that_cannot_be_told_how_to_begin_is_closed(opened, monkeypatch):
+    async def run():
+        session, _ = await begun()
+        first = cast(Link, session.current)
+
+        async def broken(region, profile, told=None):
+            opened.append(Link(told, fail=True))
+            return opened[-1]
+
+        monkeypatch.setattr(wire, "open", broken)
+        with pytest.raises(RuntimeError):
+            await session.switch()
+        await settled(session)
+        assert opened[-1].closed and session.current is first and not first.closed
+
+    asyncio.run(run())
+
+
+def test_an_answer_that_went_with_its_stream_is_not_the_next_ones(opened):
+    async def run():
+        session, _ = await begun()
+        session.state["opus"] = {"question": "q", "answer": "a", "after": 0}
+        assert not await session.switch(calm=True)  # in a quiet moment it waits for the answer to be said
+        assert session.state["opus"] and session.current is opened[0]
+        assert await session.switch()  # made to (the meeting turned on or off, the stream ended): the answer is lost with it
+        assert session.state["opus"] is False
+
+    asyncio.run(run())
+
+
+def test_an_answer_that_could_not_be_given_is_not_marked_as_given(opened, monkeypatch):
+    async def think(turns, question="", tell=None):
+        yield "3776メートルです。"
+
+    async def run():
+        monkeypatch.setattr(expert, "think", think)
+        monkeypatch.setattr(session_module.speech, "HOLD", {})
+        session, socket = await begun()
+        link = cast(Link, session.current)
+        link.fail = True
+        with pytest.raises(RuntimeError):
+            await session.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, link))
+        assert session.state["opus"] is False and session.state["asking"] == 0
+        await asyncio.sleep(0.01)  # the pages are told beside the conversation
+        assert "渡せなかった" in str(socket.got)
+
+    asyncio.run(run())
+
+
+def test_a_voice_cut_in_on_between_two_frames_sends_no_more(opened):
+    async def run():
+        session, socket = await begun()
+
+        def cut_in():  # as the first frame goes out
+            socket.on_bytes = None
+            session.state["cut"] += 1
+
+        socket.on_bytes = cut_in
+        await session.play(bytes(FRAME * 3))
+        assert [len(data) for data in socket.got if isinstance(data, bytes)] == [FRAME]
+
+    asyncio.run(run())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 
 # Here, not where they are first used: that is when a room's first stream opens, and on a container just
@@ -157,7 +158,8 @@ class Link:
                 yield kind, event[kind]
 
     async def close(self) -> None:
-        try:
+        """Say goodbye if it can still be said, and close our side whether it could or not."""
+        with contextlib.suppress(Exception):  # already gone, or not answering
             await asyncio.wait_for(
                 self.send(
                     {"contentEnd": {"promptName": PROMPT, "contentName": MICROPHONE}},
@@ -166,9 +168,8 @@ class Link:
                 ),
                 3,
             )
+        with contextlib.suppress(Exception):
             await self.stream.input_stream.close()
-        except Exception:  # noqa: BLE001 - already gone
-            pass
 
 
 async def open(region: str, profile: str | None, told: list[dict] | None = None) -> Link:

@@ -23,6 +23,8 @@ class Participant:
         self.ws, self.name = ws, name
         self.id = uuid.uuid4().hex[:8]
         self.ears: TranscribeSession | None = None
+        # While it is coming in: what the room is told meanwhile, kept until it has been given the talk so far. None: nothing held.
+        self.held: list[dict | bytes] | None = None
         self.ear: dict[str, Any] = {"partial": None, "reach": 0.0, "ended": 0.0}  # in its ears' stream time
         self.tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (its ears' time, a frame of its microphone)
         self.lately: deque[bytes] = deque(maxlen=15)  # its microphone's last 0.3 s
@@ -46,16 +48,31 @@ class Room:
         self.floor: str | None = None  # whose microphone the model hears, by name
 
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
+        """To everyone in the room, or to those named (who get it at once, held or not)."""
         for one in list(self.members if to is None else to):
-            if not one.ws.closed:
-                with contextlib.suppress(Exception):  # gone meanwhile: its socket's end is heard elsewhere
-                    await one.ws.send_json(data)
+            if to is None and one.held is not None:
+                one.held.append(data)
+            else:
+                await self._send(one, data)
 
     async def send_bytes(self, data: bytes) -> None:
         for one in list(self.members):
-            if not one.ws.closed:
-                with contextlib.suppress(Exception):
-                    await one.ws.send_bytes(data)
+            if one.held is not None:
+                one.held.append(data)
+            else:
+                await self._send(one, data)
+
+    async def release(self, one: Participant) -> None:
+        """``one`` has been given the talk so far: what was held for it meanwhile, in order, and from here on everything as it comes."""
+        while one.held:
+            await self._send(one, one.held.pop(0))
+        one.held = None
+
+    @staticmethod
+    async def _send(one: Participant, data: dict | bytes) -> None:
+        if not one.ws.closed:
+            with contextlib.suppress(Exception):  # gone meanwhile: its socket's end is heard elsewhere
+                await (one.ws.send_bytes(data) if isinstance(data, bytes) else one.ws.send_json(data))
 
 
 ROOMS: dict[str, Room] = {}
