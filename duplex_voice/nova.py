@@ -85,6 +85,7 @@ async def client(region: str, profile: str | None):
 RENEW = 6.5 * 60  # seconds after which a stream is replaced: the model ends one at 8 minutes
 REMEMBERED = 60  # turns of the conversation a new stream is told of, word for word, at most
 DIGEST, KEEP = 40, 20  # with more turns than DIGEST not yet summarized, all but the last KEEP are
+RETRY = 6  # turns after a summary that could not be made before another is tried
 RECENT = 10  # turns a page coming into a room is shown word for word; what came before, it is given as a summary
 
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
@@ -460,9 +461,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
 
     # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
     faster = Stretch(args.speed) if args.speed and args.speed > 1.01 and not tts else None
-    memo = {"text": "", "upto": 0, "busy": False}  # the summary of turns[:upto]
+    memo = {"text": "", "upto": 0, "busy": False, "after": 0}  # the summary of turns[:upto]; after: no new try before this many turns
     digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
-    state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0}
+    state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0, "asks": 0}
     lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
     # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
     gate = {"open": not names, "opening": False, "touched": 0.0}
@@ -553,9 +554,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 if turn["role"] == "user" and turn["close"] == float("inf"):
                     close(turn)
             turns.append({"role": role, "text": text})
-        if len(turns) - memo["upto"] > digest_over and not memo["busy"]:
+        if len(turns) - memo["upto"] > digest_over and not memo["busy"] and len(turns) >= memo["after"]:
             memo["busy"] = True
-            asyncio.ensure_future(digest())
+            memo["task"] = asyncio.ensure_future(digest())  # kept: a task nobody holds may be thrown away before it is done
         return turns[-1]
 
     def heard(p: Participant, start: float, end: float, text: str, partial: bool) -> None:
@@ -607,9 +608,15 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         reply = await llm.client().messages.create(
             model=llm.FAST, max_tokens=800, system=_RECAP if readers else _SUMMARY,
             messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
+            # Left to think, it now and then thinks its 800 tokens away over something odd in the talk, and writes nothing.
+            thinking={"type": "disabled"},
         )
         text = "".join(block.text for block in reply.content if block.type == "text").strip()
-        return text if reply.stop_reason == "end_turn" else ""
+        if reply.stop_reason != "end_turn" or not text:
+            print(f"  (Haiku's summary not kept: it stopped on {reply.stop_reason} after {reply.usage.output_tokens} tokens, "
+                  f"with {len(text)} characters written, in {[block.type for block in reply.content]})", flush=True)
+            return ""
+        return text
 
     # What a page coming into the room is told of the turns before the last RECENT: a summary for people, which
     # goes on from the last one, or from memo (the model's own notes) where that reaches further.
@@ -652,10 +659,13 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 memo["text"], memo["upto"] = text, upto
                 print(f"  [haiku] summary of the first {upto} turns: {text}", flush=True)
                 tell(f"Haiku が最初の {upto} 発言を要約した", "digest", done=True)
-        except Exception as error:  # noqa: BLE001 - the turns are still there, word for word
-            print(f"  (not summarized: {error})", flush=True)
+        except BaseException as error:  # noqa: BLE001 - the turns are still there, word for word
+            print(f"  (not summarized: {type(error).__name__}: {error})", flush=True)
+            if not isinstance(error, Exception):
+                raise
         finally:
             if memo["upto"] != upto:
+                memo["after"] = len(turns) + RETRY  # not again at every turn
                 tell("要約できなかった（発言はそのまま残る）", "digest", done=True)
             memo["busy"] = False
 
