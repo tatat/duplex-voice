@@ -200,6 +200,8 @@ def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
         await session.regate(True)
         await asyncio.sleep(0.01)
         assert {"type": "room.gate", "on": False} in socket.got and session.current is opened[0]
+
+
 MIC = bytes(960)  # 20 ms of a microphone, quiet
 
 
