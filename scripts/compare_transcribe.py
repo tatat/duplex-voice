@@ -53,7 +53,8 @@ async def transcribe(client: TranscribeStreamingClient, audio: np.ndarray, langu
         await stream.input_stream.end_stream()
 
     sender = asyncio.create_task(send())
-    done, current, first, changed, final = [], "", None, None, None
+    done: list = []
+    current, first, changed, final = "", None, None, None
     async for event in stream.output_stream:
         now = time.monotonic() - started
         for result in event.transcript.results:

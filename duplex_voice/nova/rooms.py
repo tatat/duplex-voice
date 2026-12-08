@@ -7,6 +7,7 @@ import contextlib
 import re
 import uuid
 from collections import deque
+from typing import Any
 
 from aiohttp import web
 
@@ -22,7 +23,7 @@ class Participant:
         self.ws, self.name = ws, name
         self.id = uuid.uuid4().hex[:8]
         self.ears: TranscribeSession | None = None
-        self.ear = {"partial": None, "reach": 0.0, "ended": 0.0}  # in its ears' stream time
+        self.ear: dict[str, Any] = {"partial": None, "reach": 0.0, "ended": 0.0}  # in its ears' stream time
         self.tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (its ears' time, a frame of its microphone)
         self.lately: deque[bytes] = deque(maxlen=15)  # its microphone's last 0.3 s
         self.quiet = 0.0  # seconds since its voice was last loud
@@ -68,6 +69,6 @@ def room_now(key: str) -> dict:
     return {"members": [p.name for p in room.members], "floor": room.floor}
 
 
-def room_key(asked: str) -> str:
+def room_key(asked: str | None) -> str:
     """A room's name as a page may give it: letters, digits, - and _, 64 at most."""
     return re.sub(r"[^A-Za-z0-9_-]", "", str(asked or ""))[:64]

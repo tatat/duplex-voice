@@ -16,6 +16,8 @@ import random
 import time
 from pathlib import Path
 
+from anthropic.types import ToolParam
+
 from . import llm
 
 PLAN = json.loads((Path(__file__).parent / "room.json").read_text())
@@ -44,7 +46,7 @@ def _description(whose: str) -> str:
 
 
 DESCRIPTION = _description("assistant の")
-SCHEMA = {
+SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
         "go": {"type": "string", "enum": list(PLACES), "description": "行き先"},
@@ -52,7 +54,7 @@ SCHEMA = {
         "expression": {"type": "string", "enum": list(EXPRESSIONS), "description": "表情。数秒で戻る"},
     },
 }
-TOOL = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
+TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
 # For Nova Sonic, when it moves the creature itself (--sonic-body sonic): the same tool, as its own.
 SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
@@ -132,7 +134,8 @@ class Director:
     the latest only. ``send(event)`` tells the pages."""
 
     def __init__(self, send) -> None:
-        self.send, self.busy, self.next = send, False, None
+        self.send, self.busy = send, False
+        self.next: list[dict] | None = None  # what was said meanwhile, to be looked at next
 
     def said(self, turns: list[dict]) -> None:
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
@@ -143,7 +146,7 @@ class Director:
         task = asyncio.ensure_future(self._run(recent))
         task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the conversation may end first
 
-    async def _run(self, recent: list[dict]) -> None:
+    async def _run(self, recent: list[dict] | None) -> None:
         try:
             while recent:
                 began = time.monotonic()
@@ -299,7 +302,7 @@ class Body:
             place = None  # what it is doing already (asked again as the same reply goes on): left as it is
         if place:
             acts = list(PLACES[place]["acts"])
-            act = event.get("do") if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
+            act = event["do"] if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
             self.last_talk = time.monotonic()
             await self._go(place, act, "talk" if place == "front" else "away")
         else:

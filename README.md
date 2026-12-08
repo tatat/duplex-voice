@@ -164,6 +164,16 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
   -var 'anthropic_federation={rule_id="fdrl_...",organization_id="...",service_account_id="svac_...",workspace_id="wrkspc_..."}'   # 3. Runtime をそちらに
 ```
 
+## 手を入れるとき
+
+```sh
+uv run ruff check . && uv run ruff format .   # 書き方と整形（1 行 160 字まで）
+uv run mypy                                   # 型
+uv run pytest                                 # テスト
+```
+
+パッケージの中の import は相対で書く（`from . import llm`、`from ..stretch import Stretch`）。`tests/test_imports.py` が見張っている。
+
 ## 既知の制限
 
 - 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。
@@ -180,7 +190,7 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
   - `transcript.py` `memory.py` 発言の記録と、古いほうの要約（Haiku）
   - `speech.py` `asides.py` `watcher.py` 読み上げとつなぎの言葉、相づちの聞き分け、聞かれなかった質問の見張り
   - `prompts.py` モデルに渡す文面
-- `tests/` 記録・要約・小さな部品のテスト（`uv run pytest`）
+- `tests/` 記録・要約・小さな部品のテスト
 - `duplex_voice/live.py` GPT-Live の中継と、裏で考える係（Opus）
 - `duplex_voice/tts.py` VOICEVOX（手元、または Lambda の URL）と Polly
 - `duplex_voice/recognizers.py` Whisper と Transcribe

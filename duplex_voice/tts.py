@@ -32,7 +32,7 @@ class Voicevox:
             self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         return self._http
 
-    def _sign(self, method: str, url: str, body: bytes | None, headers: dict) -> dict:
+    def _sign(self, region: str, method: str, url: str, body: bytes | None, headers: dict) -> dict:
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
 
@@ -43,14 +43,14 @@ class Voicevox:
         # while it waits, so what was fetched at start was used long after it had expired.
         credentials = aws.session(self.profile).get_credentials().get_frozen_credentials()
         request = AWSRequest(method=method, url=url, data=body, headers=headers)
-        SigV4Auth(credentials, "lambda", self.region).add_auth(request)
+        SigV4Auth(credentials, "lambda", region).add_auth(request)
         return dict(request.headers)
 
     async def _call(self, method: str, path: str, params: dict | None = None, body: bytes | None = None) -> bytes:
         url = f"{self.url}{path}" + ("?" + urlencode(params, quote_via=quote) if params else "")
         headers = {"Content-Type": "application/json"} if body is not None else {}
         if self.region:
-            headers = await asyncio.get_running_loop().run_in_executor(None, self._sign, method, url, body, headers)
+            headers = await asyncio.get_running_loop().run_in_executor(None, self._sign, self.region, method, url, body, headers)
         # The address exactly as it was signed.
         async with self._session().request(method, URL(url, encoded=True), data=body, headers=headers) as response:
             response.raise_for_status()
@@ -100,7 +100,7 @@ class Voicevox:
         url = f"{self.url}/streaming_synthesis?" + urlencode({"speaker": speaker, "segment_length": self.segment}, quote_via=quote)
         headers = {"Content-Type": "application/json"}
         if self.region:
-            headers = await asyncio.get_running_loop().run_in_executor(None, self._sign, "POST", url, body, headers)
+            headers = await asyncio.get_running_loop().run_in_executor(None, self._sign, self.region, "POST", url, body, headers)
         async with self._session().post(URL(url, encoded=True), data=body, headers=headers) as response:
             if response.status in (404, 405) and self._pieces is None:  # an older engine
                 self._pieces = False
@@ -139,7 +139,7 @@ class Polly:
         self.region, self.profile, self.speed, self.language = region, profile, speed, language
         self._client = None
         self._voices: list[dict] | None = None
-        self._slots = None  # Polly refuses more than a few neural requests at once
+        self._slots: asyncio.Semaphore | None = None  # Polly refuses more than a few neural requests at once
 
     def _polly(self):
         """A client on the profile's session, which renews what it signs with by itself."""
@@ -166,6 +166,10 @@ class Polly:
         return f"Amazon Polly ({self.region}, {len(await self.speakers())} voices)"
 
     async def speakers(self) -> list[dict]:
+        return [{"id": v["id"], "name": v["name"]} for v in await self._known()]
+
+    async def _known(self) -> list[dict]:
+        """The voices Polly has for the language, asked for once."""
         if self._voices is None:
             found = await self._call(lambda: self._polly().describe_voices(LanguageCode=self.language)["Voices"])
             gender, kinds = {"Female": "女性", "Male": "男性"}, {"neural": "ニューラル", "standard": "スタンダード"}
@@ -177,7 +181,7 @@ class Polly:
                 {"id": n, "voice": v["Id"], "engine": engine, "name": f"{v['Id']}（{gender.get(v['Gender'], v['Gender'])}・{kinds[engine]}）"}
                 for n, (engine, v) in enumerate(pairs)
             ]
-        return [{"id": v["id"], "name": v["name"]} for v in self._voices]
+        return self._voices
 
     async def synthesize(self, text: str, speaker: int) -> np.ndarray:
         """float32 audio at 24 kHz."""
@@ -185,8 +189,8 @@ class Polly:
 
         import soundfile as sf
 
-        await self.speakers()
-        chosen = self._voices[speaker if 0 <= speaker < len(self._voices) else 0]
+        voices = await self._known()
+        chosen = voices[speaker if 0 <= speaker < len(voices) else 0]
         native = SAMPLE_RATE if chosen["engine"] == "neural" else 22_050  # the most each engine gives
         ssml = f'<speak><prosody rate="{round(self.speed * 100)}%">{escape(text)}</prosody></speak>'
 
@@ -225,10 +229,11 @@ class Polly:
 
         from scipy.signal import resample_poly
 
-        await self.speakers()
-        chosen = self._voices[speaker if 0 <= speaker < len(self._voices) else 0]
+        voices = await self._known()
+        chosen = voices[speaker if 0 <= speaker < len(voices) else 0]
         ssml = f'<speak><prosody rate="{round(self.speed * 100)}%">{escape(text)}</prosody></speak>'
-        loop, pieces = asyncio.get_running_loop(), asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        pieces: asyncio.Queue[bytes | Exception | None] = asyncio.Queue()
 
         def request() -> None:
             try:

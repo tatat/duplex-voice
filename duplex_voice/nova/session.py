@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Coroutine
+from typing import Any
 
 import aiohttp
 import numpy as np
@@ -43,13 +44,15 @@ class Session:
     def __init__(self, room: Room, asked: dict, args, tts) -> None:
         self.room, self.asked, self.args, self.tts = room, asked, args, tts
         # With another voice (VOICEVOX) the model's own is thrown away, and what it writes is read out instead.
+        self.voice: str
+        self.clips_of: object  # what the holding words are kept under: the voice, and with VOICEVOX the words too
         if self.tts:
             self.voice, self.speaker = wire.VOICES[0][0], int(self.asked["voice"]) if str(self.asked.get("voice", "")).isdigit() else 3
             self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or llm.DEFAULT_PERSONA
             self.holds = speech.HOLDS_NODA if "のだ" in self.persona else speech.HOLDS
             self.clips_of = ("voicevox", self.speaker, self.holds)
         else:
-            self.voice, self.speaker = self.asked.get("voice") if self.asked.get("voice") in dict(wire.VOICES) else wire.VOICES[0][0], 0
+            self.voice, self.speaker = str(self.asked["voice"]) if self.asked.get("voice") in dict(wire.VOICES) else wire.VOICES[0][0], 0
             self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or live.PERSONA
             self.clips_of = self.voice
         # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
@@ -77,22 +80,32 @@ class Session:
 
         # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
         self.faster = Stretch(self.args.speed) if self.args.speed and self.args.speed > 1.01 and not self.tts else None
-        self.state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0, "asks": 0}
+        self.state: dict[str, Any] = {
+            "heard": 0,
+            "speaking": False,
+            "opus": False,
+            "mute": False,
+            "until": 0.0,
+            "cut": 0,
+            "hearing": False,
+            "asking": 0,
+            "asks": 0,
+        }
         self.lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
-        self.gate = {"open": not self.names, "opening": False, "touched": 0.0}
+        self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0}
         self.recent: deque[bytes] = deque(maxlen=150)  # the microphone's last 3 s, as the model heard them
         self.loop = asyncio.get_running_loop()
         self.ended: list[asyncio.Future] = [self.loop.create_future()]  # resolves when the current stream ends by itself
 
         self.over = self.args.sonic_asides == "over"
 
-        self.watching = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
+        self.watching: dict[str, Any] = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
 
         self.overseeing: set[asyncio.Future] = set()  # kept: a task nobody holds may be thrown away before it is done
 
         self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation (aside)
-        self.current: wire.Link | None = None  # the stream the conversation is on; set in run()
+        self.current: wire.Link  # the stream the conversation is on, from run() on
         self.pumps: dict[int, asyncio.Future] = {}  # what hears each stream out, by the stream's id
         self.began = 0.0  # when the first stream was open
         self.marked: set[str] = set()  # the firsts already printed (mark)
@@ -133,7 +146,7 @@ class Session:
         )
         if self.callable_by:
             tasks.append(asyncio.ensure_future(self.watch()))
-        failure: Exception | None = None
+        failure: BaseException | None = None
         recovered = 0.0
         try:
             while True:
@@ -167,10 +180,11 @@ class Session:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            last, self.current = self.current, None
+            last = self.current
+            self.current = None  # type: ignore[assignment]  # over: no stream is the conversation's any more
             await self.retire(last)
-            for task in self.pumps.values():
-                task.cancel()
+            for pump in self.pumps.values():
+                pump.cancel()
             while not self.room.inbox.empty():  # whoever came in the meantime is in the room too, to be told it is over
                 p, what = self.room.inbox.get_nowait()
                 if what == "join":
@@ -582,7 +596,8 @@ class Session:
     def watch_said(self) -> None:
         task = asyncio.ensure_future(self.oversee())
         self.overseeing.add(task)
-        task.add_done_callback(lambda done: (self.overseeing.discard(done), done.cancelled() or done.exception()))  # the conversation may end first
+        task.add_done_callback(self.overseeing.discard)
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the conversation may end first
 
     async def up(self) -> None:
         """What the pages send, in the order it arrives: who comes and goes, their microphones, what they ask for.

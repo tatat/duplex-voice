@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 
 import numpy as np
 from amazon_transcribe.client import TranscribeStreamingClient
@@ -60,7 +61,7 @@ class TranscribeSession:
     def __init__(self, region: str, profile: str | None, language: str = "ja-JP", sample_rate: int = 24_000, vocabulary: str | None = None):
         self.region, self.profile, self.language, self.sample_rate = region, profile, language, sample_rate
         self.vocabulary = vocabulary  # a custom vocabulary of the account's, by name: words to be heard as they are written there
-        self.on_result = None  # (start, end, text, partial): every result as it arrives, in stream time
+        self.on_result: Callable[[float, float, str, bool], None] | None = None  # (start, end, text, partial): every result as it arrives, in stream time
         self._pending = np.zeros(0, dtype=np.float32)
         self._outbox: asyncio.Queue = asyncio.Queue()
         self._fed = 0.0  # seconds of audio given to the stream

@@ -24,7 +24,9 @@ class Transcriber:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
-        if not self._process.stdout.readline():
+        assert self._process.stdin and self._process.stdout  # both asked for as pipes
+        self._stdin, self._stdout = self._process.stdin, self._process.stdout
+        if not self._stdout.readline():
             raise RuntimeError("the speech recognizer did not start")
         self._blocking(np.zeros(self.sample_rate, dtype=np.float32), "ja")  # the first request is slow
 
@@ -37,9 +39,9 @@ class Transcriber:
         audio = np.ascontiguousarray(audio, dtype="<f4")
         with self._lock:
             header = json.dumps({"samples": len(audio), "language": language}).encode() + b"\n"
-            self._process.stdin.write(header + audio.tobytes())
-            self._process.stdin.flush()
-            line = self._process.stdout.readline()
+            self._stdin.write(header + audio.tobytes())
+            self._stdin.flush()
+            line = self._stdout.readline()
         if not line:
             raise RuntimeError("the speech recognizer stopped")
         return json.loads(line)

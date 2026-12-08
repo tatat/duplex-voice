@@ -65,6 +65,7 @@ def test_the_notes_are_written_once_enough_turns_have_gathered(haiku):
         log.turns.append({"role": "user", "text": "発言6", "sonic": "発言6", "heard": "", "close": 0.0, "id": 7})
         memory.grown()
         memory.grown()  # while one is being written, no other is begun
+        assert memory._task is not None
         await memory._task
         assert len(fake.asked) == 1
         assert (memory.text, memory.upto) == ("覚え書き", 4)  # all but the last three
@@ -103,6 +104,7 @@ def test_notes_that_could_not_be_written_are_not_tried_again_at_once(haiku, repl
         assert memory._task is None and len(fake.asked) == 1  # not at every turn
         log.turns.extend(talk(memory_module.RETRY).turns)
         memory.grown()
+        assert memory._task is not None
         await memory._task
         assert memory.text == "次は書けた"
 

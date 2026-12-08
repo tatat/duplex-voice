@@ -36,9 +36,11 @@ default = true
 
 [dependency-groups]
 dev = [
+    "botocore-stubs>=1.43.126",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
+    "scipy-stubs>=1.18.1.1",
 ]
 
 [tool.pytest.ini_options]
@@ -66,3 +68,7 @@ files = ["duplex_voice", "tests", "scripts"]
 check_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["soundfile", "boto3", "mlx_whisper"]  # have no types of their own (boto3's stubs are a package per service)
+ignore_missing_imports = true

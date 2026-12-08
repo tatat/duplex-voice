@@ -25,6 +25,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 import numpy as np
@@ -42,7 +43,7 @@ class Page:
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
         self.voice_bytes = 0
         self.last_voice = 0.0
-        self.ws = None
+        self.ws: Any = None  # its socket, once it has come in
         self.tasks: list[asyncio.Task] = []
         self.started = asyncio.Event()
 

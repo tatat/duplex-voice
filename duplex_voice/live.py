@@ -18,6 +18,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 import aiohttp
 from aiohttp import web
@@ -207,7 +208,7 @@ async def think(turns: list[dict], question: str = "", tell=None) -> AsyncIterat
         return text
 
     system = _BACKEND.format(now=llm.now()) + (_SEARCH if websearch.enabled() else "")
-    messages: list[dict] = [{"role": "user", "content": f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")}]
+    messages: list[Any] = [{"role": "user", "content": f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")}]
     written, first = "", False
     try:
         for _ in range(4):  # an answer, or searches and then an answer

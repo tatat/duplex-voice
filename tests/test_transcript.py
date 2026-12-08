@@ -131,7 +131,7 @@ def test_a_name_is_looked_up_without_marks_and_in_hiragana():
 
 
 def test_a_new_stream_is_told_the_last_turns_the_users_first():
-    turns = [
+    turns: list[dict] = [
         {"role": "assistant", "text": "先に"},
         {"role": "user", "text": " やあ ", "name": "A"},
         {"role": "assistant", "text": ""},

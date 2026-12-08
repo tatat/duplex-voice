@@ -33,6 +33,7 @@ import re
 import struct
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -138,7 +139,7 @@ class Conversation:
     def __init__(self, ws, recognizer, tts, clips, options: Options):
         self.ws, self.tts, self.options = ws, tts, options
         self._recognizer = recognizer  # () -> a session of duplex_voice.recognizers
-        self.recognizer = None
+        self.recognizer: Any = None  # a session of duplex_voice.recognizers, from "start" on
         self._clips = clips  # async (speaker) -> {"filler": [(text, pcm)], "nod": [...]}
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
@@ -243,12 +244,13 @@ class Conversation:
                 self.nodded = False
                 # The turn was taken as over, but its words are not known yet and the voice
                 # is back: it was a pause, and this is the same utterance going on.
-                late = self.committed is not None and not self.committed.recognized.is_set()
-                self.carry = self.committed.audio if late else None
-                if late:
-                    self.committed.dropped = True
-                    self.committed.cancel()
-                    self.committed.recognized.set()
+                unheard = self.committed if self.committed is not None and not self.committed.recognized.is_set() else None
+                late = unheard is not None
+                self.carry = unheard.audio if unheard else None
+                if unheard:
+                    unheard.dropped = True
+                    unheard.cancel()
+                    unheard.recognized.set()
                 self.recognizer.begin(keep=late)
                 if not late:
                     self.utterance += 1
@@ -256,7 +258,7 @@ class Conversation:
                 if self.options.opener == "model" and not self.replying and (self.listener is None or self.listener.done()):
                     self.listener = self._spawn(self._listen(self.utterance))
                 await self._send(type="state", state="hearing")
-            elif event == "pause":
+            elif event == "pause" and audio is not None:
                 self._drop_draft()
                 self.draft = self._draft(audio)
             elif event == "resume":
@@ -390,7 +392,9 @@ class Conversation:
             ):
                 self.nodded = True  # "go on": once per utterance
                 await self._send_clip("nod")
-            messages, handoff, said = self._messages(draft.text), [], []
+            messages = self._messages(draft.text)
+            handoff: list[bool] = []
+            said: list[str] = []
             begun, echoed = "", False
             if options.opener in ("clip", "any"):
                 kind = opener_kind(draft.text) if options.opener == "clip" else None if _wordless(draft.text) else "any"

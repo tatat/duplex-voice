@@ -45,6 +45,9 @@ class Resolver:
     def __init__(self, profile: str | None = None) -> None:
         self.profile = profile
 
+    async def invalidate(self) -> None:
+        """Nothing is kept here to be thrown away."""
+
     async def get_identity(self, *, properties=None):
         import asyncio
 

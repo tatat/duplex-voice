@@ -1,5 +1,7 @@
 """What the models are told: the voice, the fast model that watches it, and the one that writes summaries."""
 
+from anthropic.types import ToolParam
+
 TOOL = "ask_expert"
 LEAVE = "step_back"
 
@@ -34,7 +36,7 @@ B. 取りこぼし。user の最後の発言が知識や調べものの質問や
 
 A のときは、user がいま知りたがっていることを、もう一度調べる頼みとして書きます（「…を、もう一度調べて」）。B のときは、user の最後の質問を、前の流れから言葉を補って書きます（「…を教えて」）。
 当たらないときは question を空文字にします。雑談、相づち、感想、礼は当たりません。迷ったら空にします。"""
-REPORT = {
+REPORT: ToolParam = {
     "name": "report",
     "description": "裏の係に聞くべきなのに聞かれていない質問を知らせる。なければ question を空にする。",
     "input_schema": {
