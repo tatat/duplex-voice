@@ -4,3 +4,4 @@ recordings/
 *.egg-info/
 .DS_Store
 build/
+duplex_voice/web/

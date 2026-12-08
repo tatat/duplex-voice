@@ -1,6 +1,6 @@
 """The app on AgentCore Runtime, reached from a script: signed as the AWS identity, with no one to sign in.
 
-People come in through the page, with a Cognito token, to the Runtime behind a JWT authorizer (web/direct.js,
+People come in through the page, with a Cognito token, to the Runtime behind a JWT authorizer (web/src/direct.ts,
 deploy/terraform/cognito.tf). A script such as scripts/room_client.py uses the other Runtime, which takes SigV4
 instead (deploy/terraform/main.tf): the same image, the same rooms.
 

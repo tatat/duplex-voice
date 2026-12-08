@@ -1,0 +1,340 @@
+// The page's own state, apart from how it is drawn: what the server offers, what the person has chosen, and the
+// conversation as it goes (what was said, who is in the room, what goes on behind the voice). The engines write to
+// it; the components draw what it holds.
+
+import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
+import type { Engine } from "./engines/engine";
+import { Live } from "./engines/live";
+import { Pipeline } from "./engines/pipeline";
+import type { ActivityEvent, Speakers } from "./protocol";
+import { RoomScene } from "./room/scene";
+import { Store } from "./store";
+
+export type StateName = "off" | "connecting" | "idle" | "hearing" | "thinking" | "speaking";
+
+/** A line of the log. */
+export interface Turn {
+  key: number;
+  kind: "user" | "assistant" | "summary" | "error";
+  text: string;
+  /** Still being heard: the recognizer may yet change it. */
+  tentative?: boolean;
+  /** Who said it, with several in the room; or what a summary is of. */
+  name?: string;
+  /** Which models wrote it ("haiku → opus"), under an answer. */
+  models?: string;
+  /** Seconds between the last word heard and the first said. */
+  wait?: number;
+  /** A second recognizer's hearing of it, where the two differ. */
+  other?: string;
+}
+
+/** Something going on behind the voice. */
+export interface Doing {
+  id: number;
+  at: string;
+  text: string;
+  busy: boolean;
+  took: string;
+}
+
+export interface Settings {
+  persona: string;
+  speaker: string;
+  mic: string;
+  backchannel: boolean;
+  gate: boolean;
+  transport: "ws" | "webrtc";
+  name: string;
+}
+
+/** What the server is, as it answered when the page opened. */
+export interface Setup {
+  engine: string;
+  label: string;
+  speakers: { id: string; name: string }[];
+  /** The name the model answers to in a meeting, where there can be one. */
+  gate: string | null;
+  signed: string;
+  /** Nova Sonic: a room, which others may come into. */
+  inRoom: boolean;
+  /** A model that listens and speaks by itself (engines/live.ts), rather than this server's own pipeline. */
+  duplex: boolean;
+}
+
+export interface View {
+  setup: Setup | null;
+  /** The server did not answer: there is nothing to start. */
+  failed: boolean;
+  /** Set while the person is asked to sign in: what to do with what they type. */
+  signIn: ((user: string, password: string) => Promise<void>) | null;
+  inCall: boolean;
+  state: StateName;
+  timing: string;
+  notice: string;
+  turns: Turn[];
+  /** Back in the lobby, with the conversation just ended to look at. */
+  past: boolean;
+  doings: Doing[];
+  busy: string;
+  members: string[];
+  floor: string | null;
+  me: string | null;
+  mics: { id: string; label: string }[];
+  settings: Settings;
+}
+
+const LABELS: Record<string, string> = {
+  "gpt-live": "GPT-Live", "nova-sonic": "Nova Sonic", "nova-sonic-voicevox": "Nova Sonic × VOICEVOX", polly: "Polly", voicevox: "VOICEVOX",
+};
+
+export class Conversation {
+  // Nova Sonic: the room, which others join by the same address (?room=...). A new one if the address names none.
+  // Chosen as the page opens, so that asking for the voices can wake the room's container on the Runtime.
+  readonly room = (new URLSearchParams(location.search).get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
+    || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
+  readonly scene = new RoomScene();
+  readonly store = new Store<View>({
+    setup: null, failed: false, signIn: null, inCall: false, state: "off", timing: "", notice: "",
+    turns: [], past: false, doings: [], busy: "", members: [], floor: null, me: null, mics: [],
+    settings: {
+      persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
+      transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
+    },
+  });
+  /** How loud the microphone is, to whoever draws it: told at every frame, so not through the store. */
+  onLevel: (peak: number) => void = () => {};
+
+  private engine: Engine | null = null;
+  private keys = 0;
+  private doing = new Map<string, { id: number; began: number }>(); // what takes a while, and since when
+  private tick: ReturnType<typeof setInterval> | null = null;
+  private probing = false;
+
+  get view(): View {
+    return this.store.get();
+  }
+
+  // Each speech engine has its own voices, and a person to go with them: kept apart by the engine's name.
+  private key(name: string): string {
+    const engine = this.view.setup?.engine ?? "voicevox";
+    return engine === "voicevox" ? name : `${name}.${engine}`;
+  }
+
+  // --- Before a conversation
+
+  /** As the page opens: what the server offers, who is in the room, and the microphones. */
+  async open(): Promise<void> {
+    onSignIn((submit) => {
+      this.store.set({
+        signIn: async (user, password) => {
+          await submit(user, password);
+          this.store.set({ signIn: null });
+        },
+      });
+    });
+    if (navigator.mediaDevices) navigator.mediaDevices.ondevicechange = () => void this.listMics();
+    void this.listMics();
+    try {
+      await this.load();
+    } catch (error) {
+      this.store.set({ failed: true });
+      this.error(`声の一覧を取得できません: ${error}`);
+    }
+  }
+
+  // What the server (or the room's container on the Runtime) answers: its voices, and for a room who is in it.
+  private async ask(): Promise<Speakers> {
+    const direct = await directReady; // straight to the Runtime (direct.ts), or this page's own server
+    return direct ? directSpeakers(direct, this.room) : (await fetch(`api/speakers?room=${this.room}`)).json();
+  }
+
+  private async load(): Promise<void> {
+    const { speakers, default: fallback, engine, persona, gate, room: present, signed } = await this.ask();
+    const inRoom = engine.startsWith("nova-sonic");
+    // Which engine this page talks to, where it cannot be missed: several may be open side by side.
+    const label = LABELS[engine] ?? engine;
+    document.title = `${label} · Duplex Voice`;
+    const setup: Setup = {
+      engine, label, speakers: speakers.map((s) => ({ id: String(s.id), name: s.name })), gate: gate?.name ?? null,
+      signed: signed ?? "", inRoom, duplex: engine === "gpt-live" || inRoom,
+    };
+    this.store.set({ setup });
+    const chosen = localStorage[this.key("speaker")] ?? String(fallback);
+    this.store.set({
+      settings: {
+        ...this.view.settings,
+        persona: localStorage[this.key("persona")] ?? persona,
+        speaker: setup.speakers.some((s) => s.id === chosen) ? chosen : String(fallback),
+        name: signed ? "" : localStorage.name ?? "",
+      },
+    });
+    // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
+    if (gate) this.choose({ gate: localStorage.gate == null ? gate.on : localStorage.gate === "1" });
+    if (inRoom) {
+      // The address says the room from now on: a reload, or the link passed on, comes back to it.
+      const params = new URLSearchParams(location.search);
+      if (params.get("room") !== this.room) {
+        params.set("room", this.room);
+        history.replaceState(null, "", `${location.pathname}?${params}`);
+      }
+      this.members(present?.members ?? [], present?.floor ?? null);
+    }
+  }
+
+  // The room is asked again who is in it now.
+  private async look(): Promise<void> {
+    try {
+      const { room: present } = await this.ask();
+      if (!this.view.inCall) this.members(present?.members ?? [], present?.floor ?? null);
+    } catch {} // what was shown stays
+  }
+
+  /** What the person chooses in the lobby, kept for the next time the page is opened. */
+  choose(patch: Partial<Settings>): void {
+    this.store.set({ settings: { ...this.view.settings, ...patch } });
+    if (patch.mic != null) localStorage.mic = patch.mic;
+    if (patch.speaker != null) localStorage[this.key("speaker")] = patch.speaker;
+    if (patch.persona != null) localStorage[this.key("persona")] = patch.persona;
+    if (patch.backchannel != null) localStorage.backchannel = patch.backchannel ? "1" : "0";
+    if (patch.transport != null) localStorage.transport = patch.transport;
+    if (patch.name != null) localStorage.name = patch.name.trim();
+    if (patch.gate != null) {
+      localStorage.gate = patch.gate ? "1" : "0";
+      this.engine?.setGate?.(patch.gate); // the meeting mode changes at once, in the conversation too
+    }
+  }
+
+  /** The microphone the conversation will use: the one chosen, if it is still there. */
+  get mic(): string {
+    const { mics, settings } = this.view;
+    return mics.some((mic) => mic.id === settings.mic) ? settings.mic : "";
+  }
+
+  async listMics(): Promise<void> {
+    const devices = (await navigator.mediaDevices?.enumerateDevices()) ?? [];
+    this.store.set({ mics: devices.filter((d) => d.kind === "audioinput" && d.label).map((d) => ({ id: d.deviceId, label: d.label })) });
+  }
+
+  /** A browser names the microphones only once the page may use one: asked when the list is first reached for. */
+  async probeMics(): Promise<void> {
+    if (this.view.mics.length || this.engine || this.probing) return;
+    this.probing = true;
+    try {
+      const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+      probe.getTracks().forEach((track) => track.stop());
+      await this.listMics();
+    } catch {
+      this.error("マイクの使用が許可されていないため、マイクの一覧を出せません。");
+    } finally {
+      this.probing = false;
+    }
+  }
+
+  async logout(): Promise<void> {
+    await directLogout(await directReady);
+  }
+
+  // --- Into a conversation, and out of it
+
+  /** Into the conversation: the log starts afresh (a room sends what was said before this page came in). */
+  enter(): void {
+    const { setup } = this.view;
+    if (this.engine || !setup) return;
+    this.store.set({
+      notice: "", timing: "", turns: [], past: false, doings: [], busy: "", inCall: true,
+      ...(setup.inRoom ? { members: [], floor: null, me: null } : {}),
+    });
+    this.scene.start();
+    const engine = (this.engine = setup.duplex ? new Live(this, setup) : new Pipeline(this));
+    engine.start().catch((error) => {
+      engine.drop();
+      this.error(error?.name === "NotAllowedError" ? "マイクの使用が許可されていません。" : String(error));
+    });
+  }
+
+  /** The person ends the conversation. */
+  end(): void {
+    this.engine?.stop();
+  }
+
+  /** An engine has let go of everything: back to the lobby, with what was said kept under the card. */
+  left(engine: Engine): void {
+    if (this.engine !== engine) return;
+    this.engine = null;
+    this.doing.clear(); // nothing goes on once the conversation is over
+    this.store.set({ doings: this.view.doings.map((doing) => (doing.busy ? { ...doing, busy: false } : doing)) });
+    this.ticking();
+    this.onLevel(0);
+    this.scene.stop();
+    this.store.set({ state: "off", inCall: false, past: this.view.turns.length > 0 });
+    if (this.view.setup?.inRoom) void this.look();
+  }
+
+  // --- What the engines tell
+
+  setState(state: StateName): void {
+    if (state !== this.view.state) this.store.set({ state });
+  }
+
+  setTiming(timing: string): void {
+    this.store.set({ timing });
+  }
+
+  addTurn(kind: Turn["kind"], text = "", more: Partial<Turn> = {}): number {
+    const key = ++this.keys;
+    this.store.set({ turns: [...this.view.turns, { key, kind, text, ...more }] });
+    return key;
+  }
+
+  patchTurn(key: number, patch: Partial<Turn>): void {
+    this.store.set({ turns: this.view.turns.map((turn) => (turn.key === key ? { ...turn, ...patch } : turn)) });
+  }
+
+  removeTurn(key: number): void {
+    this.store.set({ turns: this.view.turns.filter((turn) => turn.key !== key) });
+  }
+
+  /** A problem, told in the log; and before a conversation on the lobby's card, the log not being in sight there. */
+  error(text: string): void {
+    if (!this.view.inCall) this.store.set({ notice: text });
+    this.addTurn("error", text);
+  }
+
+  /** Who is in the room; `me`: what the room calls this page. */
+  members(members: string[], floor: string | null, me: string | null = null): void {
+    this.store.set({ members, floor, me });
+  }
+
+  // What goes on behind the voice (a question to opus, a search, a summary, a new connection), as the server tells it:
+  // a line each, and for what takes a while, how long it has been taking, so that waiting can be told from being stuck.
+  activity({ text, key, done }: ActivityEvent): void {
+    let doings = this.view.doings;
+    let doing = key ? this.doing.get(key) : undefined;
+    if (!doing) {
+      doing = { id: ++this.keys, began: performance.now() };
+      doings = [...doings, { id: doing.id, at: new Date().toLocaleTimeString("ja-JP", { hour12: false }), text, busy: false, took: "" }].slice(-200);
+      if (key && !done) this.doing.set(key, doing);
+    }
+    const { id, began } = doing;
+    const took = key && done ? `${((performance.now() - began) / 1000).toFixed(1)} 秒` : undefined;
+    this.store.set({
+      doings: doings.map((one) => (one.id === id ? { ...one, text, busy: Boolean(key) && !done, ...(took ? { took } : {}) } : one)),
+    });
+    if (key && done) this.doing.delete(key);
+    this.ticking();
+  }
+
+  private ticking = (): void => {
+    const going = new Map([...this.doing.values()].map(({ id, began }) => [id, `${((performance.now() - began) / 1000).toFixed(1)} 秒…`]));
+    const doings = this.view.doings.map((doing) => (going.has(doing.id) ? { ...doing, took: going.get(doing.id)! } : doing));
+    const last = [...this.doing.values()].at(-1);
+    this.store.set({ doings, busy: last ? `・ ${doings.find((doing) => doing.id === last.id)?.text.slice(0, 40) ?? ""}` : "" });
+    void this.scene.thinking([...this.doing.keys()].some((key) => key.startsWith("ask-"))); // a question with opus: off to the desk
+    if (this.doing.size && !this.tick) this.tick = setInterval(this.ticking, 100);
+    else if (!this.doing.size && this.tick) {
+      clearInterval(this.tick);
+      this.tick = null;
+    }
+  };
+}

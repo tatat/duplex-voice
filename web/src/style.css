@@ -94,8 +94,8 @@ body:not([data-screen="call"]) .incall { display: none; }
 .peoplebar { position: absolute; z-index: 1; top: 12px; left: 16px; max-width: 45%; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .peoplebar .hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
 
-/* the room the voice lives in (room.js), with what is said in bubbles */
-/* as large as the stage lets it be, keeping its shape (680 by 400): room.js places the bubbles by its width */
+/* the room the voice lives in (room/scene.ts), with what is said in bubbles */
+/* as large as the stage lets it be, keeping its shape (680 by 400): the scene places the bubbles by its width */
 .room { flex: none; position: relative; width: min(100cqw - 24px, 100cqh * 1.7); }
 .room svg { display: block; width: 100%; height: auto; }
 .room-bubble { position: absolute; max-width: min(24em, 70%); padding: .55em .85em; border-radius: 12px; font-size: clamp(13px, 1.7cqw, 18px); line-height: 1.5;
@@ -155,3 +155,6 @@ body:not([data-screen="call"]) .incall { display: none; }
   .turn, .side .turn { max-width: 92%; }
 }
 body:not([data-screen="call"]) #where { display: none; } /* the room is on the lobby's card until the conversation */
+
+/* React draws into #root: the bar and the screens lie in the body as before */
+#root { display: contents; }

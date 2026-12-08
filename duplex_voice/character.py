@@ -2,9 +2,9 @@
 few turns and names a place, something to do there, and a face, or nothing (Director). The voice models are given no
 tool for it: their timing stays their own.
 
-The places, what can be done at each, and the faces are the page's own (web/room.json), read here so that the tool
+The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read here so that the tool
 offers exactly what the page can draw. A call becomes one event for the pages, ``{"type": "character", ...}``
-(web/room.js, roomEvent).
+(web/src/room/scene.ts, event).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import llm
 
-PLAN = json.loads((Path(__file__).parent / "web" / "room.json").read_text())
+PLAN = json.loads((Path(__file__).parent / "room.json").read_text())
 PLACES: dict = PLAN["places"]
 EXPRESSIONS: dict = PLAN["expressions"]
 ACTS = sorted({act for place in PLACES.values() for act in place["acts"]})
@@ -163,7 +163,7 @@ QUIET = 15.0  # seconds of quiet after which it goes back to its own life
 
 
 def route(start: dict, place: str) -> list[dict]:
-    """The way from where it stands to a place: by the middle of the room, unless the place is close (as web/room.js)."""
+    """The way from where it stands to a place: by the middle of the room, unless the place is close (as web/src/room/scene.ts)."""
     target = PLACES[place]
     near = ((target["i"] - start["i"]) ** 2 + (target["j"] - start["j"]) ** 2) ** 0.5 < NEAR
     return [{"i": start["i"], "j": start["j"]}] + ([] if near else [HUB]) + [{"i": target["i"], "j": target["j"]}]
@@ -196,7 +196,7 @@ class Body:
         self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
         self.place: str | None = None  # where it is going (or is): None, standing where it stopped
         self.began = time.monotonic()
-        self.act, self.mode = "read", "life"  # life, talk, think, away: as web/room.js
+        self.act, self.mode = "read", "life"  # life, talk, think, away: as web/src/room/scene.ts
         self.expression, self.expression_until = "neutral", 0.0
         self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
 

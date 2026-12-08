@@ -1,0 +1,419 @@
+// A model that listens and speaks by itself: GPT-Live (OpenAI, over WebRTC or a WebSocket through this server) or
+// Amazon Nova Sonic (a WebSocket to this server, or straight to the Runtime). The server starts the session and,
+// when the voice model hands a question over, answers it with Claude Opus; with GPT-Live the page passes the
+// answer back to be said, with Nova Sonic the server does.
+
+import { openMicrophone, openSound, toFloat } from "../audio";
+import type { Conversation, Setup } from "../conversation";
+import { directReady, directSocket } from "../direct";
+import type { CharacterMove, LiveEvent, LiveStart, Transcript } from "../protocol";
+import type { Engine } from "./engine";
+
+/** A turn as the transcripts tell it, and its line in the log. */
+interface Said {
+  role: "user" | "assistant";
+  text: string;
+  key: number;
+  start?: number;
+  end?: number;
+  id?: number;
+  wait?: number;
+  models?: string;
+  name?: string;
+  /** What only the other recognizer has heard so far. */
+  only?: string;
+  logged?: boolean;
+}
+
+/** Where events go to the session, whichever way it is reached. */
+interface Channel {
+  readonly readyState: string;
+  send(text: string): void;
+  close(): void;
+  onclose: unknown;
+}
+
+// Before there is a way to the session.
+const NONE: Channel = { readyState: "closed", send() {}, close() {}, onclose: null };
+
+/** What a session holds, to be let go of when it ends. */
+interface Session {
+  microphone: MediaStream;
+  events: Channel;
+  meter?: AudioContext;
+  peer?: RTCPeerConnection;
+  audio?: HTMLAudioElement;
+  frame?: ReturnType<typeof setInterval>;
+  stats?: ReturnType<typeof setInterval>;
+}
+
+export class Live implements Engine {
+  private live: Session | null = null;
+  private dropped = false;
+  private turns: Said[] = [];
+  private quiet: ReturnType<typeof setTimeout> | undefined;
+  private closing: ReturnType<typeof setTimeout> | undefined;
+  private opus = false; // the next words come from what opus found
+  private me: string | null = null; // what the room calls this page
+  private earlier: number | null = null; // where the summary of what came before goes
+  private moveTimer: ReturnType<typeof setTimeout> | undefined;
+  private moving = false;
+
+  constructor(private c: Conversation, private setup: Setup) {}
+
+  private get steady(): boolean {
+    return this.setup.engine === "gpt-live";
+  }
+
+  // Who said it, under each answer.
+  private get voice(): string {
+    return this.setup.inRoom ? "sonic" : this.setup.engine;
+  }
+
+  private log(line: string): void {
+    if (!this.steady) return; // the Nova Sonic server sees the conversation itself, and logs it
+    fetch("api/live/log", { method: "POST", body: JSON.stringify({ line }) }).catch(() => {});
+  }
+
+  private flush(turn: Said | undefined): void {
+    if (!turn || turn.logged || !turn.text.trim()) return;
+    turn.logged = true;
+    if (turn.role === "user") this.log(`user       <- ${turn.text.trim()}`);
+    else this.log(`  ${turn.wait == null ? "    -" : turn.wait.toFixed(2).padStart(5)} s  [${turn.models}] ${turn.text.trim()}`);
+  }
+
+  private said(role: Said["role"], event: Transcript): void {
+    const { c } = this;
+    let turn = this.turns.at(-1);
+    if (!turn || turn.role !== role || (event.turn != null && turn.id !== event.turn)) {
+      this.flush(turn);
+      turn = { role, text: "", key: c.addTurn(role), start: event.start_ms, end: event.end_ms, id: event.turn };
+      if (role === "assistant") {
+        turn.models = this.voice;
+        // How long after the user's last word the voice began, by the transcripts' own clocks.
+        const heard = this.turns.findLast((t) => t.role === "user");
+        if (heard?.end != null && event.start_ms != null && event.start_ms > heard.end) turn.wait = (event.start_ms - heard.end) / 1000;
+        c.patchTurn(turn.key, { models: turn.models, wait: turn.wait });
+      }
+      this.turns.push(turn);
+    }
+    if (role === "assistant" && this.opus) {
+      this.opus = false;
+      turn.models = `${this.voice} → opus`;
+    }
+    if (role === "user" && event.name) turn.name = event.name;
+    let other: string | undefined;
+    if (role === "user" && turn.only) {
+      // Until now only the other recognizer had heard it: its hearing goes below.
+      other = `Transcribe: ${turn.only}`;
+      turn.text = turn.only = "";
+    }
+    turn.text += event.delta ?? "";
+    if (event.end_ms != null) turn.end = event.end_ms;
+    c.patchTurn(turn.key, { text: turn.text, models: turn.models, name: turn.name, ...(other == null ? {} : { other }) });
+    if (role === "assistant") {
+      c.scene.said(turn.key, turn.text, (turn.models ?? "").includes("opus"));
+      if (this.steady && /[。！？!?]/.test(event.delta ?? "")) this.moveSoon(); // Nova Sonic's server asks for itself
+    } else c.scene.heard(turn.key, turn.text, turn.name);
+    c.setState(role === "user" ? "hearing" : "speaking");
+    clearTimeout(this.quiet);
+    this.quiet = setTimeout(() => c.setState("idle"), 1200);
+  }
+
+  // What the creature in the room is to do on what GPT-Live has just said (character.py, by Haiku): asked as a
+  // sentence ends (its words come a few characters at a time: asked on every pause, the same turn was asked again and
+  // again), one question at a time.
+  private moveSoon(): void {
+    clearTimeout(this.moveTimer);
+    this.moveTimer = setTimeout(async () => {
+      if (this.moving) return this.moveSoon();
+      this.moving = true;
+      try {
+        const turns = this.turns.slice(-6).map(({ role, text }) => ({ role, text }));
+        const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }) });
+        const moved: CharacterMove | null = response.ok ? await response.json() : null;
+        if (moved) void this.c.scene.event(moved);
+      } catch {} // the conversation goes on without it
+      finally { this.moving = false; }
+    }, 300);
+  }
+
+  private async delegated(delegation: { id: string; target: string }): Promise<void> {
+    if (delegation.target !== "client") return;
+    const { c } = this;
+    const began = performance.now();
+    c.setState("thinking");
+    c.activity({ text: "Opus に質問している", key: `ask-${delegation.id}` });
+    // The event names no task: the transcript so far is what there is to answer.
+    await new Promise((resolve) => setTimeout(resolve, 150)); // the last words' transcript may still be arriving
+    const turns = this.turns.map(({ role, text }) => ({ role, text }));
+    const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }) });
+    // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
+    const lines = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "", first = true;
+    for (;;) {
+      const { value, done } = await lines.read();
+      if (done) break;
+      pending += value;
+      for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
+        const { text, activity }: { text?: string; activity?: string } = JSON.parse(pending.slice(0, end));
+        if (activity) { c.activity({ text: activity }); continue; }
+        if (first) c.activity({ text: "Opus の答えが届いた。GPT-Live が伝える", key: `ask-${delegation.id}`, done: true });
+        if (this.live?.events.readyState !== "open") return;
+        this.opus = true;
+        this.live.events.send(JSON.stringify({
+          type: "session.commentary.append", event_id: crypto.randomUUID(), delegation_id: delegation.id, content: text,
+        }));
+        if (first) c.setTiming(`opus ${((performance.now() - began) / 1000).toFixed(1)} 秒`);
+        first = false;
+      }
+    }
+  }
+
+  // A second recognizer's hearing of a turn, shown under the voice model's own where they differ.
+  private heard(event: Extract<LiveEvent, { type: "session.input_transcript.other" }>): void {
+    const { c } = this;
+    let turn = this.turns.find((t) => t.role === "user" && t.id === event.turn);
+    if (!turn) {
+      // Something the voice model made nothing of: it is shown where it was said.
+      turn = { role: "user", text: "", key: c.addTurn("user"), id: event.turn };
+      this.turns.push(turn);
+    }
+    if (event.name) turn.name = event.name;
+    if (!turn.text || turn.only) turn.only = turn.text = event.text;
+    // Where the two differ, both are shown: neither is the better one throughout, and opus is given both.
+    c.patchTurn(turn.key, { text: turn.text, name: turn.name, other: event.same || turn.only ? "" : `Transcribe: ${event.text}` });
+  }
+
+  // The talk so far, for one who comes into a room where it has been going on: the last few turns,
+  // and, if there was more, a summary of it that comes after (room.summary).
+  private history(event: Extract<LiveEvent, { type: "room.history" }>): void {
+    const { c } = this;
+    this.earlier = event.earlier ? c.addTurn("summary", "前の話を要約しています…", { name: "ここまでの話" }) : null;
+    for (const { role, text, name, id } of event.turns) {
+      this.turns.push({ role, text, key: c.addTurn(role, text, { name }), id, logged: true });
+    }
+  }
+
+  private event(event: LiveEvent): void {
+    const { c } = this;
+    if (event.type === "room.members") c.members(event.members, event.floor, this.me);
+    else if (event.type === "room.history") this.history(event);
+    else if (event.type === "room.summary") {
+      if (this.earlier != null) c.patchTurn(this.earlier, { text: event.text || "前の話は要約できませんでした。" });
+      this.earlier = null;
+    } else if (event.type === "session.input_transcript.other") this.heard(event);
+    else if (event.type === "activity") c.activity(event);
+    else if (event.type === "character.state") void c.scene.state(event); // where the creature is, the same for everyone
+    else if (event.type === "session.input_transcript.delta") this.said("user", event);
+    else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
+    else if (event.type === "opus") this.opus = true;
+    else if (event.type === "session.delegation.created") {
+      this.delegated(event.delegation).catch((error) => c.error(`裏の係に聞けませんでした: ${error}`));
+    } else if (event.type === "session.closed") {
+      if (event.usage?.seconds != null) c.setTiming(`利用 ${Math.round(event.usage.seconds)} 秒`);
+      this.log(`live session closed: ${JSON.stringify(event.usage ?? {})} ${event.reason ?? ""}`);
+      this.drop();
+    } else if (event.type === "error") {
+      c.error(`GPT-Live: ${event.error?.message ?? JSON.stringify(event)}`);
+      this.log(`live error: ${JSON.stringify(event.error ?? event)}`);
+    } else if (event.type !== "session.started" && !(event.type as string).endsWith(".appended") && event.type !== "session.usage.updated") {
+      console.log(event);
+    }
+  }
+
+  // How the voice is arriving: lost packets, and how much of what is played the
+  // browser made up (stretched or invented) to cover gaps.
+  private async stats(peer: RTCPeerConnection): Promise<void> {
+    let line = "";
+    for (const report of (await peer.getStats()).values()) {
+      if (report.type === "inbound-rtp" && report.kind === "audio") {
+        const total = report.totalSamplesReceived || 1;
+        line += `audio in: lost ${report.packetsLost}/${report.packetsReceived} packets, jitter ${(report.jitter * 1000).toFixed(0)} ms, ` +
+          `concealed ${(100 * report.concealedSamples / total).toFixed(1)}% (${report.concealmentEvents} times, silent ${(100 * report.silentConcealedSamples / total).toFixed(1)}%), ` +
+          `stretched ${(100 * report.insertedSamplesForDeceleration / total).toFixed(1)}%, squeezed ${(100 * report.removedSamplesForAcceleration / total).toFixed(1)}%, ` +
+          `buffer ${(1000 * report.jitterBufferDelay / (report.jitterBufferEmittedCount || 1)).toFixed(0)} ms`;
+      } else if (report.type === "candidate-pair" && report.nominated) {
+        line += `  | round trip ${((report.currentRoundTripTime ?? 0) * 1000).toFixed(0)} ms`;
+      } else if (report.type === "codec" && report.mimeType?.startsWith("audio/")) {
+        line += `  | ${report.mimeType} ${report.sdpFmtpLine ?? ""}`;
+      }
+    }
+    if (line) this.log(line);
+  }
+
+  start(): Promise<void> {
+    return this.steady && this.c.view.settings.transport === "webrtc" ? this.startPeer() : this.startSocket();
+  }
+
+  // The session over a WebSocket through this server (or, for a room, straight to the Runtime): nothing is lost on
+  // the way, so the browser never has to patch over a gap. The voice arrives as one unbroken stream (silence
+  // included) and is played by the page's own player.
+  private async startSocket(): Promise<void> {
+    const { c, steady } = this;
+    const { settings } = c.view;
+    const microphone = await openMicrophone(c.mic);
+    if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    // Held from here on, so that whatever ends the conversation, or goes wrong on the way into it, lets go of it.
+    const session: Session = (this.live = { microphone, events: NONE });
+    const gone = () => this.live !== session;
+    void c.listMics();
+    const sound = await openSound(microphone);
+    if (gone()) return void sound.context.close();
+    session.meter = sound.context;
+    const direct = await directReady;
+    if (gone()) return;
+    // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
+    // phrase at once, and says when what is waiting should be thrown away.
+    c.scene.follow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike
+    const socket = direct && !steady
+      ? await directSocket(direct, c.room)
+      : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${c.room}`}`);
+    if (gone()) return socket.close(); // let go of while the socket's token was being got
+    socket.binaryType = "arraybuffer";
+    session.events = {
+      get readyState() { return socket.readyState === 1 ? "open" : "closed"; },
+      send: (text) => socket.send(text),
+      close: () => socket.close(),
+      onclose: null,
+    };
+    this.turns = [];
+    c.setState("connecting"); // until the session answers
+
+    // What is waiting to be played: AHEAD seconds are kept ahead so a late chunk leaves no gap,
+    // and when more than BEHIND has piled up, silence is skipped until it is caught up.
+    const AHEAD = 0.25, BEHIND = 0.8;
+    let id = 0, pushed = 0, since = 0, running = false, started = false;
+    sound.onPlayer((event) => { if (event.type === "idle") running = false; });
+    socket.onopen = () => socket.send(JSON.stringify({
+      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? settings.gate : undefined,
+      room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
+    } satisfies LiveStart));
+    socket.onmessage = ({ data }) => {
+      if (typeof data === "string") {
+        const event: LiveEvent = JSON.parse(data);
+        if (event.type === "session.started") {
+          this.me = event.name ?? null;
+          started = true;
+          c.setState("idle");
+        } else if (event.type === "clear") {
+          running = false;
+          c.scene.hush();
+          return sound.play({ type: "clear" });
+        }
+        return this.event(event);
+      }
+      const { samples, peak } = toFloat(new Int16Array(data));
+      if (!running) {
+        running = true;
+        pushed = AHEAD * 24000;
+        since = sound.context.currentTime;
+        sound.play({ type: "push", id: id++, samples: new Float32Array(pushed) });
+      }
+      const waiting = pushed / 24000 - (sound.context.currentTime - since);
+      if (steady && waiting > BEHIND && peak < 0.003) return;
+      pushed += samples.length;
+      sound.play({ type: "push", id: id++, samples });
+    };
+    socket.onclose = () => this.live === session && this.drop();
+    sound.onFrame(({ pcm, peak }) => {
+      c.onLevel(peak);
+      if (started && socket.readyState === 1) socket.send(pcm);
+    });
+  }
+
+  // GPT-Live over WebRTC: the browser carries the voice both ways, and plays it itself.
+  private async startPeer(): Promise<void> {
+    const { c } = this;
+    const { settings } = c.view;
+    const microphone = await openMicrophone(c.mic);
+    if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    void c.listMics();
+    const peer = new RTCPeerConnection();
+    const audio = new Audio();
+    audio.autoplay = true;
+    const channel = peer.createDataChannel("oai-events");
+    const session: Session = (this.live = { peer, microphone, audio, events: channel });
+    this.turns = [];
+    c.setState("connecting"); // until the session answers
+    peer.ontrack = (event) => {
+      audio.srcObject = new MediaStream([event.track]);
+      audio.play().catch(() => c.error("音声を再生できません。ページをクリックしてからもう一度始めてください。"));
+    };
+    for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
+    channel.onmessage = ({ data }) => this.event(JSON.parse(data));
+    channel.onclose = () => this.live === session && this.drop();
+
+    // The level meter, which the other engines get from their microphone worklet.
+    const meter = (session.meter = new AudioContext());
+    const analyser = meter.createAnalyser();
+    meter.createMediaStreamSource(microphone).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    session.frame = setInterval(() => {
+      analyser.getFloatTimeDomainData(samples);
+      c.onLevel(samples.reduce((max, s) => Math.max(max, Math.abs(s)), 0));
+    }, 60);
+    session.stats = setInterval(() => this.stats(peer).catch(() => {}), 15000);
+
+    await peer.setLocalDescription(await peer.createOffer());
+    if (peer.iceGatheringState !== "complete") {
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("接続の準備が時間切れになりました。")), 10000);
+        peer.addEventListener("icegatheringstatechange", () => {
+          if (peer.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); }
+        });
+      });
+    }
+    const response = await fetch("api/live/session", {
+      method: "POST",
+      body: JSON.stringify({ sdp: peer.localDescription!.sdp, persona: settings.persona, voice: settings.speaker }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error ?? response.status);
+    if (this.live !== session) return; // stopped meanwhile
+    await peer.setRemoteDescription({ type: "answer", sdp: result.transport.sdp });
+    c.setState("idle");
+  }
+
+  setGate(on: boolean): void {
+    if (this.live?.events.readyState === "open") this.live.events.send(JSON.stringify({ type: "session.gate", on }));
+  }
+
+  /** Ask the session to end, so its usage is reported; then let go of everything. */
+  stop(): void {
+    const { live } = this;
+    if (!live) return this.drop();
+    if (live.peer) this.stats(live.peer).catch(() => {});
+    if (live.events.readyState === "open" && !this.closing) {
+      live.events.send(JSON.stringify({ type: "session.close" }));
+      this.closing = setTimeout(() => this.drop(), 3000);
+    } else {
+      this.drop();
+    }
+  }
+
+  private release(): void {
+    const ended = this.live;
+    this.live = null;
+    if (!ended) return;
+    this.flush(this.turns.at(-1));
+    clearInterval(ended.frame);
+    clearInterval(ended.stats);
+    void ended.meter?.close();
+    ended.microphone.getTracks().forEach((track) => track.stop());
+    ended.events.onclose = null;
+    ended.events.close();
+    ended.peer?.close();
+    if (ended.audio) ended.audio.srcObject = null;
+  }
+
+  drop(): void {
+    if (this.dropped) return;
+    this.dropped = true;
+    clearTimeout(this.closing);
+    clearTimeout(this.quiet);
+    clearTimeout(this.moveTimer);
+    this.release();
+    this.c.left(this);
+  }
+}

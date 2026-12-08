@@ -2,5 +2,8 @@
 !pyproject.toml
 !uv.lock
 !duplex_voice
+!web
+web/node_modules
+duplex_voice/web
 !deploy/entrypoint.sh
 **/__pycache__

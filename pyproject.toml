@@ -21,6 +21,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["duplex_voice"]
+# The page, built from web/ into the package: not in git, but part of what is installed.
+artifacts = ["duplex_voice/web/**"]
 
 [tool.uv]
 # amazon-transcribe pins an older awscrt than the Bedrock streaming SDK needs; it runs on the newer one.
