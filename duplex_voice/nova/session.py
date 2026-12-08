@@ -245,6 +245,8 @@ class Session:
         self.floor["p"] = p
         self.room.floor = p.name if p else None
         if p:
+            if self.floor["was"] is not p:
+                self.recent.clear()  # the last one's words: not the beginning of this one's, should a new stream be played it
             self.floor["was"], p.quiet = p, 0.0
             self.asides[0] = Asides(kept=self.args.sonic_asides == "keep")
         if self.room.many:
@@ -767,6 +769,7 @@ class Session:
         """The model takes someone to have begun speaking."""
         self.mark("the model heard speech begin")
         self.state["hearing"], self.gate["touched"] = True, time.monotonic()
+        link.speaker = self.floor["p"] or self.floor["was"]  # the utterance is theirs, whoever has the microphone when it is written
 
     async def speech_ended(self, link: wire.Link, body: dict) -> None:
         """The model takes the utterance to be over: its answer is timed from here."""
@@ -774,8 +777,9 @@ class Session:
         self.state["heard"], self.state["hearing"], self.gate["touched"] = self.now(), False, time.monotonic()
         if self.gate.get("called"):
             print(f"  (the model took the utterance to be over {time.monotonic() - self.gate.pop('called'):.2f} s after its name was heard)", flush=True)
-        if self.floor["p"]:
-            self.floor["p"].ear["ended"] = self.floor["p"].at()
+        who = link.speaker or self.floor["p"]
+        if who:
+            who.ear["ended"] = who.at()
 
     async def content_began(self, link: wire.Link, body: dict) -> None:
         """Whose words come next on this stream, and whether they are about to be said or have been."""
@@ -792,7 +796,7 @@ class Session:
         elif link.role == "USER" and self.watching["wrote"] and transcript.plain(text) == transcript.plain(self.watching["wrote"]):
             self.watching["wrote"] = ""  # what was written to it (oversee), not what anyone said
         elif link.role == "USER":
-            await self.user_said(text)
+            await self.user_said(text, link.speaker)
         elif link.role == "ASSISTANT" and link.stage == "SPECULATIVE" and DATA.match(text):
             # Now and then the model, tired of waiting, makes up the tool's result and would read it out, brackets and all.
             self.state["mute"] = True
@@ -800,11 +804,11 @@ class Session:
         elif link.role == "ASSISTANT" and link.stage == "SPECULATIVE":
             await self.about_to_say(text)
 
-    async def user_said(self, text: str) -> None:
-        """What the model heard said to it, in its own words for it."""
+    async def user_said(self, text: str, who: Participant | None = None) -> None:
+        """What the model heard said to it, in its own words for it; ``who``: whose utterance its stream took it to be."""
         if self.over and time.monotonic() < self.state["until"] and len(transcript.plain(text)) > 5:
             await self.hush()  # words, though not loud enough to have been taken for an interruption
-        turn = self.note("user", text)
+        turn = self.note("user", text, who)
         await self.avatar.heard()
         self.state["speaking"] = False
         print(f"user       <- {text}", flush=True)
@@ -923,7 +927,7 @@ class Session:
             return False
         try:
             if self.state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
-                fresh.fresh = False
+                fresh.fresh, fresh.speaker = False, old.speaker
                 for frame in list(self.recent):
                     await fresh.send(wire.audio(frame))
         except BaseException:
