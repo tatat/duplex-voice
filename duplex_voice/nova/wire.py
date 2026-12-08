@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+from typing import Any
 
 # Here, not where they are first used: that is when a room's first stream opens, and on a container just
 # started the import holds the event loop for a second or so, which the person joining waits through.
@@ -125,7 +126,8 @@ class Link:
 
     ``told``: the conversation it was told when it began; ``fresh``: it has been told one and the user has not spoken
     since, so it has nothing to say yet; ``role`` and ``stage``: whose words it is sending now, and whether they are
-    about to be said or have been.
+    about to be said or have been; ``speaker``: whose utterance it is hearing, or heard last (what it then says of
+    that utterance comes later, when the microphone may be someone else's).
     """
 
     def __init__(self, stream, told: list[dict] | None = None) -> None:
@@ -133,6 +135,7 @@ class Link:
         self.told = told or []
         self.fresh = bool(told)
         self.role, self.stage = "", ""
+        self.speaker: Any = None
         self.gone = False  # its end has been told to the conversation, which is said once
         self._lock = asyncio.Lock()  # events of one content block must not be interleaved with another's
 

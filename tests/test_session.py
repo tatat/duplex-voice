@@ -18,6 +18,7 @@ class Link:
 
     def __init__(self, told=None, fail: bool = False):
         self.told, self.fresh, self.role, self.stage = told or [], bool(told), "", ""
+        self.speaker = None
         self.sent: list[dict] = []
         self.closed, self.fail = False, fail
         self.gone = False
@@ -161,6 +162,30 @@ def test_a_voice_cut_in_on_between_two_frames_sends_no_more(opened):
         assert [len(data) for data in socket.got if isinstance(data, bytes)] == [FRAME]
 
     asyncio.run(run())
+
+
+def test_what_the_model_writes_of_an_utterance_is_its_speakers_whoever_has_the_microphone_by_then(opened):
+    async def run():
+        session, _ = await begun()
+        link = cast(Any, session.current)
+        a = session.members[0]
+        b = Participant(cast(Any, Socket()), "B")
+        session.members.append(b)
+        session.people.update({a.id: a, b.id: b})
+        session.room.many = True
+        session.give(a)
+        await session.speech_began(link, {})
+        session.recent.append(bytes(960))  # what A said, as a new stream would be played it
+        await session.speech_ended(link, {})
+        await session.leave(a)  # gone before the model has written what it heard
+        session.give(b)
+        assert not session.recent  # nor is A's voice the beginning of what B says
+        link.role = "USER"
+        await session.written(link, {"content": "では失礼します"})
+        assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します")]
+        await session.speech_began(link, {})  # and from B's first words on, the stream's utterance is B's
+        await session.written(link, {"content": "続けましょう"})
+        assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します"), ("B", "続けましょう")]
 
 
 class Ears:

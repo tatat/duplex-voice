@@ -87,9 +87,14 @@ export class Live implements Engine {
 
   private said(role: Said["role"], event: Transcript): void {
     const { c } = this;
-    let turn = this.turns.at(-1);
-    if (!turn || turn.role !== role || (event.turn != null && turn.id !== event.turn)) {
-      this.flush(turn);
+    const last = this.turns.at(-1);
+    // A user's turn in a room is the one the server says it is (by its number), wherever its line is by now: someone
+    // else's may have come after it, and more of this one comes still. Otherwise, the last line if it is this side's.
+    let turn = role === "user" && event.turn != null
+      ? this.turns.findLast((t) => t.role === "user" && t.id === event.turn)
+      : last?.role === role ? last : undefined;
+    if (!turn) {
+      this.flush(last);
       turn = { role, text: "", key: c.addTurn(role), start: event.start_ms, end: event.end_ms, id: event.turn };
       if (role === "assistant") {
         turn.models = this.voice;
