@@ -19,6 +19,7 @@ class Link:
         self.told, self.fresh, self.role, self.stage = told or [], bool(told), "", ""
         self.sent: list[dict] = []
         self.closed, self.fail = False, fail
+        self.gone = False
         self._over = asyncio.Event()
 
     async def send(self, *events: dict) -> None:
@@ -199,6 +200,28 @@ def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
         await session.regate(True)
         await asyncio.sleep(0.01)
         assert {"type": "room.gate", "on": False} in socket.got and session.current is opened[0]
+MIC = bytes(960)  # 20 ms of a microphone, quiet
+
+
+def test_a_microphone_frame_to_a_stream_just_ended_ends_the_stream_and_not_the_room(opened):
+    async def run():
+        session, _ = await begun()
+        dead = cast(Link, session.current)
+        dead.fail, told = True, len(dead.sent)  # it takes no more, and its own end has not been heard yet
+        for _ in range(3):
+            await session.hear(session.members[0], MIC)  # raises nothing
+        reason = session.ended[0].result()
+        assert isinstance(reason, RuntimeError) and dead.gone and len(dead.sent) == told
+        # Another is begun, as when a stream ends by itself; frames meanwhile, and the old one's end heard late, say nothing more.
+        session.ended[0] = session.loop.create_future()
+        await session.hear(session.members[0], MIC)
+        await dead.close()
+        await asyncio.sleep(0)
+        assert not session.ended[0].done()
+        assert await session.switch()
+        await session.hear(session.members[0], MIC)
+        now = cast(Link, session.current)
+        assert now is opened[-1] and "audioInput" in now.sent[-1] and not session.ended[0].done()
         await settled(session)
 
     asyncio.run(run())
