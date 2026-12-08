@@ -173,7 +173,8 @@ export class Conversation {
       },
     });
     // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
-    if (gate) this.choose({ gate: localStorage.gate == null ? gate.on : localStorage.gate === "1" });
+    // A conversation already going on in the room is what it is: the choice is the first one's who came in.
+    if (gate) this.gateNow(present?.gate ?? (localStorage.gate == null ? gate.on : localStorage.gate === "1"));
     if (inRoom) {
       // The address says the room from now on: a reload, or the link passed on, comes back to it.
       const params = new URLSearchParams(location.search);
@@ -189,7 +190,10 @@ export class Conversation {
   private async look(): Promise<void> {
     try {
       const { room: present } = await this.ask();
-      if (!this.view.inCall) this.members(present?.members ?? [], present?.floor ?? null);
+      if (this.view.inCall) return;
+      this.members(present?.members ?? [], present?.floor ?? null);
+      if (present?.gate != null) this.gateNow(present.gate);
+      else if (this.view.setup?.gate && localStorage.gate != null) this.gateNow(localStorage.gate === "1"); // nobody's now: one's own choice again
     } catch {} // what was shown stays
   }
 
@@ -206,6 +210,11 @@ export class Conversation {
       localStorage.gate = patch.gate ? "1" : "0";
       this.engine?.setGate?.(patch.gate); // the meeting mode changes at once, in the conversation too
     }
+  }
+
+  /** How the room is, as its server says: shown, and neither kept as this person's choice nor sent back. */
+  gateNow(on: boolean): void {
+    if (on !== this.view.settings.gate) this.store.set({ settings: { ...this.view.settings, gate: on } });
   }
 
   /** The microphone the conversation will use: the one chosen, unless the list shows it is not there any more.
@@ -257,6 +266,9 @@ export class Conversation {
     this.scene.start();
     const engine = (this.engine = setup.duplex ? new Live(this, setup) : new Pipeline(this));
     engine.start().catch((error) => {
+      // A beginning given up because the conversation was ended meanwhile is not a problem to tell: least of all
+      // in the next conversation, should there be one by now.
+      if (this.engine !== engine) return;
       engine.drop();
       this.error(error?.name === "NotAllowedError" ? "マイクの使用が許可されていません。" : String(error));
     });

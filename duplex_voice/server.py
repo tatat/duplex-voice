@@ -316,6 +316,21 @@ async def _socket(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+@web.middleware
+async def _same_origin(request: web.Request, handler):
+    """Only this server's own page may open its sockets and post to it.
+
+    A browser lets any page it has open try a WebSocket to this machine, and send a POST to it, and says which
+    page it is for (``Origin``): another site's page in the same browser would otherwise get a conversation, or
+    have Claude asked, at this server's cost. What is not a browser sends no Origin, and is let through as before."""
+    origin = request.headers.get("Origin")
+    acts = request.method not in ("GET", "HEAD", "OPTIONS") or request.headers.get("Upgrade", "").lower() == "websocket"
+    if origin is not None and acts and urlsplit(origin).netloc != request.host:
+        print(f"  (refused: {request.method} {request.path} for a page at {origin[:80]})", flush=True)
+        raise web.HTTPForbidden(text="this server answers its own page only")
+    return await handler(request)
+
+
 def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """What was asked for on the command line, refused here if it cannot be had together."""
     parser = argparse.ArgumentParser(prog="duplex_voice", description=(__doc__ or "").splitlines()[0])
@@ -516,7 +531,8 @@ def application(args: argparse.Namespace) -> web.Application:
         llm.bedrock(args.aws_region, args.aws_profile, args.claude_deep, args.claude_fast)
     if args.web_search:
         websearch.enable(args.aws_region, args.aws_profile)
-    app = web.Application()
+    # A Runtime is reached through AgentCore's door, which lets in who it should; its page lives elsewhere.
+    app = web.Application(middlewares=[] if args.runtime else [_same_origin])
     app["args"] = args
     if args.sonic and args.sonic_voice == "voicevox":
         app["tts"] = Voicevox(args.tts_url, speed=args.speed or 1.25, profile=args.aws_profile, segment=args.tts_segment)
