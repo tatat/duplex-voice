@@ -200,7 +200,7 @@ function enterCall() {
   $("log").replaceChildren(Object.assign(document.createElement("p"), {
     className: "empty", textContent: "話しかけてください。イヤホンの利用をおすすめします。",
   }));
-  $("call").insertBefore($("log"), $("activity"));
+  $("activity").before($("log"));
   $("past").hidden = true;
   $("activity").querySelector("ol").replaceChildren();
   $("activity").hidden = true;

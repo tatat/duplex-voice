@@ -73,9 +73,11 @@ textarea { resize: vertical; }
 .past { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 8px; flex: none; }
 .past .log { max-height: 50vh; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
 
-/* in a conversation */
-#call { flex: 1; flex-direction: column; min-height: 0; }
-.callbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+/* in a conversation: the bar says how it is going; under it the room, and beside the room what is said */
+body:not([data-screen="call"]) .incall { display: none; }
+#call { flex: 1; min-height: 0; }
+.stage { flex: 1; min-width: 0; position: relative; container-type: size; display: flex; align-items: center; justify-content: center; padding: 0 12px; }
+.side { flex: none; width: clamp(320px, 34vw, 480px); min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); }
 .state { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .state[data-state="hearing"], .state[data-state="speaking"] { color: var(--accent); }
 .state[data-state="thinking"] { color: var(--warn); }
@@ -89,26 +91,28 @@ textarea { resize: vertical; }
 .toggle input:checked + .switch { background: var(--accent); }
 .toggle input:checked + .switch::after { left: 14px; }
 .toggle input:focus-visible + .switch { outline: 2px solid var(--accent); outline-offset: 2px; }
-.peoplebar { display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
-.peoplebar .hint { margin-left: auto; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.peoplebar { position: absolute; z-index: 1; top: 12px; left: 16px; max-width: 45%; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.peoplebar .hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
 
 /* the room the voice lives in (room.js), with what is said in bubbles */
-.room { flex: none; position: relative; width: min(100%, 720px, calc(52vh * 1.7)); margin: 0 auto; }
+/* as large as the stage lets it be, keeping its shape (680 by 400): room.js places the bubbles by its width */
+.room { flex: none; position: relative; width: min(100cqw - 24px, 100cqh * 1.7); }
 .room svg { display: block; width: 100%; height: auto; }
-.room-bubble { position: absolute; max-width: min(260px, 70%); padding: 7px 11px; border-radius: 12px; font-size: 13px; line-height: 1.5;
+.room-bubble { position: absolute; max-width: min(24em, 70%); padding: .55em .85em; border-radius: 12px; font-size: clamp(13px, 1.7cqw, 18px); line-height: 1.5;
   background: #ffffff; color: #2c2c2a; border: 1px solid #b4b2a9; pointer-events: none; opacity: 0; transition: opacity .25s;
-  display: flex; flex-direction: column; justify-content: flex-end; max-height: calc(4.5em + 14px); overflow: hidden; overflow-wrap: anywhere; }
+  display: flex; flex-direction: column; justify-content: flex-end; max-height: calc(4.5em + 1.1em + 2px); overflow: hidden; overflow-wrap: anywhere; }
 .room-bubble.shown { opacity: 1; }
-.room-bubble b { font-size: 11px; font-weight: 600; color: #77746c; }
+.room-bubble b { font-size: .85em; font-weight: 600; color: #77746c; }
 .room-bubble b:empty { display: none; }
 .room-bubble.say { transform: translateY(-100%); }
 .room-bubble.say.opus { border-color: var(--warn); }
 .room-bubble.hear { left: 50%; bottom: 8px; transform: translateX(-50%); background: #e9efe9; border-color: #c0dd97; text-align: center; }
-#log { border-top: 1px solid var(--line); }
 
 /* what was said */
 .log { flex: 1; min-height: 0; padding: 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
 .log .empty { color: var(--muted); margin: auto; text-align: center; font-size: 14px; }
+.side .log > :first-child { margin-top: auto; } /* the first words at the bottom, as the latest always are */
+.side .turn { max-width: 90%; }
 .turn { max-width: 82%; padding: 8px 12px; border-radius: 12px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .turn.user { align-self: flex-end; background: var(--soft); }
 .turn.user.tentative { opacity: .55; }
@@ -134,14 +138,20 @@ textarea { resize: vertical; }
 .behind li b { flex: none; font-weight: normal; }
 .behind li.busy { color: var(--warn); }
 
+/* No room for two columns (a phone, a narrow or an upright window): the room on top, what is said under it. */
+@media (max-width: 860px), (orientation: portrait) {
+  #call { flex-direction: column; }
+  .stage { flex: none; container-type: inline-size; padding: 0; flex-direction: column; }
+  .peoplebar { position: static; max-width: none; align-self: stretch; flex-direction: row; align-items: center; padding: 8px 16px 0; }
+  .peoplebar .hint { margin-left: auto; }
+  .room { width: min(100%, calc(48vh * 1.7)); }
+  .side { flex: 1; width: auto; border-left: 0; border-top: 1px solid var(--line); }
+}
 @media (max-width: 520px) {
-  .bar, .callbar, .peoplebar { padding-left: 12px; padding-right: 12px; }
+  .bar { padding-left: 12px; padding-right: 12px; }
+  .peoplebar { padding-left: 12px; padding-right: 12px; }
+  body[data-screen="call"] .bar h1, body[data-screen="call"] .timing { display: none; } /* the bar on one line */
   .peoplebar .hint { display: none; }
-  .turn { max-width: 92%; }
+  .turn, .side .turn { max-width: 92%; }
 }
 body:not([data-screen="call"]) #where { display: none; } /* the room is on the lobby's card until the conversation */
-
-/* On a wide screen the conversation keeps to a column in the middle, as a page of text would:
-   the bars still run edge to edge, but what is on them lines up with the log. */
-body[data-screen="call"] { --side: max(16px, calc((100vw - 760px) / 2)); }
-body[data-screen="call"] .bar, #call .callbar, #call .peoplebar, #call .log, #call .behind { padding-left: var(--side); padding-right: var(--side); }

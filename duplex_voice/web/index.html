@@ -13,7 +13,12 @@
   <h1>Duplex Voice</h1>
   <span id="engine" class="engine"></span>
   <span id="where" class="engine" hidden>部屋 <code class="room-id"></code> <button class="link copy" type="button">リンクをコピー</button></span>
+  <!-- In a conversation the bar also says how it is going, and ends it. -->
+  <span id="state" class="state incall" data-state="connecting"><span id="meter" class="level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span id="state-text"></span></span>
+  <span id="timing" class="timing incall"></span>
   <span class="spacer"></span>
+  <label class="toggle incall" id="gate-call-row" hidden title=""><input type="checkbox" id="gate-call"><span class="switch"></span>会議モード</label>
+  <button id="end" class="end incall" type="button">会話を終える</button>
   <span id="account" class="account" hidden><b id="account-name"></b><button id="logout" class="link" type="button">ログアウト</button></span>
 </header>
 
@@ -65,24 +70,22 @@
   </section>
 </div>
 
-<!-- 3. In the conversation: talk and listen. Only the meeting mode can be changed here. -->
+<!-- 3. In the conversation: talk and listen. Only the meeting mode can be changed here (on the bar).
+     The room takes most of the screen, with who is in it over its corner; what is said runs down the side. -->
 <div id="call" class="screen">
-  <div class="callbar">
-    <span id="state" class="state" data-state="connecting"><span id="meter" class="level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span id="state-text"></span></span>
-    <span id="timing" class="timing"></span>
-    <span class="spacer"></span>
-    <label class="toggle" id="gate-call-row" hidden title=""><input type="checkbox" id="gate-call"><span class="switch"></span>会議モード</label>
-    <button id="end" class="end" type="button">会話を終える</button>
+  <div class="stage">
+    <div id="peoplebar" class="peoplebar" hidden>
+      <span id="people" class="people"></span><span class="hint">● いま聞かれている人</span>
+    </div>
+    <div id="room" class="room"></div>
   </div>
-  <div id="peoplebar" class="peoplebar" hidden>
-    <span id="people" class="people"></span><span class="hint">● いま聞かれている人</span>
+  <div class="side">
+    <section id="log" class="log" aria-live="polite"></section>
+    <details id="activity" class="behind" hidden open>
+      <summary>裏の動き <span id="busy"></span></summary>
+      <ol></ol>
+    </details>
   </div>
-  <div id="room" class="room"></div>
-  <section id="log" class="log" aria-live="polite"></section>
-  <details id="activity" class="behind" hidden open>
-    <summary>裏の動き <span id="busy"></span></summary>
-    <ol></ol>
-  </details>
 </div>
 
 <script src="direct.js"></script>
