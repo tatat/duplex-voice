@@ -78,7 +78,7 @@ A. 言っただけ。assistant の最後の発言が、自分がいま裏の係�
   - 最後の発言に「［裏の係に聞いた: …］」が付いているときは、当たらない。聞いて、答えを伝え終えている。発言の中の「調べてみる」「待って」は、その答えを待つあいだに言った言葉。
   - 「分からなかった」「見つからなかった」「まだ情報が出ていないのかもしれない」「また教えてほしい」「公式の情報を見てほしい」は、答えを待っているのではないので、当たらない。
 B. 取りこぼし。user の最後の発言が知識や調べものの質問や頼みなのに、assistant の最後の発言はそれに触れていない（その前の別の質問の答えだけを伝えた、聞き流した）。
-  - assistant の最後の発言に付いている「［裏の係に聞いた: …］」が、user の最後の質問とは別のことなら、その発言は前の質問への答え。主語がなくても、user の最後の質問への答えとは読まない。これは B に当たる。
+  - assistant の最後の発言に付いている「［裏の係に聞いた: …］」が、user の最後の発言とは別のことなら、その発言は前の質問への答えで、主語がなくても、user の最後の発言への答えとは読まない。そのうえで user の最後の発言が質問や頼みなら、B に当たる。
   - user の最後の発言が、質問や頼みの形をしていること。user が自分の考えや推測、事情を述べただけ（「…かもしれない」「…の話だから」）なら、当たらない。
   - assistant がその質問に答えた、分からないと答えた、聞き返した、相づちや同意を返した、のどれかなら、当たらない。
 
@@ -735,6 +735,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         """
         state["asking"] += 1
         state["asks"] += 1
+        after = next((turn["id"] for turn in reversed(turns) if turn["role"] == "user"), 0)  # the turn it is asked for
         await avatar.asking(True)
         try:
             try:
@@ -764,7 +765,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 tell("Opus の答えが届いたが、つなぎ直しと重なって伝えられなかった", key, done=True)
                 return
             name = "tool-" + uuid.uuid4().hex[:8]
-            state["opus"] = {"question": question, "answer": found}
+            state["opus"] = {"question": question, "answer": found, "after": after}
             tell("Opus の答えが届いた。Nova Sonic が伝える", key, done=True)
             await link.send(
                 {"contentStart": {"promptName": prompt, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
@@ -778,7 +779,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
             if not state["asking"]:
                 await avatar.asking(False)
 
-    watching = {"busy": False, "again": False, "turn": 0, "wrote": ""}
+    watching = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
 
     async def oversee() -> None:
         """Haiku reads what the voice has just said, and what it should have asked the expert and did not is asked of it again.
@@ -806,9 +807,15 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
                         print(f"  (not watched: {error})", flush=True)
                         kind, question = "", ""
+                    if kind == "B" and not (watching["told"][1] == last["id"] != watching["told"][0]):
+                        # A question is let go by when the answer to an earlier one comes just as it is asked, and
+                        # the voice tells that answer only. The fast model sees questions let go by in any talk
+                        # (an answer of the voice's own, a question back), so it is believed of that moment only.
+                        print(f"  (the watcher's B not taken up, no answer to an earlier question having just been told: {question})", flush=True)
+                        kind, question = "", ""
                     if kind == "B":
-                        # Let go by: the user's own words again. Left to word the question, the fast model
-                        # now and then words the one before it, which has been answered.
+                        # The user's own words again. Left to word the question, the fast model now and then
+                        # words the one before it, which has been answered.
                         question = last["text"].strip() or question
                     # Written to while it speaks, the voice takes itself to be cut in on, and what it was saying is dropped.
                     patience = time.monotonic() + 20
@@ -1009,7 +1016,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     # What is about to be said; the same text comes again as FINAL once it has been.
                     said = note("assistant", text + " ")
                     if state["opus"]:  # what was asked of the expert for it, and answered
-                        said.setdefault("asked", []).append(state["opus"])
+                        said.setdefault("asked", []).append({key: state["opus"][key] for key in ("question", "answer")})
+                        # which turn of the user's it was asked for, and which is the last now that its answer is told
+                        watching["told"] = (state["opus"]["after"], next((turn["id"] for turn in reversed(turns) if turn["role"] == "user"), 0))
                     if director:
                         director.said(turns)
                     watch_said()
