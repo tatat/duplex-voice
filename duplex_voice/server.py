@@ -225,7 +225,7 @@ async def _runtime_socket(request: web.Request) -> web.WebSocketResponse:
     try:
         if "tts" in request.app:
             await asyncio.wait_for(request.app["ready"].wait(), 120)
-        return await nova._socket(request)
+        return await nova.socket(request)
     finally:
         request.app["talking"] -= 1
 
