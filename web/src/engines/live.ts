@@ -149,26 +149,44 @@ export class Live implements Engine {
     // The event names no task: the transcript so far is what there is to answer.
     await new Promise((resolve) => setTimeout(resolve, 150)); // the last words' transcript may still be arriving
     const turns = this.turns.map(({ role, text }) => ({ role, text }));
-    const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }) });
-    // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
-    const lines = response.body!.pipeThrough(new TextDecoderStream()).getReader();
-    let pending = "", first = true;
-    for (;;) {
-      const { value, done } = await lines.read();
-      if (done) break;
-      pending += value;
-      for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
-        const { text, activity }: { text?: string; activity?: string } = JSON.parse(pending.slice(0, end));
-        if (activity) { c.activity({ text: activity }); continue; }
-        if (first) c.activity({ text: "Opus の答えが届いた。GPT-Live が伝える", key: `ask-${delegation.id}`, done: true });
-        if (this.live?.events.readyState !== "open") return;
-        this.opus = true;
-        this.live.events.send(JSON.stringify({
-          type: "session.commentary.append", event_id: crypto.randomUUID(), delegation_id: delegation.id, content: text,
-        }));
-        if (first) c.setTiming(`opus ${((performance.now() - began) / 1000).toFixed(1)} 秒`);
-        first = false;
+    let first = true;
+    try {
+      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }) });
+      if (!response.ok || !response.body) throw new Error(`api/live/delegate ${response.status}`);
+      // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
+      const lines = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      for (;;) {
+        const { value, done } = await lines.read();
+        if (done) break;
+        pending += value;
+        for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
+          const { text, activity }: { text?: string; activity?: string } = JSON.parse(pending.slice(0, end));
+          if (activity) { c.activity({ text: activity }); continue; }
+          if (first) c.activity({ text: "Opus の答えが届いた。GPT-Live が伝える", key: `ask-${delegation.id}`, done: true });
+          if (first) c.setTiming(`opus ${((performance.now() - began) / 1000).toFixed(1)} 秒`);
+          first = false;
+          if (this.live?.events.readyState !== "open") return;
+          this.opus = true;
+          this.live.events.send(JSON.stringify({
+            type: "session.commentary.append", event_id: crypto.randomUUID(), delegation_id: delegation.id, content: text,
+          }));
+        }
       }
+    } finally {
+      // However it ended, the question is no longer being asked: without this its clock, and the creature at the
+      // desk, would go on for the rest of the conversation.
+      if (first && !this.dropped) c.activity({ text: "Opus の答えは届かなかった", key: `ask-${delegation.id}`, done: true });
+    }
+  }
+
+  // What came in is read; what cannot be read leaves the conversation in no state to go on from.
+  private read(handle: () => void): void {
+    try {
+      handle();
+    } catch (error) {
+      this.c.error(`サーバーからのメッセージを読めません: ${error}`);
+      this.drop();
     }
   }
 
@@ -254,7 +272,7 @@ export class Live implements Engine {
   private async startSocket(): Promise<void> {
     const { c, steady } = this;
     const { settings } = c.view;
-    const microphone = await openMicrophone(c.mic);
+    const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
     // Held from here on, so that whatever ends the conversation, or goes wrong on the way into it, lets go of it.
     const session: Session = (this.live = { microphone, events: NONE });
@@ -291,7 +309,7 @@ export class Live implements Engine {
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
     } satisfies LiveStart));
-    socket.onmessage = ({ data }) => {
+    socket.onmessage = ({ data }) => this.read(() => {
       if (typeof data === "string") {
         const event: LiveEvent = JSON.parse(data);
         if (event.type === "session.started") {
@@ -316,8 +334,12 @@ export class Live implements Engine {
       if (steady && waiting > BEHIND && peak < 0.003) return;
       pushed += samples.length;
       sound.play({ type: "push", id: id++, samples });
+    });
+    socket.onclose = () => {
+      if (this.live !== session) return;
+      if (!started) c.error("会話を始められませんでした（接続が閉じました）。");
+      this.drop();
     };
-    socket.onclose = () => this.live === session && this.drop();
     sound.onFrame(({ pcm, peak }) => {
       c.onLevel(peak);
       if (started && socket.readyState === 1) socket.send(pcm);
@@ -328,14 +350,15 @@ export class Live implements Engine {
   private async startPeer(): Promise<void> {
     const { c } = this;
     const { settings } = c.view;
-    const microphone = await openMicrophone(c.mic);
+    const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    // Held from here on, each thing as it is got, so that whatever goes wrong on the way lets go of what there is.
+    const session: Session = (this.live = { microphone, events: NONE });
     void c.listMics();
-    const peer = new RTCPeerConnection();
-    const audio = new Audio();
+    const peer = (session.peer = new RTCPeerConnection());
+    const audio = (session.audio = new Audio());
     audio.autoplay = true;
-    const channel = peer.createDataChannel("oai-events");
-    const session: Session = (this.live = { peer, microphone, audio, events: channel });
+    const channel = (session.events = peer.createDataChannel("oai-events"));
     this.turns = [];
     c.setState("connecting"); // until the session answers
     peer.ontrack = (event) => {
@@ -343,7 +366,7 @@ export class Live implements Engine {
       audio.play().catch(() => c.error("音声を再生できません。ページをクリックしてからもう一度始めてください。"));
     };
     for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
-    channel.onmessage = ({ data }) => this.event(JSON.parse(data));
+    channel.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
     channel.onclose = () => this.live === session && this.drop();
 
     // The level meter, which the other engines get from their microphone worklet.

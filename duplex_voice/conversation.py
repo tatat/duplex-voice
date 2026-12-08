@@ -26,7 +26,6 @@ Server -> browser
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import random
 import re
@@ -112,6 +111,7 @@ class Draft:
     text: str = ""
     kind: str = "none"  # "none" | "backchannel" | "speech"
     dropped: bool = False
+    failed: Exception | None = None  # the words were not made out: there is nothing to answer
     writing: bool = False  # the reply's own words have begun to arrive
     asr_seconds: float = 0.0
     last_voice: float = 0.0
@@ -144,6 +144,7 @@ class Conversation:
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self.started = False
+        self.next_id = 0  # not begun again with a conversation: the page may still hold the last one's voice
         self._reset()
 
     def _reset(self) -> None:
@@ -157,7 +158,6 @@ class Conversation:
         self.pending: set[int] = set()  # ... those sent and not yet played to the end
         self.paused = False
         self.last_voice = time.monotonic()
-        self.next_id = 0
         self.nodded = False
         self.utterance = 0
         self.carry: np.ndarray | None = None  # the audio of a turn that turned out not to be over
@@ -202,29 +202,45 @@ class Conversation:
             await self._stop()
 
     async def _stop(self) -> None:
+        """The conversation's work is over before this returns: nothing of it is left to write to the page or to the recognizer."""
         self.started = False
+        working = list(self._tasks)
+        for task in working:
+            task.cancel()
+        if working:
+            await asyncio.wait(working)
         if self.recognizer is not None:
             await self.recognizer.close()
             self.recognizer = None
-        for task in list(self._tasks):
-            task.cancel()
-        if self.draft is not None:
-            self.draft.cancel()
+
+    async def _hush(self) -> None:
+        """The conversation is put aside while the page stays: what it still holds of the reply is not played."""
+        speaking = self.replying
+        await self._stop()
+        self.units, self.heard, self.pending, self.paused = {}, [], set(), False
+        if speaking:
+            await self._send(type="clear")
 
     async def _control(self, message: dict) -> None:
         kind = message.get("type")
         if kind == "start":
-            await self._stop()
+            await self._hush()
             self._reset()
+            try:
+                self.speaker = int(message.get("speaker", self.options.speaker))
+                self.clips = await self._clips(self.speaker)
+            except (TypeError, ValueError) as error:  # not a voice there is: nothing to stay for
+                await self._send(type="error", message=f"その声では始められません: {error}")
+                await self.ws.close()
+                return
             self.recognizer = self._recognizer()
-            self.speaker = int(message.get("speaker", self.options.speaker))
             self.backchannel = bool(message.get("backchannel", True))
             self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona)
-            self.clips = await self._clips(self.speaker)
             self.started = True
             await self._send(type="state", state="idle")
         elif kind == "stop":
-            await self._stop()
+            await self._hush()
+            await self._send(type="state", state="idle")
         elif kind == "played":
             unit = int(message["id"])
             if unit in self.units and unit not in self.heard:
@@ -302,7 +318,7 @@ class Conversation:
         if self.carry is not None:
             audio = np.concatenate([self.carry, audio])
         draft = Draft(audio)
-        draft.task = asyncio.create_task(self._write(draft))
+        draft.task = self._spawn(self._write(draft))
         return draft
 
     def _messages(self, text: str) -> list[dict[str, str]]:
@@ -422,8 +438,7 @@ class Conversation:
                 async def settle() -> None:
                     if not reacting.done():  # the answer is there first: it goes without the word
                         reacting.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await reacting
+                    await asyncio.wait([reacting])
                     draft.writing = True
 
                 reacting, count = asyncio.create_task(react()), 0
@@ -463,7 +478,9 @@ class Conversation:
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - shown to the user
-            draft.recognized.set()
+            if not draft.recognized.is_set():
+                draft.failed = error
+                draft.recognized.set()
             await draft.queue.put(error)
         finally:
             await draft.queue.put(None)
@@ -497,6 +514,13 @@ class Conversation:
             await draft.recognized.wait()
             if draft.dropped:
                 return
+            if draft.failed is not None:
+                print(f"  not heard: {type(draft.failed).__name__}: {draft.failed}", flush=True)
+                await self._resume()
+                await self._send(type="user", text="", final=True)
+                await self._send(type="error", message=f"{type(draft.failed).__name__}: {draft.failed}")
+                await self._send(type="state", state="idle")
+                return
             if draft.kind != "speech":
                 print(f"  not a turn ({draft.kind}): {draft.text}", flush=True)
                 await self._resume()
@@ -507,8 +531,7 @@ class Conversation:
             if previous is not None and not previous.done():
                 print(f"  reply cut short by: {draft.text}", flush=True)
                 previous.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await previous
+                await asyncio.wait([previous])  # its end is waited for; this one's own is not taken for it
             interrupted = bool(self.pending) or self.paused
             spoken = "".join(self.units[unit] for unit in self.heard)
             if spoken:
@@ -518,7 +541,7 @@ class Conversation:
                 await self._send(type="clear")
             self.history.append({"role": "user", "content": draft.text})
             if self.options.record_dir:
-                _record(self.options.record_dir, draft.audio, self.endpointer.sample_rate, draft.text)
+                self._spawn(self._keep(self.options.record_dir, draft))
             await self._send(type="user", text=draft.text, final=True)
             await self._send(type="assistant_start")
             await self._send(type="state", state="thinking")
@@ -568,10 +591,19 @@ class Conversation:
                     more, again = self.options.opener_more, len(pcm) / SAMPLE_RATE + self.options.opener_gap
                 else:
                     more = 0
+            # All of the reply has been sent, be it nothing: the page, which goes by this and not by its player
+            # having run dry (as it does between two phrases, or after a filler), is not left waiting.
+            await self._send(type="assistant_end")
         except ConnectionResetError:
             pass
         finally:
             draft.cancel()
+
+    async def _keep(self, directory: str, draft: Draft) -> None:
+        try:
+            await asyncio.to_thread(_record, directory, draft.audio, self.endpointer.sample_rate, draft.text)
+        except OSError as error:
+            print(f"  (not recorded: {error})", flush=True)
 
 
 def _record(directory: str, audio: np.ndarray, rate: int, text: str) -> None:

@@ -132,16 +132,24 @@ cd deploy/terraform
 terraform init
 terraform apply -target=aws_ecr_repository.app -target=aws_ecr_repository.voicevox   # 1. イメージの置き場所
 ../push.sh v1 && ../push-voicevox.sh                                                 # 2. イメージを作って上げる
-terraform apply -var image_tag=v1                                                    # 3. ロール、Lambda、Runtime、Cognito
+aws transcribe create-vocabulary --vocabulary-name duplex-voice-names --language-code ja-JP --phrases ずんだもん   # 3. 会議モードで呼ぶ名前の語彙
+terraform apply -var image_tag=v1                                                    # 4. ロール、Lambda、Runtime、Cognito
 POOL=$(terraform output -raw user_pool_id)
 aws cognito-idp admin-create-user --user-pool-id "$POOL" --username NAME --message-action SUPPRESS
-aws cognito-idp admin-set-user-password --user-pool-id "$POOL" --username NAME --password 'PASSWORD' --permanent   # 4. 使う人
-cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d build/page 8795                        # 5. ページ
+read -rs PASSWORD   # 打ったものは画面にもシェルの履歴にも残らない
+aws cognito-idp admin-set-user-password --user-pool-id "$POOL" --username NAME --password "$PASSWORD" --permanent   # 5. 使う人
+cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d build/page 8795                         # 6. ページ
 ```
 
-http://127.0.0.1:8795 を開き、4 のユーザーでログインする。同じアドレス（`?room=…` 付き）を開いた人は同じ会話に入る。消すときは `terraform destroy`。
+- イメージのタグは毎回新しくする（`v2`、`v3`…）。同じタグに上げ直しても Terraform には変更に見えず、Runtime は前のイメージのまま動く。`push.sh` も `terraform apply` もタグの既定値を持たない。
+- VOICEVOX のイメージは `push-voicevox.sh` のあと `terraform apply` をもう一度流すと、作り直した分に入れ替わる（タグではなく中身のダイジェストで指している）。
+- 3 の語彙は、既定のフラグ（`app_args`）が `--transcribe-vocabulary duplex-voice-names` を渡すために要る。無いと Transcribe が始まらず、会議モードで名前を呼んでも起きない。使わないなら `-var app_args=…` でそのフラグを外す。
+
+http://127.0.0.1:8795 を開き、5 のユーザーでログインする。同じアドレス（`?room=…` 付き）を開いた人は同じ会話に入る。消すときは `terraform destroy`。
 
 スクリプトから試すとき（ログインなし、IAM 認証の Runtime）：
+
+手元で VOICEVOX（`http://127.0.0.1:50021`）を動かしておく。スクリプトが話す声をそれで作る。
 
 ```bash
 .venv/bin/python scripts/room_client.py --runtime "$(cd deploy/terraform && terraform output -raw runtime_arn)" --aws-profile "$AWS_PROFILE" SCRIPT.json
@@ -152,7 +160,8 @@ http://127.0.0.1:8795 を開き、4 のユーザーでログインする。同�
 - Runtime は 2 vCPU で、同じコンテナに VOICEVOX を入れると合成に声の長さと同じかそれ以上かかる（`deploy/Dockerfile` はその形）。
 - Lambda（6 vCPU）では 4 スレッドが一番速く、1 文節 1〜2.5 秒。少しずつ受け取ると最初の音は 0.4〜0.7 秒で出る。
 - しばらく使わないと、最初の一言だけ数秒遅れる（Lambda と Runtime の起こし直し）。
-- Transcribe のカスタム語彙（`--transcribe-vocabulary`）は Terraform の外で作る。
+- Transcribe のカスタム語彙（`--transcribe-vocabulary`）は Terraform の外で作る（上の手順 3）。
+- `deploy/Dockerfile`（VOICEVOX 入り）は上の測定のための形で、この Terraform からは使わない。Terraform はいつも `DUPLEX_TTS_URL` に Lambda を入れるので、コンテナの中のエンジンは起動されず、`voicevox_args` も効かない。
 
 Claude を Bedrock でなく Anthropic の API で呼ぶとき（AWS のアカウントが新しいモデルを呼べないとき）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から自分が誰かを示す短命のトークンをもらい、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。変数は `deploy/terraform/terraform.tfvars`（git には入らない）に書いておけば、以後の `terraform apply` で付け忘れない（外すと Bedrock に戻る）。
 

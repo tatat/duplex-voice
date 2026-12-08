@@ -18,8 +18,11 @@ SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
 
 
 def room_session(room: str) -> str:
-    """The Runtime session of a room: the same for everyone in it, and 33 characters at least (as the page makes it)."""
-    return f"duplex-voice-room-{room}".ljust(33, "-")
+    """The Runtime session of a room: the same for everyone in it, and 33 characters at least (as the page makes it).
+
+    The name's length goes before it, so that the filling at the end is not taken for part of a name: "demo" and
+    "demo-" are two sessions."""
+    return f"duplex-voice-room-{len(room)}-{room}".ljust(33, "-")
 
 
 def signed(arn: str, region: str, profile: str | None, session: str) -> tuple[str, dict]:

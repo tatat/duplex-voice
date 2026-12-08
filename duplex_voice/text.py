@@ -10,6 +10,8 @@ _BREAK = re.compile(r"[、。！？!?,.…\n]+")
 _SENTENCE_END = re.compile(r"[。！？!?\n]")
 _SPOKEN = re.compile(r"[^\w\s、。！？!?,.ー〜…・「」『』%％]|[*_#`]")
 _ASIDE = re.compile(r"[（(][^（()）]*[)）]")  # stage directions: "（少し間を置いて）"
+_ASIDE_OPEN = re.compile(r"[（(]")
+_ASIDE_LONGEST = 60  # an opened one is waited for this far; beyond, it is taken for text
 _LABEL = re.compile(r"^\s*[^\s、。！？!?,.:：]{1,12}[:：]\s*")
 
 
@@ -31,18 +33,25 @@ async def phrases(deltas: AsyncIterator[str]) -> AsyncIterator[str]:
             if len(buffer) < 16 and not _BREAK.search(buffer):
                 continue
             buffer, head = _LABEL.sub("", buffer), False
+        # An aside goes before the text is cut, or the punctuation inside it would cut it open and leave it to be spoken.
+        buffer = _ASIDE.sub("", buffer)
+        opened = _ASIDE_OPEN.search(buffer)  # one still being written: the text is cut up to it
+        aside = opened.start() if opened and len(buffer) - opened.start() <= _ASIDE_LONGEST else None
         while True:
+            reach = len(buffer) if aside is None else aside
             pattern = _BREAK if first else _SENTENCE_END
-            cut = next((m for m in pattern.finditer(buffer) if m.end() >= 2), None)
-            # Wait for the text after the punctuation: "。" may still grow into "。。。".
-            if cut is None or cut.end() == len(buffer):
+            cut = next((m for m in pattern.finditer(buffer, 0, reach) if m.end() >= 2), None)
+            if cut is None:
                 break
             end = cut.end()
-            while end < len(buffer) and _BREAK.match(buffer[end]):
+            while end < reach and _BREAK.match(buffer[end]):
                 end += 1
-            if end == len(buffer):
+            # Wait for the text after the punctuation: "。" may still grow into "。。。".
+            if end == reach and aside is None:
                 break
             unit, buffer = clean(buffer[:end]), buffer[end:]
+            if aside is not None:
+                aside -= end
             if re.search(r"\w", unit):
                 first = False
                 yield unit

@@ -13,25 +13,39 @@ import time
 
 import aiohttp
 
+from .tts import Voicevox
+
 PHRASES = ("曇り時々雨で、最高気温十四度", "最低気温十二度の予報なのだ", "傘を持っていくのがいいのだ！")
 ENGINE = "/opt/voicevox_engine/run"
 
 
-async def _read(url: str, speaker: int) -> list[dict]:
+_one = asyncio.Lock()  # another engine is started on one port: one at a time
+
+
+async def _read(engine: Voicevox, speaker: int) -> list[dict]:
+    """The phrases read by ``engine``, asked as the conversation asks it (signed, where it is behind a Lambda URL);
+    a refusal at either step is raised, not timed."""
     timings = []
-    async with aiohttp.ClientSession() as http:
-        for text in PHRASES:
-            began = time.monotonic()
-            async with http.post(f"{url}/audio_query", params={"text": text, "speaker": speaker}) as response:
-                query = await response.json()
-            asked = time.monotonic()
-            async with http.post(f"{url}/synthesis", params={"speaker": speaker}, json=query) as response:
-                wav = await response.read()
-            timings.append({"query": round(asked - began, 2), "synthesis": round(time.monotonic() - asked, 2), "seconds_of_voice": round(len(wav) / 48000, 2)})
+    for text in PHRASES:
+        began = time.monotonic()
+        query = await engine.call("POST", "/audio_query", {"text": text, "speaker": speaker})
+        asked = time.monotonic()
+        wav = await engine.call("POST", "/synthesis", {"speaker": speaker}, query)
+        timings.append({"query": round(asked - began, 2), "synthesis": round(time.monotonic() - asked, 2), "seconds_of_voice": round(len(wav) / 48000, 2)})
     return timings
 
 
-async def run(asked: dict, url: str) -> dict:
+async def run(asked: dict, tts: Voicevox | None) -> dict:
+    """ValueError: what was asked cannot be measured here."""
+    try:
+        speaker = int(asked.get("speaker", 3))
+        threads = None if asked.get("threads") is None else int(asked["threads"])
+    except (TypeError, ValueError):
+        raise ValueError("speaker and threads are numbers") from None
+    if threads is not None and not 1 <= threads <= (os.cpu_count() or 1):
+        raise ValueError(f"threads is between 1 and {os.cpu_count() or 1}, the processors here")
+    if threads is None and tts is None:
+        raise ValueError("no VOICEVOX is read with here: ask with threads, to start one")
     found: dict = {
         "cpu_count": os.cpu_count(),
         "usable": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
@@ -44,12 +58,18 @@ async def run(asked: dict, url: str) -> dict:
             found["cpu"] = sorted({line.split(":")[1].strip() for line in cpu if line.startswith(("model name", "CPU part", "BogoMIPS"))})
     except OSError:
         pass
-    threads = asked.get("threads")
     if threads is None:
-        found["timings"] = await _read(url, int(asked.get("speaker", 3)))
+        assert tts is not None
+        found["timings"] = await _read(tts, speaker)
         return found
-    port = 50031
-    engine = await asyncio.create_subprocess_exec(
+    async with _one:
+        found["threads"], found["timings"] = threads, await _another(threads, speaker)
+    return found
+
+
+async def _another(threads: int, speaker: int, port: int = 50031) -> list[dict]:
+    """The phrases read by an engine started for it, with ``threads`` to work with."""
+    process = await asyncio.create_subprocess_exec(
         "gosu",
         "user",
         ENGINE,
@@ -58,22 +78,26 @@ async def run(asked: dict, url: str) -> dict:
         "--port",
         str(port),
         "--cpu_num_threads",
-        str(int(threads)),
+        str(threads),
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
+    engine = Voicevox(f"http://127.0.0.1:{port}")
     try:
-        other = f"http://127.0.0.1:{port}"
-        async with aiohttp.ClientSession() as http:
-            for _ in range(240):
-                try:
-                    async with http.get(f"{other}/version"):
-                        break
-                except aiohttp.ClientError:
-                    await asyncio.sleep(0.5)
-        await _read(other, int(asked.get("speaker", 3)))  # the first reading loads the voice
-        found["threads"], found["timings"] = int(threads), await _read(other, int(asked.get("speaker", 3)))
+        for _ in range(240):
+            if process.returncode is not None:  # it is this one that is to answer, not another on the port
+                raise RuntimeError(f"the engine ended as it started ({process.returncode})")
+            try:
+                await engine.version()
+                break
+            except (aiohttp.ClientError, TimeoutError):
+                await asyncio.sleep(0.5)
+        else:
+            raise RuntimeError("the engine did not start")
+        await _read(engine, speaker)  # the first reading loads the voice
+        return await _read(engine, speaker)
     finally:
-        engine.terminate()
-        await engine.wait()
-    return found
+        await engine.close()
+        if process.returncode is None:
+            process.terminate()
+        await process.wait()

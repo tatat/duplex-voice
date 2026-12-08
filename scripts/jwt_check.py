@@ -27,14 +27,15 @@ def protocols(token: str) -> list[str]:
     return [f"base64UrlBearerAuthorization.{encoded}", "base64UrlBearerAuthorization"]
 
 
-async def attempt(name: str, url: str, offered: list[str]) -> None:
-    began = time.monotonic()
+async def attempt(name: str, url: str, offered: list[str]) -> bool:
+    """Whether a conversation began."""
+    began, let_in = time.monotonic(), False
     async with aiohttp.ClientSession() as http:
         try:
             ws = await http.ws_connect(URL(url, encoded=True), protocols=offered, max_msg_size=0)
         except aiohttp.WSServerHandshakeError as error:
             print(f"{name:>8}: refused ({error.status}) in {time.monotonic() - began:.2f} s")
-            return
+            return False
         # A browser drops a connection whose answer names no protocol it offered.
         chosen = ws.protocol
         print(
@@ -42,21 +43,29 @@ async def attempt(name: str, url: str, offered: list[str]) -> None:
             f"{'none' if not chosen else 'the bare name' if chosen == 'base64UrlBearerAuthorization' else 'the one with the token'}"
         )
         await ws.send_json({"type": "start", "voice": "3", "name": "jwt"})
-        async for message in ws:
-            if message.type == aiohttp.WSMsgType.TEXT:
-                event = json.loads(message.data)
-                if event.get("type") in ("session.started", "error"):
-                    print(
-                        f"{name:>8}: {event['type']} in {time.monotonic() - began:.2f} s"
-                        f"{' ' + json.dumps(event.get('error'), ensure_ascii=False) if event['type'] == 'error' else ''}"
-                    )
-                    break
-            elif message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                print(f"{name:>8}: closed before the conversation began ({ws.close_code})")
-                break
-        await ws.send_json({"type": "session.close"})
-        await asyncio.sleep(1)
-        await ws.close()
+        try:
+            async with asyncio.timeout(120):  # a Runtime may have to start first; beyond that it is not coming
+                async for message in ws:
+                    if message.type == aiohttp.WSMsgType.TEXT:
+                        event = json.loads(message.data)
+                        if event.get("type") in ("session.started", "error"):
+                            let_in = event["type"] == "session.started"
+                            print(
+                                f"{name:>8}: {event['type']} in {time.monotonic() - began:.2f} s"
+                                f"{' ' + json.dumps(event.get('error'), ensure_ascii=False) if event['type'] == 'error' else ''}"
+                            )
+                            break
+                    elif message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+                if not let_in and ws.closed:
+                    print(f"{name:>8}: closed before the conversation began ({ws.close_code})")
+        except TimeoutError:
+            print(f"{name:>8}: nothing in {time.monotonic() - began:.0f} s")
+        if not ws.closed:
+            await ws.send_json({"type": "session.close"})
+            await asyncio.sleep(1)
+            await ws.close()
+    return let_in
 
 
 async def main() -> None:
@@ -70,9 +79,14 @@ async def main() -> None:
     url = f"wss://bedrock-agentcore.{args.region}.amazonaws.com/runtimes/{quote(args.arn, safe='')}/ws?X-Amzn-Bedrock-AgentCore-Runtime-Session-Id={session}"
     head, payload, signature = token.split(".")
     spoiled = f"{head}.{payload}.{signature[:-4]}{'AAAA' if signature[-4:] != 'AAAA' else 'BBBB'}"
-    await attempt("token", url, protocols(token))
-    await attempt("none", url, [])
-    await attempt("spoiled", url, protocols(spoiled))
+    # The token is let in, and nothing else is: anything other than that is this script's failure.
+    wrong = [
+        name
+        for name, offered, expected in (("token", protocols(token), True), ("none", [], False), ("spoiled", protocols(spoiled), False))
+        if await attempt(name, url, offered) != expected
+    ]
+    if wrong:
+        raise SystemExit(f"not as it should be: {', '.join(wrong)}")
 
 
 if __name__ == "__main__":

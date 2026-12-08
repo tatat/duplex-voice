@@ -31,11 +31,15 @@ class Stretch:
 
     def feed(self, pcm: bytes) -> bytes:
         """More of the voice (16-bit PCM) in, as much of the faster voice as is settled out."""
-        self.buffer = np.concatenate([self.buffer, np.frombuffer(pcm, dtype=np.int16).astype(np.float32)])
+        return _pcm(self._lay(np.frombuffer(pcm, dtype=np.int16).astype(np.float32)))
+
+    def _lay(self, samples: np.ndarray, end: int | None = None) -> np.ndarray:
+        """``samples`` taken in, and the windows there is enough of the voice for laid: none from ``end`` on, if given."""
+        self.buffer = np.concatenate([self.buffer, samples])
         out = []
         while True:
             place = self.count * self.in_hop
-            if place + self.seek + self.n > self.base + len(self.buffer):
+            if place + self.seek + self.n > self.base + len(self.buffer) or (end is not None and place >= end):
                 break
             if self.last < 0:
                 start = place
@@ -53,13 +57,16 @@ class Stretch:
             if keep > self.base:
                 self.buffer = self.buffer[keep - self.base :]
                 self.base = keep
-        return _pcm(np.concatenate(out)) if out else b""
+        return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
 
     def flush(self) -> bytes:
-        """The end of an utterance: what was held back, and a clean slate."""
-        tail = self.tail if self.count else np.zeros(0, dtype=np.float32)
+        """The end of an utterance: the rest of it, which waited for more to follow, and a clean slate."""
+        end, before = self.base + len(self.buffer), self.count
+        # Quiet stands in for what would have followed, so the last windows can be laid too.
+        rest = np.concatenate([self._lay(np.zeros(self.seek + self.n, dtype=np.float32), end), self.tail])
+        whole = -(-end * self.out_hop // self.in_hop)  # how long the utterance is, made faster
         self.reset()
-        return _pcm(tail)
+        return _pcm(rest[: max(0, whole - before * self.out_hop)])
 
 
 def _pcm(samples: np.ndarray) -> bytes:

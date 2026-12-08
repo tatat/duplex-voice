@@ -9,7 +9,7 @@ dependencies = [
     "anthropic>=2.0",
     "aws-sdk-bedrock-runtime[awscrt]>=0.13.1",
     "boto3>=1.44.19",
-    "mlx-whisper>=0.4; sys_platform == 'darwin'",  # the local recognizer: Apple silicon only
+    "mlx-whisper>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",  # the local recognizer: Apple silicon only
     "numpy",
     "scipy",
     "soundfile",

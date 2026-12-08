@@ -10,6 +10,7 @@ import asyncio
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -84,9 +85,15 @@ async def _start(app: web.Application) -> None:
                         await app["tts"].synthesize("あ", 3 if args.speaker is None else args.speaker)
                         app["ready"].set()
                         return
-                    except Exception:  # noqa: BLE001 - not yet
+                    except Exception as error:  # noqa: BLE001 - not yet
+                        # Why not, each time the reason is another: refused (a signature, a wrong address) reads
+                        # unlike not there yet, and neither is to be found out by waiting.
+                        why = f"{type(error).__name__}: {error}"
+                        if why != app.get("voiceless"):
+                            app["voiceless"] = why
+                            print(f"  (VOICEVOX not ready at {args.tts_url}: {why})", flush=True)
                         await asyncio.sleep(0.5)
-                print(f"VOICEVOX does not answer at {args.tts_url}", flush=True)
+                print(f"VOICEVOX does not answer at {args.tts_url}: {app.get('voiceless')}", flush=True)
 
             if args.runtime:
                 app["engine_wait"] = asyncio.ensure_future(engine())
@@ -120,9 +127,9 @@ async def _start(app: web.Application) -> None:
         except Exception:  # noqa: BLE001 - not running
             if not args.engine:
                 raise SystemExit(f"VOICEVOX does not answer at {args.tts_url}: start it, or pass --engine PATH") from None
-            host, port = args.tts_url.rsplit("//", 1)[1].split(":")
+            where = urlsplit(args.tts_url)
             app["engine"] = subprocess.Popen(  # noqa: ASYNC220 - started, not waited for
-                [args.engine, "--host", host, "--port", port],
+                [args.engine, "--host", str(where.hostname), "--port", str(where.port)],
                 cwd=Path(args.engine).parent,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -157,9 +164,19 @@ async def _stop(app: web.Application) -> None:
 
 
 async def _clips(app: web.Application, speaker: int):
-    if speaker not in app["clips"]:
-        app["clips"][speaker] = await make_clips(app["tts"], speaker)
-    return app["clips"][speaker]
+    if "voices" not in app:
+        app["voices"] = {voice["id"] for voice in await app["tts"].speakers()}
+    if speaker not in app["voices"]:  # a page names the voice: nothing is made, or kept, for one there is not
+        raise ValueError(f"no such voice: {speaker}")
+    made = app["clips"].get(speaker)
+    if made is None:  # made once, for every conversation that asks while they are being made too
+        made = app["clips"][speaker] = asyncio.ensure_future(make_clips(app["tts"], speaker))
+    try:
+        return await asyncio.shield(made)  # one conversation going away does not take them from the others
+    except Exception:
+        if app["clips"].get(speaker) is made:
+            del app["clips"][speaker]  # not made: the next to ask tries again
+        raise
 
 
 async def _index(request: web.Request) -> web.FileResponse:
@@ -225,23 +242,39 @@ async def _ping(request: web.Request) -> web.Response:
     return web.json_response({"status": "HealthyBusy" if request.app["talking"] else "Healthy", "time_of_last_update": int(time.time())})
 
 
+async def _voiced(app: web.Application) -> None:
+    """VOICEVOX answers, where it reads what is said: waited for as a container starts, and said, with the reason, if it does not come."""
+    if "tts" not in app:
+        return
+    try:
+        await asyncio.wait_for(app["ready"].wait(), 120)
+    except TimeoutError:
+        raise web.HTTPServiceUnavailable(text=f"VOICEVOX is not answering: {app.get('voiceless', 'no reason known yet')}") from None
+
+
 async def _invocations(request: web.Request) -> web.Response:
     """AgentCore Runtime's one HTTP door: what a page would otherwise ask with a GET."""
-    asked = await request.json() if request.can_read_body else {}
+    try:
+        asked = await request.json() if request.can_read_body else {}
+    except ValueError:
+        asked = None
+    if not isinstance(asked, dict):
+        return web.json_response({"error": "a JSON object is asked for"}, status=400)
     if asked.get("op") == "speakers":
-        if "tts" in request.app:
-            await asyncio.wait_for(request.app["ready"].wait(), 120)
+        await _voiced(request.app)
         return await _speakers(request, asked.get("room"))
     if asked.get("op") == "probe":
-        return web.json_response(await probe.run(asked, request.app["args"].tts_url))
+        try:
+            return web.json_response(await probe.run(asked, request.app.get("tts")))
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
     return web.json_response({"error": f"unknown op: {asked.get('op')!r}"}, status=400)
 
 
 async def _runtime_socket(request: web.Request) -> web.WebSocketResponse:
     request.app["talking"] += 1
     try:
-        if "tts" in request.app:
-            await asyncio.wait_for(request.app["ready"].wait(), 120)
+        await _voiced(request.app)
         return await nova.socket(request)
     finally:
         request.app["talking"] -= 1
@@ -410,8 +443,26 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
     args = parser.parse_args(argv)
 
+    if args.live and args.sonic:
+        parser.error("--live or --sonic: one of them listens and speaks")
     if args.sonic_gate and not args.sonic_transcribe:
         parser.error("--sonic-gate needs --sonic-transcribe: the names are heard by Transcribe")
+    if (args.sonic_transcribe or args.sonic_voice != "nova") and not args.sonic:
+        parser.error("--sonic-transcribe and --sonic-voice need --sonic")
+    if (args.claude_deep or args.claude_fast) and args.claude != "bedrock":
+        parser.error("--claude-deep and --claude-fast need --claude bedrock")
+    if args.speed is not None and not 0.5 <= args.speed <= 2.0:  # which also refuses what is not a number
+        parser.error("--speed is between 0.5 and 2")
+    if args.engine:
+        if args.live or args.sonic or args.tts != "voicevox":
+            parser.error("--engine is for the first pipeline with --tts voicevox: elsewhere the engine is not started from here")
+        try:
+            where = urlsplit(args.tts_url)
+            placed = bool(where.hostname and where.port)
+        except ValueError:
+            placed = False
+        if not placed:
+            parser.error("--engine needs a host and a port in --tts-url, to start the engine there")
     if args.runtime:
         if not args.sonic:
             parser.error("--runtime needs --sonic")
@@ -465,9 +516,13 @@ def application(args: argparse.Namespace) -> web.Application:
     app.on_response_prepare.append(fresh)
     app.on_startup.append(_start)
     app.on_cleanup.append(_stop)
-    app.add_routes(live.routes() + nova.routes())
-    if args.runtime:
-        app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations), web.get("/ws", _runtime_socket)])
+    # Only the engine chosen has its doors: the others' would ask Claude, or open a session, for whoever knocked.
+    if args.sonic:
+        app.add_routes(nova.routes())
+        if args.runtime:
+            app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations), web.get("/ws", _runtime_socket)])
+    elif args.live:
+        app.add_routes(live.routes())
     else:
         app.add_routes([web.get("/ws", _socket)])
     app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])

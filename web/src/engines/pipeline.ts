@@ -27,7 +27,7 @@ export class Pipeline implements Engine {
 
   async start(): Promise<void> {
     const { c } = this;
-    const microphone = (this.microphone = await openMicrophone(c.mic));
+    const microphone = (this.microphone = await openMicrophone(c.mic, c.micGone));
     if (this.dropped) return this.release();
     void c.listMics();
     const sound = (this.sound = await openSound(microphone));
@@ -45,8 +45,22 @@ export class Pipeline implements Engine {
         if (this.ws?.readyState === 1) this.ws.send(pcm);
       });
     };
-    ws.onmessage = ({ data }) => (typeof data === "string" ? this.onJSON(JSON.parse(data)) : this.onAudio(data));
-    ws.onclose = () => this.drop();
+    ws.onmessage = ({ data }) => {
+      try {
+        if (typeof data === "string") this.onJSON(JSON.parse(data));
+        else this.onAudio(data);
+      } catch (error) {
+        // What cannot be read leaves the conversation in no state to go on from.
+        c.error(`サーバーからのメッセージを読めません: ${error}`);
+        this.drop();
+      }
+    };
+    let opened = false;
+    ws.addEventListener("open", () => (opened = true));
+    ws.onclose = () => {
+      if (!opened && !this.dropped) c.error("サーバーに接続できませんでした。");
+      this.drop();
+    };
     this.serverState = "idle";
     this.show();
   }
@@ -68,6 +82,10 @@ export class Pipeline implements Engine {
     } else if (message.type === "assistant_start") {
       this.assistant = null;
       this.lastTiming = null;
+    } else if (message.type === "assistant_end") {
+      // The server says when a reply is all there. The player having nothing left does not: it runs dry between
+      // two phrases, after a filler, and when it is cleared for the next reply.
+      if (this.serverState === "thinking") this.serverState = "idle";
     } else if (message.type === "timing") {
       this.lastTiming = message;
       c.setTiming(`待ち ${message.wait.toFixed(1)} 秒（認識 ${message.asr.toFixed(1)} 秒）`);
@@ -99,7 +117,6 @@ export class Pipeline implements Engine {
     const { c } = this;
     if (event.type === "idle") {
       this.playing = false;
-      if (this.serverState === "thinking") this.serverState = "idle";
     } else {
       const unit = this.units.get(event.id);
       if (!unit) return;

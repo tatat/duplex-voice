@@ -12,9 +12,20 @@ export interface Runtime {
   client: string;
 }
 
-export const directReady: Promise<Runtime | null> = fetch("runtime.json", { cache: "no-store" })
-  .then((response) => (response.ok ? (response.json() as Promise<Runtime>) : null))
-  .catch(() => null);
+// Not there (this app's own server has none): null. There and not readable is a failure, told as one: taken for
+// "not there", a page put out on its own would go on to ask a server it does not have.
+export const directReady: Promise<Runtime | null> = fetch("runtime.json", { cache: "no-store" }).then(async (response) => {
+  if (response.status === 404) return null;
+  try {
+    if (!response.ok) throw new Error(String(response.status));
+    const config: Runtime = await response.json();
+    if (!config.region || !config.runtime || !config.client) throw new Error("region, runtime, client");
+    return config;
+  } catch (error) {
+    throw new Error(`runtime.json を読めません（${error instanceof Error ? error.message : error}）`);
+  }
+});
+directReady.catch(() => {}); // whoever awaits it is told; it is not also an unhandled rejection
 
 /** Asks the person to sign in: `submit` resolves once they have, and throws what Cognito said when they could not. */
 export type SignIn = (submit: (user: string, password: string) => Promise<void>) => void;
@@ -27,8 +38,9 @@ export function onSignIn(ask: SignIn): void {
 }
 
 // The room's Runtime session: the same for everyone in it, and 33 characters at least (as remote.py makes it).
+// The name's length goes before it, so that the filling at the end is not taken for part of a name.
 function session(room: string): string {
-  return `duplex-voice-room-${room}`.padEnd(33, "-");
+  return `duplex-voice-room-${room.length}-${room}`.padEnd(33, "-");
 }
 
 interface Authentication {
