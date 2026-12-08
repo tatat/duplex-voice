@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 
 from duplex_voice import character, live, probe, remote, server
 
@@ -186,6 +187,30 @@ def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
         director.said([{"role": "assistant", "text": "third"}])  # the room's last words, as it closes
         await asyncio.sleep(0)
         assert asked == ["first"] and ended == ["first"] and not told and not director.busy
+def asked(method: str, path: str, **headers: str) -> web.Request:
+    return make_mocked_request(method, path, headers={"Host": "127.0.0.1:8787", **headers})
+
+
+def test_only_this_servers_own_page_may_open_its_sockets_and_post_to_it():
+    async def scenario():
+        async def handler(request):
+            return web.Response(text="let in")
+
+        async def let_in(request: web.Request) -> bool:
+            try:
+                return (await server._same_origin(request, handler)).text == "let in"
+            except web.HTTPForbidden:
+                return False
+
+        socket = {"Upgrade": "websocket", "Connection": "Upgrade"}
+        assert await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:8787", **socket))  # its own page
+        assert await let_in(asked("GET", "/ws", **socket))  # a script: no browser, no Origin
+        assert not await let_in(asked("GET", "/ws", Origin="https://elsewhere.example", **socket))
+        assert not await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
+        assert not await let_in(asked("GET", "/ws", Origin="null", **socket))  # a page from a file, or boxed in
+        assert not await let_in(asked("POST", "/api/live/delegate", Origin="https://elsewhere.example"))
+        assert await let_in(asked("POST", "/api/live/delegate", Origin="http://127.0.0.1:8787"))
+        assert await let_in(asked("GET", "/assets/index.js", Origin="https://elsewhere.example"))  # reading the page is nothing
 
     asyncio.run(scenario())
 
@@ -222,3 +247,12 @@ def test_opus_is_asked_no_further_for_a_page_that_has_left(monkeypatch, parts):
                 await closed.wait()
 
     asyncio.run(scenario())
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("")
+    monkeypatch.setattr(server, "WEB", tmp_path)
+
+    async def middlewares(*argv: str) -> int:
+        return len(server.application(server.arguments(list(argv))).middlewares)
+
+    assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares("--sonic", "--runtime")) + 1

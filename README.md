@@ -143,7 +143,7 @@ cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d buil
 
 - イメージのタグは毎回新しくする（`v2`、`v3`…）。同じタグに上げ直しても Terraform には変更に見えず、Runtime は前のイメージのまま動く。`push.sh` も `terraform apply` もタグの既定値を持たない。
 - VOICEVOX のイメージは `push-voicevox.sh` のあと `terraform apply` をもう一度流すと、作り直した分に入れ替わる（タグではなく中身のダイジェストで指している）。
-- 3 の語彙は、既定のフラグ（`app_args`）が `--transcribe-vocabulary duplex-voice-names` を渡すために要る。無いと Transcribe が始まらず、会議モードで名前を呼んでも起きない。使わないなら `-var app_args=…` でそのフラグを外す。
+- 3 の語彙は、既定のフラグ（`app_args`）が `--transcribe-vocabulary duplex-voice-names` を渡すために要る。無いと Transcribe が始まらず（ページには「Transcribe が切れた」と出て、つなぎ直しを繰り返す）、会議モードで名前を呼んでも起きない。使わないなら `-var app_args=…` でそのフラグを外す。
 
 http://127.0.0.1:8795 を開き、5 のユーザーでログインする。同じアドレス（`?room=…` 付き）を開いた人は同じ会話に入る。消すときは `terraform destroy`。
 
