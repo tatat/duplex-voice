@@ -118,6 +118,8 @@ class Draft:
     recognized: asyncio.Event = field(default_factory=asyncio.Event)
     committed: asyncio.Event = field(default_factory=asyncio.Event)
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)  # (text, pcm, model), then None
+    messages: list[dict[str, str]] | None = None  # the conversation its answer is written to, once that is begun
+    spoken: str = ""  # what of the reply before it had been heard by then
 
     def cancel(self) -> None:
         if self.task is not None:
@@ -384,32 +386,39 @@ class Conversation:
     async def _write(self, draft: Draft) -> None:
         options = self.options
         try:
-            result = await self.recognizer.recognize(draft.audio)
-            draft.text, draft.asr_seconds = result["text"], result["seconds"]
-            if not re.search(r"\w", draft.text) or any(noise in draft.text for noise in NOISE):
-                draft.kind = "none"
-            elif self.replying and BACKCHANNEL.match(draft.text):
-                draft.kind = "backchannel"
-            else:
-                draft.kind = "speech"
-            state = turn_state(draft.text) if draft.kind == "speech" else "closed"
-            if self.draft is draft and not draft.committed.is_set():
-                self.endpointer.commit_ms = {"closed": options.closed_ms, "open": options.open_ms}.get(state, options.commit_ms)
-            draft.recognized.set()
-            if draft.kind != "speech":
-                return
-            await self._send(type="user", text=draft.text, final=False)
-            if (
-                state == "open"
-                and self.backchannel
-                and not self.nodded
-                and not self.replying
-                and not draft.committed.is_set()
-                and len(draft.audio) > 1.5 * self.endpointer.sample_rate
-            ):
-                self.nodded = True  # "go on": once per utterance
-                await self._send_clip("nod")
-            messages = self._messages(draft.text)
+            if not draft.recognized.is_set():  # (set already: recognized before, and written again, see _again)
+                result = await self.recognizer.recognize(draft.audio)
+                draft.text, draft.asr_seconds = result["text"], result["seconds"]
+                if not re.search(r"\w", draft.text) or any(noise in draft.text for noise in NOISE):
+                    draft.kind = "none"
+                elif self.replying and BACKCHANNEL.match(draft.text):
+                    draft.kind = "backchannel"
+                else:
+                    draft.kind = "speech"
+                state = turn_state(draft.text) if draft.kind == "speech" else "closed"
+                if self.draft is draft and not draft.committed.is_set():
+                    self.endpointer.commit_ms = {"closed": options.closed_ms, "open": options.open_ms}.get(state, options.commit_ms)
+                if draft.kind == "speech":
+                    # The conversation its answer is written to, and what of the reply before it the person had heard
+                    # by now (see _deliver). Taken before anyone is told the words are made out: the turn's own words
+                    # are put into the history then, and would be in it twice.
+                    draft.spoken, draft.messages = "".join(self.units[unit] for unit in self.heard), self._messages(draft.text)
+                draft.recognized.set()
+                if draft.kind != "speech":
+                    return
+                await self._send(type="user", text=draft.text, final=False)
+                if (
+                    state == "open"
+                    and self.backchannel
+                    and not self.nodded
+                    and not self.replying
+                    and not draft.committed.is_set()
+                    and len(draft.audio) > 1.5 * self.endpointer.sample_rate
+                ):
+                    self.nodded = True  # "go on": once per utterance
+                    await self._send_clip("nod")
+            assert draft.messages is not None
+            messages = draft.messages
             handoff: list[bool] = []
             said: list[str] = []
             begun, echoed = "", False
@@ -504,6 +513,21 @@ class Conversation:
                 await ready()
             await draft.queue.put((text, pcm, model))
 
+    async def _again(self, stale: Draft) -> Draft:
+        """A draft in the place of ``stale``, with the same words, its answer written to the conversation as it stands now."""
+        print(f"  (more of the last reply was heard than its answer knew of: written again) {stale.text}", flush=True)
+        stale.cancel()
+        if stale.task is not None:
+            await asyncio.wait([stale.task])
+        draft = Draft(stale.audio, text=stale.text, kind=stale.kind, asr_seconds=stale.asr_seconds, last_voice=stale.last_voice)
+        draft.recognized.set()
+        draft.committed.set()
+        draft.messages = self._messages(draft.text)
+        if self.committed is stale:
+            self.committed = draft
+        draft.task = self._spawn(self._write(draft))
+        return draft
+
     async def _send_clip(self, kind: str) -> None:
         text, pcm = random.choice(self.clips[kind])
         await self._send_audio(text, pcm, aside=True)
@@ -538,6 +562,10 @@ class Conversation:
             if spoken:
                 self.history.append({"role": "assistant", "content": spoken})
             self.units, self.heard, self.pending, self.paused = {}, [], set(), False
+            if draft.messages is not None and draft.spoken != spoken:
+                # The answer was begun while the reply before it was still being played, and more of that was heard
+                # in the end than the model was told: the person may be speaking of just that. Written again.
+                draft = await self._again(draft)
             if interrupted:
                 await self._send(type="clear")
             self.history.append({"role": "user", "content": draft.text})

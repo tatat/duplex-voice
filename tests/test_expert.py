@@ -157,3 +157,22 @@ def test_what_was_written_before_a_search_is_not_joined_to_the_answer(opus, sear
 def test_stopped_with_nothing_written_the_voice_still_has_a_word(opus):
     opus(Reply([], stop="max_tokens"))
     assert parts() == ["うまく答えをまとめられなかった。"]
+
+
+def test_what_it_says_before_searching_is_not_said_as_the_answers_beginning(opus, monkeypatch):
+    async def search(query: str) -> str:
+        return "結果: 晴れ"
+
+    monkeypatch.setattr(websearch, "enabled", lambda: True)
+    monkeypatch.setattr(websearch, "search", search)
+    call = SimpleNamespace(type="tool_use", id="t1", input={"query": "東京 天気"})
+    opus(Reply(["調べてみるね。"], stop="tool_use", content=[call]), Reply(["今日は晴れ。", "傘はいらない。"]))
+    assert parts() == ["今日は晴れ。", "傘はいらない。"]
+
+
+def test_able_to_search_and_not_searching_its_first_sentence_still_comes_alone(opus, monkeypatch):
+    monkeypatch.setattr(websearch, "enabled", lambda: True)
+    opus(Reply(["3776メートルです。", "日本でいちばん高い。"]))
+    assert parts() == ["3776メートルです。", "日本でいちばん高い。"]
+    opus(Reply(["3776メートルです。"]))
+    assert parts() == ["3776メートルです。"]
