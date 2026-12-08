@@ -9,9 +9,11 @@
 
 **動く。** 下の「進め方」の 3〜6 を入れて、手元のサーバーで 1 人、2 人、会議モードを試し、AWS（Runtime と中継）でも 2 人で試した（「試したこと」）。
 
-## いまの作り
+## 部屋を作る前の作り
 
-- 会話はすべて `nova._socket` の中にある（[nova/](../duplex_voice/nova/)、当時は `nova.py`）。WebSocket 1 本につき、Sonic のストリーム、Transcribe、履歴と要約、会議モードの状態がそれぞれ作られる。どれも `_socket` の中の変数で、接続どうしで混ざらない。
+この節は、部屋を作る前（会話が WebSocket ごとだったころ）の作り。いまの作りは下の「作ったもの」：会話は部屋に 1 つで、[nova/session.py](../duplex_voice/nova/session.py) の `Session`。ページの WebSocket は [nova/handler.py](../duplex_voice/nova/handler.py) が部屋に入れ、参加者（`Participant`）ごとに Transcribe と時計を持つ。
+
+- 会話はすべて `nova._socket` の中にあった（当時は `nova.py`）。WebSocket 1 本につき、Sonic のストリーム、Transcribe、履歴と要約、会議モードの状態がそれぞれ作られる。どれも `_socket` の中の変数で、接続どうしで混ざらない。
 - 接続どうしで共有しているのは、使い回して困らないものだけ：待つ間の一言の音声（声ごとに 1 回作る）、Claude と Web 検索のクライアント、TTS のクライアント。
 - 順番待ちのロックはない。手元でもタブを 2 つ開けば 2 つの会話が並んで進む。
 - 中継（`--remote`）は、全員の会話で 1 つのセッション ID を使う（[remote.py](../duplex_voice/remote.py)）。つまり全員が 1 つのコンテナ（2 vCPU）に入る。
@@ -118,7 +120,7 @@ Sonic に入る音声は 1 本。全員の音を混ぜると、重なったと�
 
 ## 作ったもの
 
-- `nova._socket` は、ページを部屋に入れるだけになった。会話は部屋に 1 つの `_conversation` で、参加者（`Participant`）ごとに WebSocket、Transcribe、録音を持つ。
+- `nova._socket`（いまの `nova.handler.socket`）は、ページを部屋に入れるだけになった。会話は部屋に 1 つの `_conversation`（いまの `Session`）で、参加者（`Participant`）ごとに WebSocket、Transcribe、録音を持つ。
 - 部屋は、ページのアドレスの `?room=` で決まる（なければページが作ってアドレスに足す）。同じアドレスを開いた人は同じ会話に入る。
 - 発言権：会議モードでは名前を呼んだ人に渡る。会議モードでなければ、1 人のときはその人に、何人かいるときは誰も持っていないときに声を出した人に渡り、`RELEASE`（1.5 秒）黙ると離れる。
 - 何人かになったら、履歴、Opus と Haiku に渡す記録、新しいストリームに渡す履歴に「名前：」を付ける。Sonic には誰が話しているかわからないので、名前で呼びかけないように言う。

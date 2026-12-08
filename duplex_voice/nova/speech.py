@@ -71,13 +71,17 @@ async def record(args, voice: str) -> None:
 async def say(args, voice: str, phrase: str) -> bytes:
     """One short session in which the model is asked, in writing, to say ``phrase`` and nothing else."""
     link = await wire.open(args.aws_region, args.aws_profile)
-    await link.send(
-        {"sessionStart": {"inferenceConfiguration": {"maxTokens": 200, "topP": 0.9, "temperature": 0.3}}},
-        {"promptStart": {"promptName": wire.PROMPT, "textOutputConfiguration": wire.PLAIN, "audioOutputConfiguration": {**wire.AUDIO, "voiceId": voice}}},
-        *wire.text("system", "SYSTEM", "相手が書いた言葉を、そのまま、くだけた明るい調子で声に出す。ほかのことは言わない。"),
-        wire.microphone(),
-        *wire.text("line", "USER", phrase, interactive=True),
-    )
+    try:
+        await link.send(
+            {"sessionStart": {"inferenceConfiguration": {"maxTokens": 200, "topP": 0.9, "temperature": 0.3}}},
+            {"promptStart": {"promptName": wire.PROMPT, "textOutputConfiguration": wire.PLAIN, "audioOutputConfiguration": {**wire.AUDIO, "voiceId": voice}}},
+            *wire.text("system", "SYSTEM", "相手が書いた言葉を、そのまま、くだけた明るい調子で声に出す。ほかのことは言わない。"),
+            wire.microphone(),
+            *wire.text("line", "USER", phrase, interactive=True),
+        )
+    except BaseException:
+        await link.close()
+        raise
 
     async def quiet() -> None:  # the model answers only while a microphone is being heard
         while True:
