@@ -7,8 +7,9 @@ export interface MicFrame {
   peak: number;
 }
 
-/** What the player says of what it was given to play: a unit begun or done, or nothing left. */
-export type PlayerEvent = { type: "started" | "done"; id: number } | { type: "idle" };
+/** What the player says of what it was given to play: a unit begun or done, or nothing left (`last`: the unit it
+ *  was last given when it said so, so that one told late is not taken to be about what was given since). */
+export type PlayerEvent = { type: "started" | "done"; id: number } | { type: "idle"; last: number | null };
 
 export type PlayerOrder = { type: "push"; id: number; samples: Float32Array } | { type: "pause" | "resume" | "clear" };
 
@@ -39,6 +40,7 @@ export interface Sound {
 export async function openSound(microphone: MediaStream): Promise<Sound> {
   const context = new AudioContext({ sampleRate: 24000 });
   try {
+    await running(context);
     await context.audioWorklet.addModule("worklets.js");
     const mic = new AudioWorkletNode(context, "mic", { numberOfInputs: 1, numberOfOutputs: 0 });
     context.createMediaStreamSource(microphone).connect(mic);
@@ -54,6 +56,22 @@ export async function openSound(microphone: MediaStream): Promise<Sound> {
     void context.close(); // nobody else holds it yet
     throw error;
   }
+}
+
+// A context made after the microphone was waited for is, to some browsers (Safari), not made by the person's own
+// hand, and is left suspended: the socket would be open and nothing heard or played. It is started, and said if it
+// cannot be; and started again when the browser stops it (the page put away and brought back).
+async function running(context: AudioContext): Promise<void> {
+  if (context.sampleRate !== 24000) throw new Error(`このブラウザーでは音声を 24 kHz で扱えません（${context.sampleRate} Hz）。`);
+  if (context.state !== "running") {
+    await Promise.race([context.resume(), new Promise((resolve) => setTimeout(resolve, 3000))]);
+  }
+  if (context.state !== "running") {
+    throw new Error("音声を始められません。ページをクリックしてから、もう一度始めてください。");
+  }
+  context.onstatechange = () => {
+    if (context.state !== "running" && context.state !== "closed") void context.resume().catch(() => {});
+  };
 }
 
 /** 16-bit samples as the player takes them, and how loud the loudest is. */

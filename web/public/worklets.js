@@ -37,8 +37,10 @@ class Player extends AudioWorkletProcessor {
     this.tailAt = 0;
     this.paused = false;
     this.gain = 1;
+    this.last = null; // the unit last given
     this.port.onmessage = ({ data }) => {
       if (data.type === "push") {
+        this.last = data.id;
         this.queue.push({ id: data.id, samples: data.samples, at: 0 });
       } else if (data.type === "pause") {
         this.paused = true;
@@ -55,7 +57,7 @@ class Player extends AudioWorkletProcessor {
         this.queue = [];
         this.paused = false;
         this.gain = 1;
-        this.port.postMessage({ type: "idle" });
+        this.port.postMessage({ type: "idle", last: this.last });
       }
     };
   }
@@ -78,7 +80,7 @@ class Player extends AudioWorkletProcessor {
         if (head.at >= head.samples.length) {
           this.queue.shift();
           this.port.postMessage({ type: "done", id: head.id });
-          if (!this.queue.length) this.port.postMessage({ type: "idle" });
+          if (!this.queue.length) this.port.postMessage({ type: "idle", last: this.last });
         }
       }
       out[i] = x;
