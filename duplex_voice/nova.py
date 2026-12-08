@@ -70,6 +70,45 @@ _INSTRUCTIONS = """{persona}
 - 話すのは相手に向けた言葉だけ。JSON、かっこ、記号の並びは決して口にしない。
 - 裏の係の答えが届いたら、言い足さずに、自分の口調で短く伝える。"""
 
+_WATCH = """あなたは、音声会話の見張り役です。assistant は、知識、計算、調べもの、考える必要のある質問には自分で答えず、裏の係に聞く決まりです。聞いたときは、その発言に「［裏の係に聞いた: …］」と付いています。
+
+「最後のやりとり」に、裏の係に聞くべきなのに聞かれていないことがあるかを判定して、report を呼んでください。「その前」は、話の流れを知るためだけに読みます。その前の質問が答えられていなくても、取り上げません。次のどちらかのときだけ、question を書きます。
+1. assistant の最後の発言が「裏の係に聞いている」「調べている」「聞いてみる」「待ってほしい」のように、裏の係の答えを待っているように言っているのに、いま裏の係に聞いている最中の質問がない（下に「なし」とある）。待っている答えは来ないので、前に同じことを聞いて答えを伝えてあっても、これに当たる。question には、user がいま知りたがっていることを、もう一度調べる頼みとして書く（「…を、もう一度調べて」）。
+2. user の最後の発言が、知識や調べものの質問や頼みなのに、assistant の最後の発言がそれに答えておらず、裏の係にも聞いていない。assistant がその前の別の質問の答えだけを伝えたとき（付いている「裏の係に聞いた」が、user の最後の質問とは別のこと）や、聞き流したとき。
+
+question は、user が最後の発言で知りたがっていることを、前の流れから言葉を補って、user が assistant に頼む短い一文として書きます（「…を教えて」）。
+それ以外は question を空にします。雑談、相づち、感想。すでに伝えた答えへの催促に「もう伝えた」と返した。assistant が自分で答えた。いま裏の係に聞いている最中。迷ったら空にします。"""
+_REPORT = {
+    "name": "report",
+    "description": "裏の係に聞くべきなのに聞かれていない質問を知らせる。なければ question を空にする。",
+    "input_schema": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
+}
+
+
+async def unasked(turns: list[dict]) -> str:
+    """What the voice should have asked the expert in its last exchange and did not, by the fast model; empty for nothing.
+
+    ``turns``: the last few, {role, text, asked?}, asked being what the expert was asked for an assistant's turn.
+    """
+    def line(turn: dict) -> str:
+        asked = "".join(f"［裏の係に聞いた: {one['question']}］" for one in turn.get("asked") or [])
+        return f"{turn['role']}: {turn['text']}{asked}"
+
+    last = max((index for index, turn in enumerate(turns) if turn["role"] == "user"), default=0)
+    before, after = "\n".join(line(turn) for turn in turns[:last]), "\n".join(line(turn) for turn in turns[last:])
+    response = await llm.client().messages.create(
+        model=llm.FAST,
+        max_tokens=200,
+        system=_WATCH,
+        messages=[{"role": "user", "content": (f"その前:\n{before}\n\n" if before else "") + f"最後のやりとり:\n{after}\n\nいま裏の係に聞いている最中の質問: なし"}],
+        tools=[_REPORT],
+        tool_choice={"type": "tool", "name": "report"},
+        thinking={"type": "disabled"},
+    )
+    call = next((block for block in response.content if block.type == "tool_use"), None)
+    return str(call.input.get("question") or "").strip() if call else ""
+
+
 _DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
 _AUDIO = {"mediaType": "audio/lpcm", "sampleRateHertz": 24000, "sampleSizeBits": 16, "channelCount": 1, "audioType": "SPEECH", "encoding": "base64"}
 
@@ -679,6 +718,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         beforehand, is played instead, and the model's side of things stays as it is.
         """
         state["asking"] += 1
+        state["asks"] += 1
         await avatar.asking(True)
         try:
             try:
@@ -721,6 +761,63 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
             state["asking"] -= 1
             if not state["asking"]:
                 await avatar.asking(False)
+
+    watching = {"busy": False, "again": False, "turn": 0, "wrote": ""}
+
+    async def oversee() -> None:
+        """Haiku reads what the voice has just said, and what it should have asked the expert and did not is asked of it again.
+
+        The voice now and then says it is asking and calls nothing, or lets a question go by that came just as
+        an answer did. Its instructions forbid both, and it does both. So the question is put to it once more, in
+        writing, as the user's: it then asks the expert in the usual way, and the answer comes back as any other.
+        Once for a turn of the user's: if that does not make it ask, nothing will.
+        """
+        if watching["busy"]:
+            watching["again"] = True  # what has been said meanwhile is read next
+            return
+        watching["busy"] = True
+        try:
+            while True:
+                watching["again"] = False
+                link, asks = current, state["asks"]
+                last = next((turn for turn in reversed(turns) if turn["role"] == "user"), None)
+                if last and last["id"] != watching["turn"] and not state["asking"] and gate["open"] and not link.fresh:
+                    began = time.monotonic()
+                    recent = [{"role": t["role"], "text": spoken(t), **({"asked": t["asked"]} if t.get("asked") else {})}
+                              for t in turns[-6:] if t["text"].strip()]
+                    try:
+                        question = await unasked(recent)
+                    except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
+                        print(f"  (not watched: {error})", flush=True)
+                        question = ""
+                    # Written to while it speaks, the voice takes itself to be cut in on, and what it was saying is dropped.
+                    patience = time.monotonic() + 20
+                    while question and time.monotonic() < patience and (not lines.empty() or time.monotonic() < state["until"] + 0.3):
+                        await asyncio.sleep(0.1)
+                    still = next((turn for turn in reversed(turns) if turn["role"] == "user"), None)
+                    if (question and link is current and asks == state["asks"] and not state["asking"] and still is last
+                            and not state["hearing"] and gate["open"]):
+                        watching["turn"], watching["wrote"] = last["id"], question
+                        print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
+                        tell(f"Haiku: 裏の係に聞いていなかったので、聞き直させた: {question}")
+                        name = "again-" + uuid.uuid4().hex[:8]
+                        await link.send(
+                            {"contentStart": {"promptName": prompt, "contentName": name, "type": "TEXT", "interactive": True, "role": "USER",
+                                              "textInputConfiguration": plain}},
+                            {"textInput": {"promptName": prompt, "contentName": name, "content": question}},
+                            {"contentEnd": {"promptName": prompt, "contentName": name}},
+                        )
+                if not watching["again"]:
+                    break
+        finally:
+            watching["busy"] = False
+
+    overseeing: set[asyncio.Future] = set()  # kept: a task nobody holds may be thrown away before it is done
+
+    def watch_said() -> None:
+        task = asyncio.ensure_future(oversee())
+        overseeing.add(task)
+        task.add_done_callback(lambda done: (overseeing.discard(done), done.cancelled() or done.exception()))  # the conversation may end first
 
     async def up() -> None:
         """What the pages send, in the order it arrives: who comes and goes, their microphones, what they ask for.
@@ -871,6 +968,8 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 text = body.get("content", "")
                 if '"interrupted"' in text:
                     await stopped()
+                elif role == "USER" and watching["wrote"] and _plain(text) == _plain(watching["wrote"]):
+                    watching["wrote"] = ""  # what was written to it (oversee), not what anyone said
                 elif role == "USER":
                     if over and time.monotonic() < state["until"] and len(_plain(text)) > 5:
                         await hush()  # words, though not loud enough to have been taken for an interruption
@@ -891,6 +990,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                         said.setdefault("asked", []).append(state["opus"])
                     if director:
                         director.said(turns)
+                    watch_said()
                     await avatar.said(text)
                     gate["answered"] = True
                     state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
