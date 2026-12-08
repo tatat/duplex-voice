@@ -13,7 +13,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import live, llm, nova, probe, websearch
+from . import live, llm, nova, probe, voice, websearch
 from .asr import DEFAULT_MODEL, Transcriber
 from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
@@ -189,7 +189,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
                 "speakers": [{"id": voice, "name": name} for voice, name in nova.VOICES],
                 "default": nova.VOICES[0][0],
                 "engine": "nova-sonic",
-                "persona": request.app["args"].persona or live.PERSONA,
+                "persona": request.app["args"].persona or voice.PERSONA,
                 "gate": _gate(request.app["args"]),
                 "room": now,
             }
@@ -200,7 +200,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
                 "speakers": [{"id": voice, "name": name} for voice, name in live.VOICES],
                 "default": live.VOICES[0][0],
                 "engine": "gpt-live",
-                "persona": request.app["args"].persona or live.PERSONA,
+                "persona": request.app["args"].persona or voice.PERSONA,
             }
         )
     return web.json_response(
@@ -381,7 +381,7 @@ def main() -> None:
     parser.add_argument("--web-search", action="store_true", help="with --live or --sonic: opus may search the web (Amazon Bedrock AgentCore, at --aws-region)")
     parser.add_argument(
         "--pace",
-        choices=tuple(live.PACES),
+        choices=tuple(voice.PACES),
         default="normal",
         help="with --live or --sonic: how fast the voice is asked to speak (there is no dial; the model is told)",
     )
