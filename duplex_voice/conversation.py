@@ -234,6 +234,7 @@ class Conversation:
                 await self.ws.close()
                 return
             self.recognizer = self._recognizer()
+            self.recognizer.on_lost = lambda why: self._spawn(self._send(type="error", message=f"聞き取りが切れました。つなぎ直しています（{why}）"))
             self.backchannel = bool(message.get("backchannel", True))
             self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona)
             self.started = True

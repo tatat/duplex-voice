@@ -372,6 +372,9 @@ class Session:
             # it hears cannot be corrected; but what is kept of the conversation can be Transcribe's.
             p.ears = TranscribeSession(self.args.aws_region, self.args.aws_profile, vocabulary=self.args.transcribe_vocabulary)
             p.ears.on_result = lambda start, end, text, partial: self.heard(p, start, end, text, partial)
+            whose = lambda: f"{p.name} の " if self.room.many else ""  # noqa: E731 - asked when it happens: the room may have filled since
+            p.ears.on_lost = lambda why: self.tell(f"{whose()}Transcribe が切れた。つなぎ直している（{why}）")
+            p.ears.on_back = lambda: self.tell(f"{whose()}Transcribe につなぎ直した")
         # What is told to everyone from here on waits for this page until it has been given the talk so far (as it
         # stands at this moment): otherwise a turn being said just now would reach it twice, as it is said and in the past.
         p.held = []
