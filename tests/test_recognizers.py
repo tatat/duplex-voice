@@ -189,3 +189,30 @@ def test_a_sender_that_fails_ends_the_stream(service):
         await ears.close()
 
     asyncio.run(scene())
+
+
+def test_a_final_result_that_comes_late_for_the_last_utterance_is_not_the_next_ones(service, monkeypatch):
+    async def scene() -> None:
+        monkeypatch.setattr(TranscribeSession, "PATIENCE", 0.05)
+        ears, results, _ = listening()
+        for _ in range(50):  # 3 s: a question, and the quiet after it
+            ears.feed(FRAME)
+        await until(lambda: service.streams and service.streams[0].taken == 50)
+        ears.begin()
+        service.streams[0].say(0.5, 2.5, "富士山の高さは", True)
+        await until(lambda: len(results) == 1)
+        assert (await ears.recognize(FRAME))["text"] == "富士山の高さは"  # answered for as it stood
+        for _ in range(5):  # 0.3 s later the next voice is noticed
+            ears.feed(FRAME)
+        ears.begin()
+        service.streams[0].say(0.5, 2.9, "富士山の高さは？", False)  # the first one's final result, only now
+        await until(lambda: len(results) == 2)
+        assert (await ears.partial(FRAME))["text"] == ""
+        service.streams[0].say(3.1, 3.3, "それと", True)
+        await until(lambda: len(results) == 3)
+        assert (await ears.partial(FRAME))["text"] == "それと"
+        ears.begin(keep=True)  # going on after a pause: nothing of it is let go
+        assert (await ears.partial(FRAME))["text"] == "それと"
+        await ears.close()
+
+    asyncio.run(scene())

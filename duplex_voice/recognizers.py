@@ -84,6 +84,7 @@ class TranscribeSession:
         self._partial: tuple[float, float, str] | None = None  # (start, end, text)
         self._changed = time.monotonic()
         self._since = 0.0  # where the utterance in progress began, in stream time
+        self._given = 0.0  # up to where the stream had been given when an utterance was last answered for
         self._task = asyncio.create_task(self._run())
 
     def feed(self, pcm: np.ndarray) -> None:
@@ -103,7 +104,9 @@ class TranscribeSession:
 
     def begin(self, keep: bool = False) -> None:
         if not keep:  # keep: what was said before the pause belongs to this utterance too
-            self._since = self._fed - 0.6  # the voice began before it was noticed
+            # The voice began before it was noticed; but not before the last utterance was answered for: a final
+            # result for that one, which may come only now and reaches into those 0.6 s, is not this one's.
+            self._since = max(self._fed - 0.6, self._given)
 
     def _text(self) -> tuple[str, float, bool]:
         """The utterance in progress, how far into the stream it reaches, whether all of it is final."""
@@ -122,6 +125,7 @@ class TranscribeSession:
             waited = time.monotonic() - began
             settled = final or time.monotonic() - self._changed >= self.SETTLE
             if (text and reach >= target and settled) or waited > self.PATIENCE:
+                self._given = self._fed
                 return {"text": text, "no_speech": 0.0, "seconds": waited}
             await asyncio.sleep(0.02)
 
