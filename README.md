@@ -179,6 +179,7 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
 uv run ruff check . && uv run ruff format .   # 書き方と整形（1 行 160 字まで）
 uv run mypy                                   # 型
 uv run pytest                                 # テスト
+(cd web && npm run check && npm test)         # ページの型とテスト（Vitest）
 ```
 
 パッケージの中の import は相対で書く（`from . import llm`、`from ..stretch import Stretch`）。`tests/test_imports.py` が見張っている。

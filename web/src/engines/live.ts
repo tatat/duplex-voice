@@ -45,7 +45,18 @@ interface Session {
   audio?: HTMLAudioElement;
   frame?: ReturnType<typeof setInterval>;
   stats?: ReturnType<typeof setInterval>;
+  /** What ends the session if something does not come in time: its beginning, or a lost connection's return. */
+  deadline?: ReturnType<typeof setTimeout>;
 }
+
+// A session over a socket answers once its server is ready, which on a container just started takes a while (it
+// waits up to two minutes for VOICEVOX itself): after this long there is no answer coming.
+const STARTED = 150_000;
+// A peer connection that has lost its way often finds it again (another network): this long is given for it.
+const RECONNECT = 8000;
+// More of the voice than this waiting to be played is not a reply but a player that stood still (the page put away):
+// it is dropped, not played minutes late.
+const MOST = 90;
 
 export class Live implements Engine {
   private live: Session | null = null;
@@ -304,7 +315,13 @@ export class Live implements Engine {
     // and when more than BEHIND has piled up, silence is skipped until it is caught up.
     const AHEAD = 0.25, BEHIND = 0.8;
     let id = 0, pushed = 0, since = 0, running = false, started = false;
-    sound.onPlayer((event) => { if (event.type === "idle") running = false; });
+    // (Said of an earlier unit, after more was given: the player is not idle, and no quiet is put before the next.)
+    sound.onPlayer((event) => { if (event.type === "idle" && event.last === id - 1) running = false; });
+    session.deadline = setTimeout(() => {
+      if (this.live !== session || started) return;
+      c.error("会話を始められませんでした（サーバーが答えません）。");
+      this.drop();
+    }, STARTED);
     socket.onopen = () => socket.send(JSON.stringify({
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
@@ -315,6 +332,7 @@ export class Live implements Engine {
         if (event.type === "session.started") {
           this.me = event.name ?? null;
           started = true;
+          clearTimeout(session.deadline);
           c.setState("idle");
         } else if (event.type === "clear") {
           running = false;
@@ -332,6 +350,11 @@ export class Live implements Engine {
       }
       const waiting = pushed / 24000 - (sound.context.currentTime - since);
       if (steady && waiting > BEHIND && peak < 0.003) return;
+      if (waiting > MOST) {
+        running = false;
+        sound.play({ type: "clear" });
+        return; // this piece with the rest: the next begins afresh
+      }
       pushed += samples.length;
       sound.play({ type: "push", id: id++, samples });
     });
@@ -368,6 +391,19 @@ export class Live implements Engine {
     for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
     channel.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
     channel.onclose = () => this.live === session && this.drop();
+    // The channel can stay open while nothing gets through any more (the network changed, or went): the connection
+    // itself says so.
+    peer.onconnectionstatechange = () => {
+      if (this.live !== session) return;
+      const lost = () => {
+        if (this.live !== session) return;
+        c.error("GPT-Live との接続が切れました。");
+        this.drop();
+      };
+      clearTimeout(session.deadline);
+      if (peer.connectionState === "failed") lost();
+      else if (peer.connectionState === "disconnected") session.deadline = setTimeout(lost, RECONNECT);
+    };
 
     // The level meter, which the other engines get from their microphone worklet.
     const meter = (session.meter = new AudioContext());
@@ -424,6 +460,7 @@ export class Live implements Engine {
     this.flush(this.turns.at(-1));
     clearInterval(ended.frame);
     clearInterval(ended.stats);
+    clearTimeout(ended.deadline);
     void ended.meter?.close();
     ended.microphone.getTracks().forEach((track) => track.stop());
     ended.events.onclose = null;
