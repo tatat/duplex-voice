@@ -159,3 +159,66 @@ def test_a_voice_that_does_not_come_is_said_with_the_reason(monkeypatch):
         await server._voiced(cast(Any, {"ready": asyncio.Event()}))  # no VOICEVOX to wait for: Nova Sonic's own voice
 
     asyncio.run(scenario())
+
+
+def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
+    async def scenario():
+        asked: list[str] = []
+        told: list[dict] = []
+        ended: list[str] = []
+
+        async def direct(turns):
+            asked.append(turns[-1]["text"])
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(turns[-1]["text"])
+
+        async def send(event):
+            told.append(event)
+
+        monkeypatch.setattr(character, "direct", direct)
+        director = character.Director(send)
+        director.said([{"role": "assistant", "text": "first"}])
+        director.said([{"role": "assistant", "text": "second"}])  # waiting behind the first
+        await asyncio.sleep(0)
+        await director.close()
+        director.said([{"role": "assistant", "text": "third"}])  # the room's last words, as it closes
+        await asyncio.sleep(0)
+        assert asked == ["first"] and ended == ["first"] and not told and not director.busy
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("parts", [0, 1])  # the page leaves before anything was written, or in the middle
+def test_opus_is_asked_no_further_for_a_page_that_has_left(monkeypatch, parts):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from duplex_voice import expert
+
+    async def scenario():
+        begun, closed = asyncio.Event(), asyncio.Event()
+
+        async def think(turns, question="", tell=None):
+            try:
+                begun.set()
+                for _ in range(parts):
+                    yield "はい。"
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(expert, "think", think)
+        monkeypatch.setattr(live, "GONE", 0.02)
+        app = web.Application()
+        app.add_routes(live.routes())
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/live/delegate", json={"turns": [{"role": "user", "text": "富士山の高さは？"}]})
+            if parts:
+                assert await response.content.readline() == '{"text": "はい。"}\n'.encode()
+            await begun.wait()
+            response.close()  # as a page does that ends its call: the request is given up
+            async with asyncio.timeout(2):
+                await closed.wait()
+
+    asyncio.run(scenario())
