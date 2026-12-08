@@ -162,6 +162,64 @@ def test_a_voice_that_does_not_come_is_said_with_the_reason(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_the_probe_is_open_only_where_it_was_asked_for():
+    class Asked:
+        can_read_body = True
+
+        def __init__(self, probe: bool) -> None:
+            self.app = {"args": server.arguments(["--sonic", "--runtime", *(["--probe"] if probe else [])])}
+
+        async def json(self) -> Any:
+            return {"op": "probe", "speaker": "x"}
+
+    async def scenario():
+        closed = await server._invocations(cast(Any, Asked(False)))
+        opened = await server._invocations(cast(Any, Asked(True)))
+        assert closed.status == 403 and opened.status == 400  # refused at the door; let in, and told what it asked wrongly
+
+    asyncio.run(scenario())
+
+
+def test_what_the_server_began_is_ended_with_it(monkeypatch):
+    async def scenario():
+        ended: list[str] = []
+
+        async def going(name: str) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(name)
+
+        class Engine:
+            def __init__(self) -> None:
+                self.asked, self.killed = 0, False
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                self.asked += 1
+
+            def wait(self, within=None):
+                if within is not None and not self.killed:
+                    raise server.subprocess.TimeoutExpired("voicevox", within)
+                return 0
+
+            def kill(self) -> None:
+                self.killed = True
+
+        engine = Engine()
+        app: dict = {"clips": {3: asyncio.ensure_future(going("clips"))}, "engine": engine}
+        for name in ("watchdog", "engine_wait", "warm"):
+            app[name] = asyncio.ensure_future(going(name))
+        await asyncio.sleep(0)
+        await server._stop(cast(Any, app))
+        assert sorted(ended) == ["clips", "engine_wait", "warm", "watchdog"]
+        assert engine.asked == 1 and engine.killed  # asked to end, and made to when it did not
+
+    asyncio.run(scenario())
+
+
 def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
     async def scenario():
         asked: list[str] = []
