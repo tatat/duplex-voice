@@ -337,6 +337,26 @@ class Session:
         """To the stream that is the conversation's now."""
         await self.current.send(*events)
 
+    def over_for(self, link: wire.Link, reason: Exception | None) -> None:
+        """``link`` has ended: said once, and only if it is still the conversation's, so that another is begun."""
+        if link is self.current and not link.gone and not self.ended[0].done():
+            link.gone = True
+            self.ended[0].set_result(reason)
+
+    async def feed(self, *events: dict) -> None:
+        """The microphone, to the stream that is the conversation's now.
+
+        A stream that has just ended takes no more, and a frame finds that out before the stream's own end is heard:
+        that is the stream's end, not the room's. The frames until another is begun are let go (the last second of
+        them is kept, and told to the new one if it comes in the middle of a sentence)."""
+        link = self.current
+        if link.gone:
+            return
+        try:
+            await link.send(*events)
+        except Exception as error:  # noqa: BLE001 - whatever it was, this stream is over
+            self.over_for(link, error)
+
     def mark(self, what: str) -> None:
         """When something first happens in the room: where a slow beginning goes."""
         if what not in self.marked:
@@ -679,7 +699,7 @@ class Session:
             p.tape.append((p.at(), data))
             if not self.gate["open"] or self.floor["p"] is not p:
                 if pacer and not self.gate["opening"] and not (self.gate["open"] and self.floor["p"]):
-                    await self.send(wire.SILENCE)  # nothing of the meeting
+                    await self.feed(wire.SILENCE)  # nothing of the meeting
                 return
         else:
             loud = is_loud(data)
@@ -687,11 +707,11 @@ class Session:
                 self.give(p)
                 for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough
                     self.recent.append(frame)
-                    await self.send(wire.audio(frame))
+                    await self.feed(wire.audio(frame))
             p.lately.append(data)
             if self.floor["p"] is not p:
                 if self.floor["p"] is None and pacer:
-                    await self.send(wire.SILENCE)
+                    await self.feed(wire.SILENCE)
                 return
             p.quiet = 0.0 if loud else p.quiet + len(data) / 48000
             if len(self.members) > 1 and p.quiet > RELEASE and not self.state["hearing"]:
@@ -707,7 +727,7 @@ class Session:
                 await self.hush()
         for frame in frames:
             self.recent.append(frame)
-            await self.send(wire.audio(frame))
+            await self.feed(wire.audio(frame))
             self.mark("the first frame to the model")
 
     async def regate(self, on: bool) -> None:
@@ -901,8 +921,7 @@ class Session:
             raise
         except Exception as error:  # noqa: BLE001
             reason = error
-        if link is self.current and not self.ended[0].done():
-            self.ended[0].set_result(reason)
+        self.over_for(link, reason)
 
     async def switch(self, calm: bool = False, spare: bool = False) -> bool:
         """Go on in a new stream that has been told the conversation so far; the old one is let go.
