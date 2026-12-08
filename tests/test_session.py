@@ -186,6 +186,8 @@ def test_what_the_model_writes_of_an_utterance_is_its_speakers_whoever_has_the_m
         await session.speech_began(link, {})  # and from B's first words on, the stream's utterance is B's
         await session.written(link, {"content": "続けましょう"})
         assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します"), ("B", "続けましょう")]
+
+
 class Ears:
     """Stands in for Amazon Transcribe listening to one page."""
 
