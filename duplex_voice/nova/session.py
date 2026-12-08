@@ -512,8 +512,9 @@ class Session:
                 phrase, pcm = random.choice([clip for clip in clips if clip[0] != self.state.get("held")] or clips)
                 self.state["held"] = phrase
                 self.note("assistant", phrase + " ")
-                print(f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [clip] {phrase}", flush=True)
-                await self.room.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": self.now()})
+                wait = self.now() - self.state["heard"]
+                print(f"  {wait / 1000:5.2f} s  [clip] {phrase}", flush=True)
+                await self.room.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": self.now(), "wait_ms": wait})
                 await self.play(pcm if self.tts else speech.paced(pcm, self.args.speed))
             found = await answer
             await asyncio.sleep(float(os.environ.get("DUPLEX_EXPERT_DELAY", "0")))  # for trying out a slow answer
@@ -800,7 +801,10 @@ class Session:
         if self.state["opus"]:
             self.state["opus"] = False
             await self.room.send_json({"type": "opus"})
-        await self.room.send_json({"type": "session.output_transcript.delta", "delta": text + " ", "start_ms": self.now()})
+        # The wait is told as it was measured here. The page cannot work it out from the transcripts' times: the model's
+        # hearing of an utterance may be written before it takes the utterance to be over, and then carries the time
+        # the one before ended.
+        await self.room.send_json({"type": "session.output_transcript.delta", "delta": text + " ", "start_ms": self.now(), "wait_ms": wait})
         if self.tts:
             self.state["speaking"] = True
             self.lines.put_nowait((self.state["cut"], text))

@@ -90,9 +90,11 @@ export class Live implements Engine {
       turn = { role, text: "", key: c.addTurn(role), start: event.start_ms, end: event.end_ms, id: event.turn };
       if (role === "assistant") {
         turn.models = this.voice;
-        // How long after the user's last word the voice began, by the transcripts' own clocks.
+        // How long after the user's last word the voice began: as the server measured it, or (GPT-Live, which the
+        // page hears directly) by the transcripts' own clocks.
         const heard = this.turns.findLast((t) => t.role === "user");
-        if (heard?.end != null && event.start_ms != null && event.start_ms > heard.end) turn.wait = (event.start_ms - heard.end) / 1000;
+        if (event.wait_ms != null) turn.wait = Math.max(event.wait_ms, 0) / 1000;
+        else if (heard?.end != null && event.start_ms != null && event.start_ms > heard.end) turn.wait = (event.start_ms - heard.end) / 1000;
         c.patchTurn(turn.key, { models: turn.models, wait: turn.wait });
       }
       this.turns.push(turn);

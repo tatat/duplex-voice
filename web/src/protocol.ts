@@ -48,6 +48,7 @@ export interface Transcript {
   delta?: string;
   start_ms?: number;
   end_ms?: number;
+  wait_ms?: number; // Nova Sonic's server: how long after the user's last word this began, as it measured it
   /** Nova Sonic: the turn's number in the room's transcript. */
   turn?: number;
   /** Who said it, with several in the room. */
