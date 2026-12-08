@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 
 from duplex_voice import character, live, probe, remote, server
 
@@ -159,3 +160,42 @@ def test_a_voice_that_does_not_come_is_said_with_the_reason(monkeypatch):
         await server._voiced(cast(Any, {"ready": asyncio.Event()}))  # no VOICEVOX to wait for: Nova Sonic's own voice
 
     asyncio.run(scenario())
+
+
+def asked(method: str, path: str, **headers: str) -> web.Request:
+    return make_mocked_request(method, path, headers={"Host": "127.0.0.1:8787", **headers})
+
+
+def test_only_this_servers_own_page_may_open_its_sockets_and_post_to_it():
+    async def scenario():
+        async def handler(request):
+            return web.Response(text="let in")
+
+        async def let_in(request: web.Request) -> bool:
+            try:
+                return (await server._same_origin(request, handler)).text == "let in"
+            except web.HTTPForbidden:
+                return False
+
+        socket = {"Upgrade": "websocket", "Connection": "Upgrade"}
+        assert await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:8787", **socket))  # its own page
+        assert await let_in(asked("GET", "/ws", **socket))  # a script: no browser, no Origin
+        assert not await let_in(asked("GET", "/ws", Origin="https://elsewhere.example", **socket))
+        assert not await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
+        assert not await let_in(asked("GET", "/ws", Origin="null", **socket))  # a page from a file, or boxed in
+        assert not await let_in(asked("POST", "/api/live/delegate", Origin="https://elsewhere.example"))
+        assert await let_in(asked("POST", "/api/live/delegate", Origin="http://127.0.0.1:8787"))
+        assert await let_in(asked("GET", "/assets/index.js", Origin="https://elsewhere.example"))  # reading the page is nothing
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("")
+    monkeypatch.setattr(server, "WEB", tmp_path)
+
+    async def middlewares(*argv: str) -> int:
+        return len(server.application(server.arguments(list(argv))).middlewares)
+
+    assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares("--sonic", "--runtime")) + 1

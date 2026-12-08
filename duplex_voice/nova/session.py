@@ -62,6 +62,8 @@ class Session:
         )
         gated = self.asked.get("gate") if isinstance(self.asked.get("gate"), bool) else self.args.sonic_gate_start == "on"
         self.names = list(self.callable_by) if gated else []  # empty: everything said is for the model
+        # The room's, not a page's: whoever comes in later is told how it is, whatever its own page had chosen.
+        self.room.gate = bool(self.names) if self.callable_by else None
 
         self.members = self.room.members
         self.people: dict[str, Participant] = {}  # everyone who has been in the room, by id: their turns are closed on their own clocks
@@ -337,6 +339,26 @@ class Session:
         """To the stream that is the conversation's now."""
         await self.current.send(*events)
 
+    def over_for(self, link: wire.Link, reason: Exception | None) -> None:
+        """``link`` has ended: said once, and only if it is still the conversation's, so that another is begun."""
+        if link is self.current and not link.gone and not self.ended[0].done():
+            link.gone = True
+            self.ended[0].set_result(reason)
+
+    async def feed(self, *events: dict) -> None:
+        """The microphone, to the stream that is the conversation's now.
+
+        A stream that has just ended takes no more, and a frame finds that out before the stream's own end is heard:
+        that is the stream's end, not the room's. The frames until another is begun are let go (the last second of
+        them is kept, and told to the new one if it comes in the middle of a sentence)."""
+        link = self.current
+        if link.gone:
+            return
+        try:
+            await link.send(*events)
+        except Exception as error:  # noqa: BLE001 - whatever it was, this stream is over
+            self.over_for(link, error)
+
     def mark(self, what: str) -> None:
         """When something first happens in the room: where a slow beginning goes."""
         if what not in self.marked:
@@ -369,7 +391,8 @@ class Session:
         ]
         print(f"room {self.room.key}: {p.name} came in ({len(self.members)} in the room)", flush=True)
         try:
-            await self.room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name}, to=[p])
+            started = {"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name, "gate": self.room.gate}
+            await self.room.send_json(started, to=[p])
             await self.room.send_json(self.avatar.state(), to=[p])  # where the creature is now, walking or not
             if len(self.people) > 1:
                 await self.room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
@@ -682,7 +705,7 @@ class Session:
             p.tape.append((p.at(), data))
             if not self.gate["open"] or self.floor["p"] is not p:
                 if pacer and not self.gate["opening"] and not (self.gate["open"] and self.floor["p"]):
-                    await self.send(wire.SILENCE)  # nothing of the meeting
+                    await self.feed(wire.SILENCE)  # nothing of the meeting
                 return
         else:
             loud = is_loud(data)
@@ -690,11 +713,11 @@ class Session:
                 self.give(p)
                 for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough
                     self.recent.append(frame)
-                    await self.send(wire.audio(frame))
+                    await self.feed(wire.audio(frame))
             p.lately.append(data)
             if self.floor["p"] is not p:
                 if self.floor["p"] is None and pacer:
-                    await self.send(wire.SILENCE)
+                    await self.feed(wire.SILENCE)
                 return
             p.quiet = 0.0 if loud else p.quiet + len(data) / 48000
             if len(self.members) > 1 and p.quiet > RELEASE and not self.state["hearing"]:
@@ -710,18 +733,21 @@ class Session:
                 await self.hush()
         for frame in frames:
             self.recent.append(frame)
-            await self.send(wire.audio(frame))
+            await self.feed(wire.audio(frame))
             self.mark("the first frame to the model")
 
     async def regate(self, on: bool) -> None:
         """A meeting from here on (the model answers only when named), or a conversation with one person again."""
-        if on == bool(self.names):
-            return
-        if on and not self.callable_by:
-            self.tell("会議モードにできない（サーバーに呼び名が設定されていない）")
+        if on == bool(self.names) or (on and not self.callable_by):
+            if on and not self.callable_by:
+                self.tell("会議モードにできない（サーバーに呼び名が設定されていない）")
+            # Nothing changes: the page that asked is told how it is, as are the others.
+            await self.room.send_json({"type": "room.gate", "on": bool(self.names)})
             return
         self.shut()
         self.names[:] = self.callable_by if on else []
+        self.room.gate = on
+        await self.room.send_json({"type": "room.gate", "on": on})  # to everyone: one page's switch is the room's
         self.gate["open"], self.gate["opening"] = not on, False
         for p in self.members:
             p.tape.clear()
@@ -904,8 +930,7 @@ class Session:
             raise
         except Exception as error:  # noqa: BLE001
             reason = error
-        if link is self.current and not self.ended[0].done():
-            self.ended[0].set_result(reason)
+        self.over_for(link, reason)
 
     async def switch(self, calm: bool = False, spare: bool = False) -> bool:
         """Go on in a new stream that has been told the conversation so far; the old one is let go.
