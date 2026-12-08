@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph Server["duplex_voice サーバー (aiohttp)"]
         WS["WebSocket"]
-        Nova["nova.py<br/>会話の制御・つなぎ直し<br/>会議モード・相づち・履歴"]
+        Nova["nova/<br/>会話の制御・つなぎ直し<br/>会議モード・相づち・履歴"]
         Asides["待つ間の一言<br/>(合成済み)"]
     end
 
@@ -173,7 +173,14 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
 
 ## ファイル
 
-- `duplex_voice/nova.py` Nova Sonic の会話：ツール、つなぎ直し、会議モード、相づち、履歴
+- `duplex_voice/nova/` Nova Sonic の会話
+  - `session.py` 会話そのもの（`Session`）：マイクを誰に聞かせるか、モデルから届くイベント、つなぎ直し、会議モード
+  - `handler.py` `rooms.py` ページの WebSocket を部屋に入れる。部屋と参加者
+  - `wire.py` Bedrock のストリーム（`Link`）と、送るイベントの形
+  - `transcript.py` `memory.py` 発言の記録と、古いほうの要約（Haiku）
+  - `speech.py` `asides.py` `watcher.py` 読み上げとつなぎの言葉、相づちの聞き分け、聞かれなかった質問の見張り
+  - `prompts.py` モデルに渡す文面
+- `tests/` 記録・要約・小さな部品のテスト（`uv run pytest`）
 - `duplex_voice/live.py` GPT-Live の中継と、裏で考える係（Opus）
 - `duplex_voice/tts.py` VOICEVOX（手元、または Lambda の URL）と Polly
 - `duplex_voice/recognizers.py` Whisper と Transcribe

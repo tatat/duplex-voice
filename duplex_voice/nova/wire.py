@@ -86,13 +86,15 @@ class Link:
     """A stream to the model, open.
 
     ``told``: the conversation it was told when it began; ``fresh``: it has been told one and the user has not spoken
-    since, so it has nothing to say yet.
+    since, so it has nothing to say yet; ``role`` and ``stage``: whose words it is sending now, and whether they are
+    about to be said or have been.
     """
 
     def __init__(self, stream, told: list[dict] | None = None) -> None:
         self.stream = stream
         self.told = told or []
         self.fresh = bool(told)
+        self.role, self.stage = "", ""
         self._lock = asyncio.Lock()  # events of one content block must not be interleaved with another's
 
     async def send(self, *events: dict) -> None:

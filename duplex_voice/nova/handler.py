@@ -10,7 +10,7 @@ import uuid
 from aiohttp import web
 
 from .rooms import ROOMS, Participant, Room, room_key
-from .session import conversation
+from .session import Session
 
 
 def signed_in(request: web.Request) -> str:
@@ -39,7 +39,7 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
     room = ROOMS.get(key)
     if room is None or room.task is None or room.task.done():
         room = ROOMS[key] = Room(key)
-        room.task = asyncio.ensure_future(conversation(room, asked, request.app["args"], request.app.get("tts")))
+        room.task = asyncio.ensure_future(Session(room, asked, request.app["args"], request.app.get("tts")).run())
     room.count += 1
     # Who signed in, where the page came with a token; else what the page calls itself.
     signed = signed_in(request)
