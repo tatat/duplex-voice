@@ -197,6 +197,10 @@ class Session:
             print(f"sonic session closed: {seconds} s  room {self.room.key}", flush=True)
             await self.room.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
             for p in list(self.members):
+                p.leave()
+            # Each is told so before its socket is closed; one that is not taking it is not waited for long.
+            await asyncio.gather(*(p.written(3) for p in list(self.members)))
+            for p in list(self.members):
                 if not p.ws.closed:
                     await p.ws.close()
 
@@ -407,6 +411,7 @@ class Session:
             if cut != self.state["cut"]:
                 return  # cut in on between two frames: the pages have dropped what they had, and get no more of it
             await self.room.send_bytes(pcm[at : at + FRAME])
+            await asyncio.sleep(0)  # the pages' writers, and whoever cuts in, between two frames
 
     async def hush(self) -> None:
         """Someone has cut in: what is waiting to be played, or to be read out, is dropped, on every page."""
@@ -658,7 +663,7 @@ class Session:
                     if self.members == [p]:
                         return  # the last one: the conversation is over
                     await self.room.send_json({"type": "session.closed", "usage": {"seconds": int(time.monotonic() - self.began)}}, to=[p])
-                    await p.ws.close()  # and its socket's end takes it out of the room
+                    p.leave()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":
                     self.spawn(self.regate(bool(event.get("on"))))
 

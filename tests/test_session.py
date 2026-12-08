@@ -1,6 +1,7 @@
 """The conversation between its streams: one put in another's place, an answer that could not be given, a voice cut in on."""
 
 import asyncio
+import json
 from typing import Any, cast
 
 import pytest
@@ -41,8 +42,11 @@ class Socket:
     def __init__(self):
         self.closed, self.got, self.on_bytes = False, [], None
 
-    async def send_json(self, data):
-        self.got.append(data)
+    async def send_str(self, data):
+        self.got.append(json.loads(data))
+
+    async def close(self):
+        self.closed = True
 
     async def send_bytes(self, data):
         self.got.append(data)
