@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import time
@@ -58,10 +59,11 @@ async def api_key() -> str:
 
 def _config(model: str, asked: dict, pace: str = "normal") -> dict:
     """The session a page asked for: who the voice is, and which voice."""
-    voice = asked.get("voice") if asked.get("voice") in dict(VOICES) else VOICES[0][0]
+    voice = next((known for known, _ in VOICES if known == asked.get("voice")), VOICES[0][0])
+    persona = asked.get("persona")
     return {
         "model": model,
-        "instructions": _INSTRUCTIONS.format(persona=(asked.get("persona") or "").strip() or PERSONA, pace=PACES[pace]) + character.BODY,
+        "instructions": _INSTRUCTIONS.format(persona=(persona.strip() if isinstance(persona, str) else "") or PERSONA, pace=PACES[pace]) + character.BODY,
         "audio": {"output": {"voice": voice}},
         "delegation": {"type": "client"},
     }
@@ -75,7 +77,13 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
     """
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
-    asked = await ws.receive_json()
+    try:
+        asked = await ws.receive_json()
+    except (TypeError, ValueError):  # not text, or not JSON
+        asked = None
+    if not isinstance(asked, dict):
+        await ws.send_json({"type": "error", "error": {"message": "最初のメッセージが読めません。"}})
+        return ws
     key = await api_key()
     if not key:
         await ws.send_json({"type": "error", "error": {"message": "OpenAI の API キーがサーバーに設定されていません。"}})
@@ -131,16 +139,44 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            for ended in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(ended, Exception) and not isinstance(ended, ConnectionError):  # not just one side gone
+                    print(f"live session broke: {type(ended).__name__}: {ended}", flush=True)
+                    if not ws.closed:
+                        with contextlib.suppress(ConnectionError):
+                            await ws.send_json({"type": "error", "error": {"message": f"GPT-Live との中継が切れました（{type(ended).__name__}）"}})
             await upstream.close()
     if not ws.closed:
         await ws.close()
     return ws
 
 
+async def _asked(request: web.Request) -> dict:
+    """What a page sent, which is to be a JSON object: refused before anything is done on it."""
+    try:
+        asked = await request.json()
+    except ValueError:
+        asked = None
+    if not isinstance(asked, dict):
+        raise web.HTTPBadRequest(text="a JSON object is asked for")
+    return asked
+
+
+def _turns(asked: dict) -> list[dict]:
+    """The conversation a page sent along: only what reads as turns of it."""
+    turns = asked.get("turns")
+    return [
+        {"role": turn["role"], "text": turn["text"]}
+        for turn in (turns if isinstance(turns, list) else [])
+        if isinstance(turn, dict) and turn.get("role") in ("user", "assistant") and isinstance(turn.get("text"), str)
+    ]
+
+
 async def _session(request: web.Request) -> web.Response:
     """Start a GPT-Live session from the page's SDP offer; answer with OpenAI's."""
-    body = await request.json()
+    body = await _asked(request)
+    if not isinstance(body.get("sdp"), str):
+        return web.json_response({"error": "SDP がありません。"}, status=400)
     key = await api_key()
     if not key:
         return web.json_response({"error": "OpenAI の API キーがサーバーに設定されていません。"}, status=503)
@@ -155,18 +191,22 @@ async def _session(request: web.Request) -> web.Response:
             timeout=aiohttp.ClientTimeout(total=30),
         ) as response,
     ):
-        result = await response.json(content_type=None)
-        if response.status >= 300:
-            message = (result.get("error") or {}).get("message") if isinstance(result, dict) else None
+        try:
+            result = await response.json(content_type=None)
+        except ValueError:  # a gateway's page, not the API's answer
+            result = None
+        if response.status >= 300 or not isinstance(result, dict):
+            failure = result.get("error") if isinstance(result, dict) else None
+            message = failure.get("message") if isinstance(failure, dict) else None
             print(f"live session failed: {response.status} {message}", flush=True)
             return web.json_response({"error": f"GPT-Live を始められません（{response.status}）: {message}"}, status=502)
-    print(f"live session {result['session']['id']}  {args.live_model}  {session['audio']['output']['voice']}  webrtc", flush=True)
+    print(f"live session {(result.get('session') or {}).get('id')}  {args.live_model}  {session['audio']['output']['voice']}  webrtc", flush=True)
     return web.json_response(result)
 
 
 async def _delegate(request: web.Request) -> web.StreamResponse:
     """What GPT-Live handed over, answered by Opus: one JSON line per part."""
-    turns = (await request.json()).get("turns") or []
+    turns = _turns(await _asked(request))
     response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
     await response.prepare(request)
     notes: list[str] = []
@@ -180,7 +220,7 @@ async def _delegate(request: web.Request) -> web.StreamResponse:
 
 async def _move(request: web.Request) -> web.Response:
     """What the creature in the page's room is to do on what GPT-Live said last (character.py): an event, or null."""
-    turns = (await request.json()).get("turns") or []
+    turns = _turns(await _asked(request))
     began = time.monotonic()
     moved = await character.direct(turns)
     if moved:
@@ -190,7 +230,7 @@ async def _move(request: web.Request) -> web.Response:
 
 async def _log(request: web.Request) -> web.Response:
     """A line from the page: who said what, and how long the reply took."""
-    print((await request.json()).get("line", ""), flush=True)
+    print(str((await _asked(request)).get("line", ""))[:2000], flush=True)
     return web.json_response({})
 
 

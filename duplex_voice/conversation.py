@@ -226,11 +226,15 @@ class Conversation:
         if kind == "start":
             await self._hush()
             self._reset()
+            try:
+                self.speaker = int(message.get("speaker", self.options.speaker))
+                self.clips = await self._clips(self.speaker)
+            except (TypeError, ValueError) as error:  # not a voice there is
+                await self._send(type="error", message=f"その声では始められません: {error}")
+                return
             self.recognizer = self._recognizer()
-            self.speaker = int(message.get("speaker", self.options.speaker))
             self.backchannel = bool(message.get("backchannel", True))
             self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona)
-            self.clips = await self._clips(self.speaker)
             self.started = True
             await self._send(type="state", state="idle")
         elif kind == "stop":

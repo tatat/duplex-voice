@@ -46,7 +46,7 @@ class Voicevox:
         SigV4Auth(credentials, "lambda", region).add_auth(request)
         return dict(request.headers)
 
-    async def _call(self, method: str, path: str, params: dict | None = None, body: bytes | None = None) -> bytes:
+    async def call(self, method: str, path: str, params: dict | None = None, body: bytes | None = None) -> bytes:
         url = f"{self.url}{path}" + ("?" + urlencode(params, quote_via=quote) if params else "")
         headers = {"Content-Type": "application/json"} if body is not None else {}
         if self.region:
@@ -57,11 +57,11 @@ class Voicevox:
             return await response.read()
 
     async def version(self) -> str:
-        return json.loads(await self._call("GET", "/version"))
+        return json.loads(await self.call("GET", "/version"))
 
     async def speakers(self) -> list[dict]:
         """``[{"id", "name"}]``: every style of every character."""
-        data = json.loads(await self._call("GET", "/speakers"))
+        data = json.loads(await self.call("GET", "/speakers"))
         return [
             {"id": style["id"], "name": f"{speaker['name']}（{style['name']}）"}
             for speaker in data
@@ -71,7 +71,7 @@ class Voicevox:
 
     async def _query(self, text: str, speaker: int) -> bytes:
         """How ``text`` is to be read, as the engine works it out and this app wants it said."""
-        query = json.loads(await self._call("POST", "/audio_query", {"text": text, "speaker": speaker}))
+        query = json.loads(await self.call("POST", "/audio_query", {"text": text, "speaker": speaker}))
         query.update(
             outputSamplingRate=SAMPLE_RATE,
             outputStereo=False,
@@ -85,7 +85,7 @@ class Voicevox:
         """float32 audio at 24 kHz."""
         import soundfile as sf
 
-        wav = await self._call("POST", "/synthesis", {"speaker": speaker}, await self._query(text, speaker))
+        wav = await self.call("POST", "/synthesis", {"speaker": speaker}, await self._query(text, speaker))
         audio, rate = sf.read(io.BytesIO(wav), dtype="float32", always_2d=True)
         if rate != SAMPLE_RATE:
             raise RuntimeError(f"VOICEVOX answered at {rate} Hz")

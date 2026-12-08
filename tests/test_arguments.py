@@ -1,5 +1,7 @@
 """The command line: what it is by default, and what is refused because it cannot be had together."""
 
+import asyncio
+
 import pytest
 
 from duplex_voice import server
@@ -46,3 +48,49 @@ def test_federation_is_anthropics(capsys):
 def test_a_page_not_built_is_said_so(capsys, tmp_path):
     (tmp_path / "index.html").unlink()
     assert "npm --prefix web run build" in refused(capsys)
+
+
+def test_one_engine_listens_and_speaks(capsys):
+    assert "one of them" in refused(capsys, "--live", "--sonic")
+
+
+def test_what_is_nova_sonics_needs_it(capsys):
+    assert "need --sonic" in refused(capsys, "--sonic-transcribe", "--sonic-gate", "ずんだもん")
+    assert "need --sonic" in refused(capsys, "--sonic-voice", "voicevox")
+
+
+def test_models_are_named_for_bedrock(capsys):
+    assert "need --claude bedrock" in refused(capsys, "--claude-deep", "some-model")
+    assert server.arguments(["--claude", "bedrock", "--claude-fast", "some-model"]).claude_fast == "some-model"
+
+
+@pytest.mark.parametrize("speed", ["0", "nan", "-1", "5"])
+def test_a_speed_the_voices_do_not_have(capsys, speed):
+    assert "--speed is between" in refused(capsys, f"--speed={speed}")
+
+
+def test_an_engine_is_started_where_the_address_says(capsys):
+    assert "a host and a port" in refused(capsys, "--engine", "/opt/run", "--tts-url", "http://localhost")
+    assert "first pipeline" in refused(capsys, "--engine", "/opt/run", "--sonic")
+    assert "first pipeline" in refused(capsys, "--engine", "/opt/run", "--tts", "polly")
+    assert server.arguments(["--engine", "/opt/run", "--tts-url", "http://[::1]:50021"]).engine == "/opt/run"
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+@pytest.mark.parametrize(
+    ("argv", "there", "not_there"),
+    [
+        ([], {"/ws"}, {"/ws/sonic", "/ws/live", "/api/live/delegate", "/api/live/move", "/invocations"}),
+        (["--live"], {"/ws/live", "/api/live/delegate", "/api/live/session"}, {"/ws", "/ws/sonic", "/invocations"}),
+        (["--sonic"], {"/ws/sonic"}, {"/ws", "/ws/live", "/api/live/delegate", "/api/live/move", "/invocations", "/ping"}),
+        (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, {"/ws/live", "/api/live/delegate", "/api/live/move"}),
+    ],
+)
+def test_only_the_engine_chosen_has_its_doors(argv, there, not_there):
+    async def paths() -> set[str]:
+        app = server.application(server.arguments(argv))
+        return {route.resource.canonical for route in app.router.routes() if route.resource is not None}
+
+    found = asyncio.run(paths())
+    assert there <= found and not (not_there & found)
+    assert {"/", "/api/speakers"} <= found

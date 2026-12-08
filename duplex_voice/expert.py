@@ -35,6 +35,9 @@ Web 検索:
 _SENTENCE = re.compile(r"[。！？!?]")
 
 
+SEARCHES = 2  # as the prompt says
+
+
 async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None) -> AsyncIterator[str]:
     """Opus on what the voice model handed over, from the transcript so far (``turns``: ``[{"role", "text"}]``).
 
@@ -54,14 +57,18 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
     system = PROMPT.format(now=llm.now()) + (_SEARCH if websearch.enabled() else "")
     messages: list[Any] = [{"role": "user", "content": f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")}]
     written, first = "", False
+    searches = SEARCHES if websearch.enabled() else 0
     try:
-        for _ in range(4):  # an answer, or searches and then an answer
+        while True:  # an answer, or searches and then an answer
+            # With its searches used up it has the tool still (what it asked stands in the messages) but may only answer.
+            only: dict[str, Any] = {"tool_choice": {"type": "none"}} if websearch.enabled() and not searches else {}
             async with llm.client().beta.messages.stream(
                 model=llm.DEEP,
                 max_tokens=8000,  # thinking counts toward it; the prompt sets the reply's length
                 system=system,
                 messages=messages,
                 tools=[websearch.TOOL] if websearch.enabled() else [],
+                **only,
                 output_config={"effort": "low"},
                 **llm.FALLBACK,
             ) as stream:
@@ -73,14 +80,17 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
                         yield said(written[: end.end()].strip())
                         written = written[end.end() :]
                 final = await stream.get_final_message()
-            if final.stop_reason != "tool_use":
+            if final.stop_reason != "tool_use" or not searches:
                 break
+            written = ""  # what it wrote before searching is not the answer
             calls = [block for block in final.content if block.type == "tool_use"]
-            for call in calls:
+            asked, searches = calls[:searches], searches - len(calls[:searches])  # asked for at once, they count each
+            for call in asked:
                 print(f"  {time.monotonic() - began:5.2f} s  [search] {call.input.get('query', '')}", flush=True)
                 if tell:
                     tell(f"Web を検索: {call.input.get('query', '')}")
-            found = await asyncio.gather(*(websearch.search(str(call.input.get("query", ""))) for call in calls))
+            found = await asyncio.gather(*(websearch.search(str(call.input.get("query", ""))) for call in asked))
+            found += ["検索はここまで。いま分かっていることで答える。"] * (len(calls) - len(asked))
             messages += [
                 {"role": "assistant", "content": final.content},
                 {
@@ -92,6 +102,9 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
             written, first = ("" if first else "その内容には答えられない。"), True
         if written.strip():
             yield said(written.strip())
+        elif not first:  # it stopped with nothing written: the voice is not left without a word
+            print(f"delegate ended with nothing ({final.stop_reason})", flush=True)
+            yield said("うまく答えをまとめられなかった。")
     except Exception as error:  # noqa: BLE001 - the voice still has to say something
         print(f"delegate failed: {error}", flush=True)
         if tell:

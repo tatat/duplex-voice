@@ -115,3 +115,45 @@ def test_cut_off_after_its_first_sentence_it_says_no_more(opus):
 def test_a_refusal_is_said_as_one(opus):
     opus(Reply([], stop="refusal"))
     assert parts() == ["その内容には答えられない。"]
+
+
+@pytest.fixture
+def searching(monkeypatch):
+    found: list[str] = []
+
+    async def search(query: str) -> str:
+        found.append(query)
+        return f"結果: {query}"
+
+    monkeypatch.setattr(websearch, "enabled", lambda: True)
+    monkeypatch.setattr(websearch, "search", search)
+    return found
+
+
+def call(n: int) -> SimpleNamespace:
+    return SimpleNamespace(type="tool_use", id=f"t{n}", input={"query": f"q{n}"})
+
+
+def test_searches_asked_for_at_once_count_each_and_then_it_may_only_answer(opus, searching):
+    fake = opus(Reply([], stop="tool_use", content=[call(1), call(2), call(3)]), Reply(["3776メートルです。"]))
+    assert parts() == ["3776メートルです。"]
+    assert searching == ["q1", "q2"]
+    results = fake.asked[1]["messages"][-1]["content"]
+    assert [r["tool_use_id"] for r in results] == ["t1", "t2", "t3"] and "ここまで" in results[2]["content"]  # each call is answered
+    assert "tool_choice" not in fake.asked[0] and fake.asked[1]["tool_choice"] == {"type": "none"}
+
+
+def test_one_search_after_another_and_an_answer_is_still_asked_for(opus, searching):
+    fake = opus(Reply([], stop="tool_use", content=[call(1)]), Reply([], stop="tool_use", content=[call(2)]), Reply(["はい。"]))
+    assert parts() == ["はい。"] and searching == ["q1", "q2"]
+    assert "tool_choice" not in fake.asked[1] and fake.asked[2]["tool_choice"] == {"type": "none"}
+
+
+def test_what_was_written_before_a_search_is_not_joined_to_the_answer(opus, searching):
+    opus(Reply(["調べてみる"], stop="tool_use", content=[call(1)]), Reply(["3776メートルです。"]))
+    assert parts() == ["3776メートルです。"]
+
+
+def test_stopped_with_nothing_written_the_voice_still_has_a_word(opus):
+    opus(Reply([], stop="max_tokens"))
+    assert parts() == ["うまく答えをまとめられなかった。"]

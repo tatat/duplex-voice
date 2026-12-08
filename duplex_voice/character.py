@@ -84,13 +84,8 @@ def event(given) -> dict | None:
             return None
     if not isinstance(given, dict):
         return None
-    out = {}
-    if given.get("go") in PLACES:
-        out["go"] = given["go"]
-    if given.get("do") in ACTS:
-        out["do"] = given["do"]
-    if given.get("expression") in EXPRESSIONS:
-        out["expression"] = given["expression"]
+    known = {"go": PLACES, "do": ACTS, "expression": EXPRESSIONS}
+    out = {key: given[key] for key, names in known.items() if isinstance(given.get(key), str) and given[key] in names}
     if out.get("expression") == "neutral" and len(out) == 1:
         return None  # the face goes back to this by itself
     return {"type": "character", **out} if out else None
@@ -160,7 +155,10 @@ class Director:
                         f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}",
                         flush=True,
                     )
-                    await self.send(moved)
+                    try:
+                        await self.send(moved)
+                    except Exception as error:  # noqa: BLE001 - nor does what was said meanwhile wait behind it
+                        print(f"  (the creature's move was not told: {error})", flush=True)
                 recent, self.next = self.next, None
         finally:
             self.busy = False

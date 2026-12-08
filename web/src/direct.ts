@@ -27,8 +27,9 @@ export function onSignIn(ask: SignIn): void {
 }
 
 // The room's Runtime session: the same for everyone in it, and 33 characters at least (as remote.py makes it).
+// The name's length goes before it, so that the filling at the end is not taken for part of a name.
 function session(room: string): string {
-  return `duplex-voice-room-${room}`.padEnd(33, "-");
+  return `duplex-voice-room-${room.length}-${room}`.padEnd(33, "-");
 }
 
 interface Authentication {

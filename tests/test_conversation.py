@@ -196,7 +196,7 @@ def test_the_sounds_that_fill_a_wait_are_made_once_for_all_who_ask_at_once(monke
             return {"filler": []}
 
         monkeypatch.setattr(server, "make_clips", make_clips)
-        app: Any = {"clips": {}, "tts": None}
+        app: Any = {"clips": {}, "tts": None, "voices": {3}}
         asking = [asyncio.ensure_future(server._clips(app, 3)) for _ in range(3)]
         await asyncio.sleep(0)
         asking[0].cancel()  # one of them goes away: the others still get theirs
@@ -206,5 +206,35 @@ def test_the_sounds_that_fill_a_wait_are_made_once_for_all_who_ask_at_once(monke
         assert all(isinstance(result, RuntimeError) for result in results[1:])
         assert await server._clips(app, 3) == {"filler": []} and made == 2  # not made: tried again, and then kept
         assert await server._clips(app, 3) == {"filler": []} and made == 2
+
+    asyncio.run(scenario())
+
+
+def test_a_voice_there_is_not_begins_nothing_and_nothing_is_made_for_it(written):
+    async def scenario():
+        made = 0
+
+        class Polly:
+            async def speakers(self):
+                return [{"id": 0, "name": "one"}, {"id": 1, "name": "two"}]
+
+        async def make_clips(tts, speaker):
+            nonlocal made
+            made += 1
+            return {}
+
+        app: Any = {"clips": {}, "tts": Polly()}
+        original, server.make_clips = server.make_clips, make_clips
+        try:
+            socket = Socket()
+            talk = Conversation(cast(Any, socket), Recognizer, Voice(), lambda speaker: server._clips(app, speaker), Options())
+            for asked in (7, 8, -1, None, "x"):
+                await talk._control({"type": "start", "speaker": asked})
+                assert socket.kinds()[-1] == "error" and not talk.started
+            assert not made and not app["clips"]
+            await talk._control({"type": "start", "speaker": 1})
+            assert talk.started and made == 1 and list(app["clips"]) == [1]
+        finally:
+            server.make_clips = original
 
     asyncio.run(scenario())
