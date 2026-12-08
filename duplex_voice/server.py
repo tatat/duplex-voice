@@ -157,9 +157,15 @@ async def _stop(app: web.Application) -> None:
 
 
 async def _clips(app: web.Application, speaker: int):
-    if speaker not in app["clips"]:
-        app["clips"][speaker] = await make_clips(app["tts"], speaker)
-    return app["clips"][speaker]
+    made = app["clips"].get(speaker)
+    if made is None:  # made once, for every conversation that asks while they are being made too
+        made = app["clips"][speaker] = asyncio.ensure_future(make_clips(app["tts"], speaker))
+    try:
+        return await asyncio.shield(made)  # one conversation going away does not take them from the others
+    except Exception:
+        if app["clips"].get(speaker) is made:
+            del app["clips"][speaker]  # not made: the next to ask tries again
+        raise
 
 
 async def _index(request: web.Request) -> web.FileResponse:

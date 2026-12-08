@@ -1,0 +1,210 @@
+"""The first pipeline's conversation at its edges: put aside in the middle of a turn, not heard, nothing to say."""
+
+import asyncio
+import json
+import struct
+from typing import Any, cast
+
+import numpy as np
+import pytest
+
+from duplex_voice import conversation as conversation_module
+from duplex_voice import server
+from duplex_voice.conversation import Conversation, Options
+
+AUDIO = np.zeros(1600, dtype=np.float32)
+
+
+class Socket:
+    """Stands in for the page: keeps what it is sent."""
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    async def send_json(self, message: dict) -> None:
+        self.sent.append(message)
+
+    async def send_bytes(self, frame: bytes) -> None:
+        length = struct.unpack("<I", frame[:4])[0]
+        self.sent.append(json.loads(frame[4 : 4 + length]))
+
+    def kinds(self) -> list[str]:
+        return [f"state {m['state']}" if m.get("type") == "state" else m.get("type", "voice") for m in self.sent]
+
+
+class Recognizer:
+    """Hears ``text`` in anything, once ``heard`` is set; ``fail`` is raised instead."""
+
+    def __init__(self, text: str = "今日はいい天気だね", fail: Exception | None = None) -> None:
+        self.text, self.fail = text, fail
+        self.heard = asyncio.Event()
+        self.heard.set()
+        self.closed, self.after_close = False, 0
+
+    def feed(self, pcm) -> None: ...
+
+    def begin(self, keep: bool = False) -> None: ...
+
+    async def recognize(self, audio) -> dict:
+        try:
+            await self.heard.wait()
+        finally:
+            self.after_close += self.closed
+        if self.fail:
+            raise self.fail
+        return {"text": self.text, "seconds": 0.1}
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class Voice:
+    async def synthesize(self, text: str, speaker: int) -> np.ndarray:
+        return np.zeros(240, dtype=np.float32)
+
+
+async def clips(speaker: int) -> dict:
+    return {}
+
+
+@pytest.fixture
+def written(monkeypatch):
+    """What the model writes in answer: the test sets it, and may hold it back with ``gate``."""
+    reply: dict[str, Any] = {"deltas": ["そうだね。", "散歩に行こう。"], "gate": None, "asked": 0}
+
+    async def fast(base, messages, begun="", neutral=False):
+        reply["asked"] += 1
+        if reply["gate"] is not None:
+            try:
+                await reply["gate"].wait()
+            finally:
+                if reply.get("slow"):
+                    await reply["slow"].wait()
+        for delta in reply["deltas"]:
+            yield delta
+
+    monkeypatch.setattr(conversation_module.llm, "fast", fast)
+    monkeypatch.setattr(conversation_module.llm, "base_prompt", lambda persona: "")
+    return reply
+
+
+async def begun(recognizer: Recognizer, **options) -> tuple[Conversation, Socket]:
+    socket = Socket()
+    made = Conversation(cast(Any, socket), lambda: recognizer, Voice(), clips, Options(opener="off", filler_ms=0, **options))
+    await made._control({"type": "start"})
+    return made, socket
+
+
+def turn(made: Conversation) -> asyncio.Task:
+    """The user said something and stopped: as the microphone's end of an utterance does it."""
+    draft = made._draft(AUDIO)
+    draft.committed.set()
+    made.committed = draft
+    return made._spawn(made._deliver(draft))
+
+
+def test_a_turn_is_answered_a_phrase_at_a_time(written):
+    async def scenario():
+        made, socket = await begun(Recognizer())
+        await turn(made)
+        assert [m["text"] for m in socket.sent if "id" in m] == ["そうだね。", "散歩に行こう。"]
+        assert socket.kinds()[:2] == ["state idle", "user"]
+
+    asyncio.run(scenario())
+
+
+def test_what_was_not_made_out_is_an_error_on_the_page_and_not_silence(written):
+    async def scenario():
+        made, socket = await begun(Recognizer(fail=RuntimeError("the recognizer is gone")))
+        await turn(made)
+        assert {"type": "error", "message": "RuntimeError: the recognizer is gone"} in socket.sent
+        assert socket.kinds()[-1] == "state idle" and not written["asked"]
+
+    asyncio.run(scenario())
+
+
+def test_a_reply_with_nothing_to_say_does_not_leave_the_page_waiting(written):
+    async def scenario():
+        written["deltas"] = ["（うなずく）"]
+        made, socket = await begun(Recognizer())
+        await turn(made)
+        assert "state thinking" in socket.kinds() and socket.kinds()[-1] == "state idle"
+        assert not any("id" in m for m in socket.sent)
+
+    asyncio.run(scenario())
+
+
+def test_nothing_of_a_conversation_is_left_working_when_it_is_put_aside():
+    async def scenario():
+        recognizer = Recognizer()
+        recognizer.heard.clear()  # the turn was taken as over, and its words are still being made out
+        made, _ = await begun(recognizer)
+        delivering = turn(made)
+        writing = cast(asyncio.Task, cast(Any, made.committed).task)
+        await asyncio.sleep(0)
+        await made._stop()
+        assert delivering.done() and writing.cancelled() and not made._tasks
+        assert recognizer.closed and not recognizer.after_close  # closed after the last of them had let go of it
+
+    asyncio.run(scenario())
+
+
+def test_begun_again_on_the_same_page_the_old_reply_is_cleared_and_its_numbers_are_not_used_again(written):
+    async def scenario():
+        written["deltas"] = ["そうだね。", "散歩に行こう。", "どこがいい？"]
+        made, socket = await begun(Recognizer(), fast_sentences=3)
+        await turn(made)
+        first = [m["id"] for m in socket.sent if "id" in m]
+        assert made.replying  # sent, and not yet played
+        await made._control({"type": "start"})
+        assert socket.kinds()[-2:] == ["clear", "state idle"] and not made.replying
+        await turn(made)
+        second = [m["id"] for m in socket.sent if "id" in m][len(first) :]
+        assert second and min(second) > max(first)
+
+    asyncio.run(scenario())
+
+
+def test_a_reply_put_in_the_place_of_another_can_itself_be_cut(written):
+    async def scenario():
+        written["gate"], written["slow"] = asyncio.Event(), asyncio.Event()  # the model never answers, and is slow to let go
+        made, _ = await begun(Recognizer())
+        first = turn(made)
+        while not written["asked"]:
+            await asyncio.sleep(0)
+        second = turn(made)
+        while not first.cancelling():
+            await asyncio.sleep(0)
+        second.cancel()  # while it waits for the first to end
+        written["slow"].set()
+        await asyncio.wait([first, second])
+        assert first.cancelled() and second.cancelled()
+
+    asyncio.run(scenario())
+
+
+def test_the_sounds_that_fill_a_wait_are_made_once_for_all_who_ask_at_once(monkeypatch):
+    async def scenario():
+        made, release = 0, asyncio.Event()
+
+        async def make_clips(tts, speaker):
+            nonlocal made
+            made += 1
+            await release.wait()
+            if made == 1:
+                raise RuntimeError("the voice does not answer")
+            return {"filler": []}
+
+        monkeypatch.setattr(server, "make_clips", make_clips)
+        app: Any = {"clips": {}, "tts": None}
+        asking = [asyncio.ensure_future(server._clips(app, 3)) for _ in range(3)]
+        await asyncio.sleep(0)
+        asking[0].cancel()  # one of them goes away: the others still get theirs
+        release.set()
+        results = await asyncio.gather(*asking, return_exceptions=True)
+        assert made == 1 and isinstance(results[0], asyncio.CancelledError)
+        assert all(isinstance(result, RuntimeError) for result in results[1:])
+        assert await server._clips(app, 3) == {"filler": []} and made == 2  # not made: tried again, and then kept
+        assert await server._clips(app, 3) == {"filler": []} and made == 2
+
+    asyncio.run(scenario())
