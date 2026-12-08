@@ -10,10 +10,13 @@ offers exactly what the page can draw. A call becomes one event for the pages, `
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import random
 import time
 from pathlib import Path
+
+from anthropic.types import ToolParam
 
 from . import llm
 
@@ -35,13 +38,15 @@ def _where() -> str:
 
 def _description(whose: str) -> str:
     return (
-        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n" + _where()
-        + "\n表情: " + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
+        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n"
+        + _where()
+        + "\n表情: "
+        + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
     )
 
 
 DESCRIPTION = _description("assistant の")
-SCHEMA = {
+SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
         "go": {"type": "string", "enum": list(PLACES), "description": "行き先"},
@@ -49,7 +54,7 @@ SCHEMA = {
         "expression": {"type": "string", "enum": list(EXPRESSIONS), "description": "表情。数秒で戻る"},
     },
 }
-TOOL = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
+TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
 # For Nova Sonic, when it moves the creature itself (--sonic-body sonic): the same tool, as its own.
 SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
@@ -107,7 +112,7 @@ async def direct(turns: list[dict]) -> dict | None:
         start = len(said) - 1
         while start > 0 and said[start - 1]["role"] != "user":
             start -= 1
-        said = said[max(0, start - 1):]
+        said = said[max(0, start - 1) :]
     lines = [f"{'user' if t['role'] == 'user' else 'assistant'}: {t['text'].strip()}" for t in said[-4:]]
     if not lines:
         return None
@@ -129,7 +134,8 @@ class Director:
     the latest only. ``send(event)`` tells the pages."""
 
     def __init__(self, send) -> None:
-        self.send, self.busy, self.next = send, False, None
+        self.send, self.busy = send, False
+        self.next: list[dict] | None = None  # what was said meanwhile, to be looked at next
 
     def said(self, turns: list[dict]) -> None:
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
@@ -140,7 +146,7 @@ class Director:
         task = asyncio.ensure_future(self._run(recent))
         task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the conversation may end first
 
-    async def _run(self, recent: list[dict]) -> None:
+    async def _run(self, recent: list[dict] | None) -> None:
         try:
             while recent:
                 began = time.monotonic()
@@ -150,7 +156,10 @@ class Director:
                     print(f"  (the creature was not moved: {error})", flush=True)
                     moved = None
                 if moved:
-                    print(f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
+                    print(
+                        f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}",
+                        flush=True,
+                    )
                     await self.send(moved)
                 recent, self.next = self.next, None
         finally:
@@ -171,7 +180,7 @@ def route(start: dict, place: str) -> list[dict]:
 
 def along(points: list[dict], walked: float) -> tuple[dict, bool]:
     """Where one is, ``walked`` tiles along ``points``, and whether that is the end."""
-    for a, b in zip(points, points[1:]):
+    for a, b in itertools.pairwise(points):
         length = ((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5
         if walked < length:
             k = walked / length
@@ -212,8 +221,12 @@ class Body:
     def state(self) -> dict:
         now = time.monotonic()
         return {
-            "type": "character.state", "from": self.start, "to": self.place, "elapsed": round(now - self.began, 3),
-            "act": self.act, "mode": self.mode,
+            "type": "character.state",
+            "from": self.start,
+            "to": self.place,
+            "elapsed": round(now - self.began, 3),
+            "act": self.act,
+            "mode": self.mode,
             "expression": self.expression if now < self.expression_until else "neutral",
             "expression_left": round(max(0.0, self.expression_until - now), 2),
         }
@@ -289,7 +302,7 @@ class Body:
             place = None  # what it is doing already (asked again as the same reply goes on): left as it is
         if place:
             acts = list(PLACES[place]["acts"])
-            act = event.get("do") if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
+            act = event["do"] if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
             self.last_talk = time.monotonic()
             await self._go(place, act, "talk" if place == "front" else "away")
         else:

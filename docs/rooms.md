@@ -11,7 +11,7 @@
 
 ## いまの作り
 
-- 会話はすべて `nova._socket` の中にある（[nova.py](../duplex_voice/nova.py)）。WebSocket 1 本につき、Sonic のストリーム、Transcribe、履歴と要約、会議モードの状態がそれぞれ作られる。どれも `_socket` の中の変数で、接続どうしで混ざらない。
+- 会話はすべて `nova._socket` の中にある（[nova/](../duplex_voice/nova/)、当時は `nova.py`）。WebSocket 1 本につき、Sonic のストリーム、Transcribe、履歴と要約、会議モードの状態がそれぞれ作られる。どれも `_socket` の中の変数で、接続どうしで混ざらない。
 - 接続どうしで共有しているのは、使い回して困らないものだけ：待つ間の一言の音声（声ごとに 1 回作る）、Claude と Web 検索のクライアント、TTS のクライアント。
 - 順番待ちのロックはない。手元でもタブを 2 つ開けば 2 つの会話が並んで進む。
 - 中継（`--remote`）は、全員の会話で 1 つのセッション ID を使う（[remote.py](../duplex_voice/remote.py)）。つまり全員が 1 つのコンテナ（2 vCPU）に入る。

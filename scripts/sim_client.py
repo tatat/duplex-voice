@@ -53,9 +53,7 @@ async def main() -> None:
         print(f"{state['frame'] * FRAME / RATE:7.2f}  {text}", flush=True)
 
     async with aiohttp.ClientSession() as http, http.ws_connect(args.url) as ws:
-        await ws.send_json(
-            {"type": "start", "persona": args.persona, "speaker": args.speaker, "backchannel": not args.no_backchannel}
-        )
+        await ws.send_json({"type": "start", "persona": args.persona, "speaker": args.speaker, "backchannel": not args.no_backchannel})
 
         async def receive() -> None:
             async for message in ws:

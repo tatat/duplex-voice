@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph Server["duplex_voice サーバー (aiohttp)"]
         WS["WebSocket"]
-        Nova["nova.py<br/>会話の制御・つなぎ直し<br/>会議モード・相づち・履歴"]
+        Nova["nova/<br/>会話の制御・つなぎ直し<br/>会議モード・相づち・履歴"]
         Asides["待つ間の一言<br/>(合成済み)"]
     end
 
@@ -164,6 +164,16 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
   -var 'anthropic_federation={rule_id="fdrl_...",organization_id="...",service_account_id="svac_...",workspace_id="wrkspc_..."}'   # 3. Runtime をそちらに
 ```
 
+## 手を入れるとき
+
+```sh
+uv run ruff check . && uv run ruff format .   # 書き方と整形（1 行 160 字まで）
+uv run mypy                                   # 型
+uv run pytest                                 # テスト
+```
+
+パッケージの中の import は相対で書く（`from . import llm`、`from ..stretch import Stretch`）。`tests/test_imports.py` が見張っている。
+
 ## 既知の制限
 
 - 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。
@@ -173,7 +183,14 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
 
 ## ファイル
 
-- `duplex_voice/nova.py` Nova Sonic の会話：ツール、つなぎ直し、会議モード、相づち、履歴
+- `duplex_voice/nova/` Nova Sonic の会話
+  - `session.py` 会話そのもの（`Session`）：マイクを誰に聞かせるか、モデルから届くイベント、つなぎ直し、会議モード
+  - `handler.py` `rooms.py` ページの WebSocket を部屋に入れる。部屋と参加者
+  - `wire.py` Bedrock のストリーム（`Link`）と、送るイベントの形
+  - `transcript.py` `memory.py` 発言の記録と、古いほうの要約（Haiku）
+  - `speech.py` `asides.py` `watcher.py` 読み上げとつなぎの言葉、相づちの聞き分け、聞かれなかった質問の見張り
+  - `prompts.py` モデルに渡す文面
+- `tests/` 記録・要約・小さな部品のテスト
 - `duplex_voice/live.py` GPT-Live の中継と、裏で考える係（Opus）
 - `duplex_voice/tts.py` VOICEVOX（手元、または Lambda の URL）と Polly
 - `duplex_voice/recognizers.py` Whisper と Transcribe

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 
-TOOL = {
+from anthropic.types.beta import BetaToolParam
+
+TOOL: BetaToolParam = {
     "name": "web_search",
     "description": "Web を検索して、上位の結果（題名、URL、本文の抜粋）を得る。新しい出来事、製品、数値など、確かでないことを確かめるのに使う。",
     "input_schema": {
@@ -38,6 +40,8 @@ def _agentcore():
     from .aws import session
 
     if _client is None:
+        if _where is None:
+            raise RuntimeError("web search was not set up")
         region, profile = _where
         _client = session(profile).client("bedrock-agentcore", region_name=region)
     return _client

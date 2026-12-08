@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import datetime
 import re
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 import anthropic
 
@@ -139,22 +140,28 @@ def federate(region: str, profile: str | None) -> None:
 
     def signed() -> str:  # a new one each time: one with a jti is taken only once
         return sts.get_web_identity_token(
-            Audience=["https://api.anthropic.com"], SigningAlgorithm="RS256", DurationSeconds=900,
+            Audience=["https://api.anthropic.com"],
+            SigningAlgorithm="RS256",
+            DurationSeconds=900,
         )["WebIdentityToken"]
 
-    _client = anthropic.AsyncAnthropic(timeout=30.0, credentials=WorkloadIdentityCredentials(
-        identity_token_provider=signed,
-        federation_rule_id=os.environ["ANTHROPIC_FEDERATION_RULE_ID"],
-        organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
-        service_account_id=os.environ.get("ANTHROPIC_SERVICE_ACCOUNT_ID") or None,
-        workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID") or None,
-    ))
+    _client = anthropic.AsyncAnthropic(
+        timeout=30.0,
+        credentials=WorkloadIdentityCredentials(
+            identity_token_provider=signed,
+            federation_rule_id=os.environ["ANTHROPIC_FEDERATION_RULE_ID"],
+            organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
+            service_account_id=os.environ.get("ANTHROPIC_SERVICE_ACCOUNT_ID") or None,
+            workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID") or None,
+        ),
+    )
 
 
 def bedrock(region: str, profile: str | None, deep: str | None = None, fast: str | None = None) -> None:
     """Claude through Amazon Bedrock from here on: signed as the AWS account, and named as Bedrock names its models."""
     global _client, FAST, DEEP
-    _client = anthropic.AsyncAnthropicBedrock(aws_region=region, aws_profile=profile, timeout=30.0)
+    # Not a subclass of the other, but it has the same messages, and nothing else of it is used.
+    _client = anthropic.AsyncAnthropicBedrock(aws_region=region, aws_profile=profile, timeout=30.0)  # type: ignore[assignment]
     FAST, DEEP = fast or BEDROCK_FAST, deep or BEDROCK_DEEP
     FALLBACK.clear()  # Anthropic's own; Bedrock does not take it
 
@@ -163,7 +170,7 @@ async def warm() -> None:
     """Ask the fast model for one token, streamed and not: what the SDK does the first time (the types it checks
     the events against, and through Bedrock the shape of its stream) is then done before anyone is talking.
     On a container just started that held the event loop for over half a second, as Opus's first answer came in."""
-    asked = {"model": FAST, "max_tokens": 1, "messages": [{"role": "user", "content": "はい"}]}
+    asked: dict[str, Any] = {"model": FAST, "max_tokens": 1, "messages": [{"role": "user", "content": "はい"}]}
     async with client().beta.messages.stream(**asked) as stream:
         async for _ in stream.text_stream:
             pass
@@ -183,7 +190,7 @@ def now() -> str:
     return f"{at.year}年{at.month}月{at.day}日（{weekday}） {at.hour}時{at.minute:02d}分ごろ"
 
 
-def _turns(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+def _turns(messages: list[dict[str, str]]) -> list[Any]:  # the SDK has a type for a message, and another for one in beta
     turns = list(messages)
     while turns and turns[0]["role"] != "user":  # the history window may open on a reply
         turns = turns[1:]
@@ -236,7 +243,8 @@ async def fast(base: str, messages: list[dict[str, str]], begun: str = "", neutr
 
 async def _after(deltas: AsyncIterator[str], begun: str) -> AsyncIterator[str]:
     """``deltas`` without ``begun`` at their start: the model writes it, the user has heard it already."""
-    target, held = _MARKS.sub("", begun), ""
+    target = _MARKS.sub("", begun)
+    held: str | None = ""
     async for delta in deltas:
         if held is None:
             yield delta

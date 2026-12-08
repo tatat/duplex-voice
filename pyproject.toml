@@ -33,3 +33,42 @@ override-dependencies = ["awscrt~=0.32.0"]
 name = "takumi-guard"
 url = "https://pypi.flatt.tech/simple/"
 default = true
+
+[dependency-groups]
+dev = [
+    "botocore-stubs>=1.43.126",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "scipy-stubs>=1.18.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 160  # the lines here are long: a sentence of a comment beside what it is about
+extend-exclude = ["build", "recordings"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "BLE", "SIM", "C4", "RET", "PT", "ASYNC", "TID", "RUF"]
+ignore = [
+    "E501",    # what the formatter cannot wrap (a prompt, a comment) stays as long as it is
+    "RUF001",  # the strings are Japanese: full-width punctuation is meant
+    "RUF002",
+    "RUF003",
+    "TID252",  # imports within the package are relative, parents too (tests/test_imports.py holds it to that)
+    "ASYNC110",  # a few things are waited for by looking again shortly: simpler than an event for each
+    "PT018",   # an assert of two things that belong together
+]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["duplex_voice", "tests", "scripts"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["soundfile", "boto3", "mlx_whisper"]  # have no types of their own (boto3's stubs are a package per service)
+ignore_missing_imports = true
