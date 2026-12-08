@@ -68,3 +68,20 @@ def test_a_voice_made_faster_piece_by_piece_is_the_same_voice():
     pieces = b"".join(stretch.feed(voice[at : at + 960]) for at in range(0, len(voice), 960)) + stretch.flush()
     assert pieces == paced(voice, 1.25)
     assert stretch.feed(b"") == b"" and stretch.flush() == b""  # and the slate is clean
+
+
+def test_a_signed_request_names_what_it_sends(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from duplex_voice import aws
+    from duplex_voice.tts import Voicevox
+
+    frozen = SimpleNamespace(access_key="AKIDEXAMPLE", secret_key="secret", token=None)
+    found = SimpleNamespace(get_frozen_credentials=lambda: frozen)
+    monkeypatch.setattr(aws, "session", lambda profile: SimpleNamespace(get_credentials=lambda: found))
+    engine = Voicevox("https://abc.lambda-url.ap-northeast-1.on.aws")
+    for body in (None, b'{"a": 1}'):
+        signed = engine._sign("ap-northeast-1", "POST", f"{engine.url}/synthesis?speaker=3", body, {"Content-Type": "application/json"})
+        assert signed["X-Amz-Content-SHA256"] == hashlib.sha256(body or b"").hexdigest()
+        assert "x-amz-content-sha256" in signed["Authorization"].split("SignedHeaders=")[1].split(",")[0]

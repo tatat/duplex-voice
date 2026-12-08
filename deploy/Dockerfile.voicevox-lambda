@@ -1,8 +1,13 @@
 # The VOICEVOX engine alone, as an AWS Lambda function: the engine's own HTTP API, behind the Lambda Web Adapter.
 #   docker build --platform linux/arm64 --build-arg ARCH=arm64 -f deploy/Dockerfile.voicevox-lambda -t voicevox-lambda:arm64 deploy
+# The images built on are named by what they are (@sha256:…), not only by a tag that can be moved to something else:
+# to take a newer one, `docker buildx imagetools inspect IMAGE:TAG` and put its Digest here.
 ARG ARCH=arm64
-FROM voicevox/voicevox_engine:cpu-${ARCH}-0.26.2
-COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+FROM --platform=linux/arm64 voicevox/voicevox_engine:cpu-arm64-0.26.2@sha256:6cc4b90515e12c8a45f7f1a90a40e4e34be6ed8fe9c725035c98b112ae88289c AS engine-arm64
+FROM --platform=linux/amd64 voicevox/voicevox_engine:cpu-amd64-0.26.2@sha256:8748041371ab869297683ac57d4d7bdff2e9b4eb64675a2f1d45283183e5cc17 AS engine-amd64
+# (Each of the two is named for its own processor: only the one asked for is fetched.)
+FROM engine-${ARCH}
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1@sha256:46d6625e68cbbdd2efab4a20245977664513f13ffef47915b000d431adcea0b4 /lambda-adapter /opt/extensions/lambda-adapter
 # Lambda lets a function write only under /tmp, and starts it as a user of its own: the engine keeps its settings there.
 # Starting takes longer than the 10 s Lambda gives a function to get ready, so the adapter answers that it is, and waits.
 ENV PORT=50021 AWS_LWA_READINESS_CHECK_PATH=/version AWS_LWA_ASYNC_INIT=true AWS_LWA_INVOKE_MODE=response_stream \

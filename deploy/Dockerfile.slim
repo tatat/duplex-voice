@@ -2,7 +2,9 @@
 # at DUPLEX_TTS_URL (the Lambda function of Dockerfile.voicevox-lambda).
 # Build from the project's root:  docker build --platform linux/arm64 -f deploy/Dockerfile.slim -t duplex-voice:slim .
 # The page, built from web/ into the package (the same on any machine, so on the one that builds).
-FROM --platform=$BUILDPLATFORM node:26-slim AS page
+# The images built on are named by what they are (@sha256:…), not only by a tag that can be moved to something else:
+# to take a newer one, `docker buildx imagetools inspect IMAGE:TAG` and put its Digest here.
+FROM --platform=$BUILDPLATFORM node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS page
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc ./
 RUN npm ci
@@ -10,7 +12,7 @@ COPY web ./
 COPY duplex_voice/room.json /src/duplex_voice/room.json
 RUN npm run build
 
-FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim@sha256:7cf77f594be8042dab6daa9fe326f90962252268b4f120a7f5dccce4d947e6c1
 
 # The model that thinks is told the date: the people who talk to this are in Japan.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/*

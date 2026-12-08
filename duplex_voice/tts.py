@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 from urllib.parse import quote, urlencode
@@ -42,6 +43,9 @@ class Voicevox:
         # time.monotonic(): a Runtime container may be started ahead and paused, and that clock does not move
         # while it waits, so what was fetched at start was used long after it had expired.
         credentials = aws.session(self.profile).get_credentials().get_frozen_credentials()
+        # What is sent is named in what is signed: a function URL may check the body against it, and SigV4Auth by
+        # itself only counts it into the signature without saying so (it adds this header for S3 alone).
+        headers = {**headers, "X-Amz-Content-SHA256": hashlib.sha256(body or b"").hexdigest()}
         request = AWSRequest(method=method, url=url, data=body, headers=headers)
         SigV4Auth(credentials, "lambda", region).add_auth(request)
         return dict(request.headers)

@@ -11,6 +11,12 @@ variable "voicevox_lambda_memory" {
   default     = 10240
 }
 
+variable "voicevox_lambda_concurrency" {
+  description = "How many of each VOICEVOX function may run at once (-1: as many as the account allows). A bound on what a flood of requests can cost; reserving any needs the account's limit to leave 100 unreserved."
+  type        = number
+  default     = -1
+}
+
 locals {
   voicevox_lambda = { arm64 = "arm64", amd64 = "x86_64" } # the image's tag = Lambda's name for the architecture
 }
@@ -63,6 +69,8 @@ resource "aws_lambda_function" "voicevox" {
   architectures = [each.value]
   memory_size   = var.voicevox_lambda_memory
   timeout       = 120
+
+  reserved_concurrent_executions = var.voicevox_lambda_concurrency
   environment {
     variables = {
       VV_CPU_NUM_THREADS = "4" # measured: faster than 3, and than all 6
