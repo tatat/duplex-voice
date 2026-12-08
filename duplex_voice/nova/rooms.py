@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import json
 import re
 import uuid
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from aiohttp import web
@@ -14,21 +15,94 @@ from aiohttp import web
 from ..recognizers import TranscribeSession
 
 TAPE = 15.0  # seconds of the microphone kept, to be played to the model from where an utterance that names it began
+# What may wait to be written to one page, in bytes: some three minutes of the voice. An answer read out arrives in
+# seconds and is played for a minute, so much may wait for a page that is keeping up; more than this, and it is not.
+WAITING = 8 * 1024 * 1024
 
 
 class Participant:
-    """One page in a room: its microphone, its own ears, and a share of the voice."""
+    """One page in a room: its microphone, its own ears, and a share of the voice.
 
-    def __init__(self, ws: web.WebSocketResponse, name: str) -> None:
-        self.ws, self.name = ws, name
+    What the room tells it is written by a task of its own, in the order it was told (``send``): the room never waits
+    for a page's socket, so one that is slow holds up nobody else. One that does not keep up at all is cut off
+    (``cut``: what ends its connection without waiting for it).
+    """
+
+    def __init__(self, ws: web.WebSocketResponse, name: str, cut: Callable[[], None] | None = None) -> None:
+        self.ws, self.name, self.cut = ws, name, cut
+        self.outbox: deque[str | bytes | None] = deque()  # None: and then its socket is closed
+        self.waiting = 0  # how much is in the outbox, or being written
+        self.more = asyncio.Event()
+        self.writer: asyncio.Task | None = None
+        self.leaving = self.lost = False  # told to go once it has been written everything; cut off
         self.id = uuid.uuid4().hex[:8]
         self.ears: TranscribeSession | None = None
         # While it is coming in: what the room is told meanwhile, kept until it has been given the talk so far. None: nothing held.
-        self.held: list[dict | bytes] | None = None
+        self.held: list[str | bytes] | None = None
         self.ear: dict[str, Any] = {"partial": None, "reach": 0.0, "ended": 0.0}  # in its ears' stream time
         self.tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (its ears' time, a frame of its microphone)
         self.lately: deque[bytes] = deque(maxlen=15)  # its microphone's last 0.3 s
         self.quiet = 0.0  # seconds since its voice was last loud
+
+    def send(self, data: str | bytes) -> None:
+        """To be written to the page, after what is already waiting."""
+        if self.leaving or self.lost or self.ws.closed:
+            return
+        self.waiting += len(data)
+        if self.waiting > WAITING:
+            self.lose()
+        else:
+            self._put(data)
+
+    def forget_voice(self) -> None:
+        """The voice not yet written is not to be played after all: it is not written."""
+        kept = [data for data in self.outbox if not isinstance(data, bytes)]
+        self.waiting -= sum(len(data) for data in self.outbox if isinstance(data, bytes))
+        self.outbox = deque(kept)
+
+    def leave(self) -> None:
+        """Its socket is closed, once what is waiting has been written."""
+        if not (self.leaving or self.lost):
+            self.leaving = True
+            self._put(None)
+
+    def _put(self, data: str | bytes | None) -> None:
+        self.outbox.append(data)
+        self.more.set()
+        if self.writer is None:
+            self.writer = asyncio.ensure_future(self._write())
+
+    def lose(self) -> None:
+        """It is not taking what it is sent: nothing more is kept for it, and its connection is ended."""
+        self.lost = True
+        self.outbox.clear()
+        print(f"{self.name} is cut off: more than {WAITING >> 20} MB waited to be written to its page", flush=True)
+        if self.writer:
+            self.writer.cancel()  # in the middle of a write that is not getting through
+        if self.cut:
+            self.cut()
+
+    async def _write(self) -> None:
+        try:
+            while True:
+                await self.more.wait()
+                self.more.clear()
+                while self.outbox:
+                    data = self.outbox.popleft()
+                    if data is None:
+                        await self.ws.close()
+                        return
+                    await (self.ws.send_bytes(data) if isinstance(data, bytes) else self.ws.send_str(data))
+                    self.waiting -= len(data)
+        except Exception:  # noqa: BLE001 - gone meanwhile: its socket's end is heard elsewhere
+            self.outbox.clear()
+
+    async def written(self, within: float | None = None) -> None:
+        """Until its writer has nothing more to do (it was told to leave, or is gone), or for ``within`` seconds; then it is stopped."""
+        if self.writer:
+            await asyncio.wait([self.writer], timeout=within)
+            self.writer.cancel()
+            await asyncio.gather(self.writer, return_exceptions=True)
 
     def at(self) -> float:
         """Where its ears are, in their own time: the clock its turns are closed on (no two are compared across people)."""
@@ -49,31 +123,30 @@ class Room:
         self.gate: bool | None = None  # whether it is a meeting now (the model answers when named); None: it cannot be one
 
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
-        """To everyone in the room, or to those named (who get it at once, held or not)."""
+        """To everyone in the room, or to those named (who get it at once, held or not).
+
+        Nothing is waited for here (nor in ``send_bytes`` and ``release``): each page is written to by its own task."""
+        text = json.dumps(data)
         for one in list(self.members if to is None else to):
+            if data.get("type") == "clear":  # what waits to be played is dropped: so is what waits to be sent
+                one.forget_voice()
             if to is None and one.held is not None:
-                one.held.append(data)
+                one.held.append(text)
             else:
-                await self._send(one, data)
+                one.send(text)
 
     async def send_bytes(self, data: bytes) -> None:
         for one in list(self.members):
             if one.held is not None:
                 one.held.append(data)
             else:
-                await self._send(one, data)
+                one.send(data)
 
     async def release(self, one: Participant) -> None:
         """``one`` has been given the talk so far: what was held for it meanwhile, in order, and from here on everything as it comes."""
-        while one.held:
-            await self._send(one, one.held.pop(0))
+        for data in one.held or []:
+            one.send(data)
         one.held = None
-
-    @staticmethod
-    async def _send(one: Participant, data: dict | bytes) -> None:
-        if not one.ws.closed:
-            with contextlib.suppress(Exception):  # gone meanwhile: its socket's end is heard elsewhere
-                await (one.ws.send_bytes(data) if isinstance(data, bytes) else one.ws.send_json(data))
 
 
 ROOMS: dict[str, Room] = {}
