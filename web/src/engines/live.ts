@@ -218,6 +218,7 @@ export class Live implements Engine {
   private event(event: LiveEvent): void {
     const { c } = this;
     if (event.type === "room.members") c.members(event.members, event.floor, this.me);
+    else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
     else if (event.type === "room.summary") {
       if (this.earlier != null) c.patchTurn(this.earlier, { text: event.text || "前の話は要約できませんでした。" });
@@ -306,7 +307,8 @@ export class Live implements Engine {
     let id = 0, pushed = 0, since = 0, running = false, started = false;
     sound.onPlayer((event) => { if (event.type === "idle") running = false; });
     socket.onopen = () => socket.send(JSON.stringify({
-      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? settings.gate : undefined,
+      // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
+      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
@@ -314,6 +316,7 @@ export class Live implements Engine {
         const event: LiveEvent = JSON.parse(data);
         if (event.type === "session.started") {
           this.me = event.name ?? null;
+          if (event.gate != null) c.gateNow(event.gate); // the room's, which one who came in later did not choose
           started = true;
           c.setState("idle");
         } else if (event.type === "clear") {

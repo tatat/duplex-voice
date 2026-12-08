@@ -156,3 +156,46 @@ def test_a_voice_cut_in_on_between_two_frames_sends_no_more(opened):
         assert [len(data) for data in socket.got if isinstance(data, bytes)] == [FRAME]
 
     asyncio.run(run())
+
+
+class Ears:
+    """Stands in for Amazon Transcribe listening to one page."""
+
+    def __init__(self, *_, **__):
+        self.on_result = None
+
+    def feed(self, pcm) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+MEETING = ("--sonic-transcribe", "--sonic-gate", "ずんだもん", "--sonic-gate-start", "on")
+
+
+def test_whoever_comes_in_is_told_whether_the_room_is_a_meeting(opened, monkeypatch):
+    async def run():
+        monkeypatch.setattr(session_module, "TranscribeSession", Ears)
+        session, first = await begun(*MEETING)
+        assert session.room.gate is True
+        late = Socket()
+        await session.admit(Participant(cast(Any, late), "B"))
+        started = next(m for m in late.got if isinstance(m, dict) and m.get("type") == "session.started")
+        assert started["gate"] is True  # the room's, whatever B's own page had chosen
+        await session.regate(False)  # one page switches it: it is switched for all
+        assert session.room.gate is False
+        for socket in (first, late):
+            assert {"type": "room.gate", "on": False} in socket.got
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
+    async def run():
+        session, socket = await begun()  # no names to be called by
+        assert session.room.gate is None
+        await session.regate(True)
+        assert socket.got[-1] == {"type": "room.gate", "on": False} and session.current is opened[0]
+        await settled(session)
+
+    asyncio.run(run())

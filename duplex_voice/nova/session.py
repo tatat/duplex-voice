@@ -62,6 +62,8 @@ class Session:
         )
         gated = self.asked.get("gate") if isinstance(self.asked.get("gate"), bool) else self.args.sonic_gate_start == "on"
         self.names = list(self.callable_by) if gated else []  # empty: everything said is for the model
+        # The room's, not a page's: whoever comes in later is told how it is, whatever its own page had chosen.
+        self.room.gate = bool(self.names) if self.callable_by else None
 
         self.members = self.room.members
         self.people: dict[str, Participant] = {}  # everyone who has been in the room, by id: their turns are closed on their own clocks
@@ -366,7 +368,8 @@ class Session:
         ]
         print(f"room {self.room.key}: {p.name} came in ({len(self.members)} in the room)", flush=True)
         try:
-            await self.room.send_json({"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name}, to=[p])
+            started = {"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name, "gate": self.room.gate}
+            await self.room.send_json(started, to=[p])
             await self.room.send_json(self.avatar.state(), to=[p])  # where the creature is now, walking or not
             if len(self.people) > 1:
                 await self.room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
@@ -712,13 +715,16 @@ class Session:
 
     async def regate(self, on: bool) -> None:
         """A meeting from here on (the model answers only when named), or a conversation with one person again."""
-        if on == bool(self.names):
-            return
-        if on and not self.callable_by:
-            self.tell("会議モードにできない（サーバーに呼び名が設定されていない）")
+        if on == bool(self.names) or (on and not self.callable_by):
+            if on and not self.callable_by:
+                self.tell("会議モードにできない（サーバーに呼び名が設定されていない）")
+            # Nothing changes: the page that asked is told how it is, as are the others.
+            await self.room.send_json({"type": "room.gate", "on": bool(self.names)})
             return
         self.shut()
         self.names[:] = self.callable_by if on else []
+        self.room.gate = on
+        await self.room.send_json({"type": "room.gate", "on": on})  # to everyone: one page's switch is the room's
         self.gate["open"], self.gate["opening"] = not on, False
         for p in self.members:
             p.tape.clear()
