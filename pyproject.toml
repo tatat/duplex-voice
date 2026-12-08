@@ -25,3 +25,9 @@ packages = ["duplex_voice"]
 [tool.uv]
 # amazon-transcribe pins an older awscrt than the Bedrock streaming SDK needs; it runs on the newer one.
 override-dependencies = ["awscrt~=0.32.0"]
+
+# Packages come through Takumi Guard, which refuses the ones known to be malicious, and not from PyPI itself.
+[[tool.uv.index]]
+name = "takumi-guard"
+url = "https://pypi.flatt.tech/simple/"
+default = true
