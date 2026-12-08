@@ -33,12 +33,11 @@ async def _watchdog() -> None:
     import threading
     import traceback
 
-    loop_thread, beat = threading.get_ident(), [time.monotonic()]
+    loop_thread, beat, over = threading.get_ident(), [time.monotonic()], threading.Event()
 
     def look() -> None:
         told = 0.0
-        while True:
-            time.sleep(0.1)
+        while not over.wait(0.1):
             late = time.monotonic() - beat[0]
             if late > 0.5 and beat[0] != told:
                 told = beat[0]
@@ -48,12 +47,15 @@ async def _watchdog() -> None:
 
     threading.Thread(target=look, daemon=True, name="watchdog").start()
     every = 0.1
-    while True:
-        before = beat[0] = time.monotonic()
-        await asyncio.sleep(every)
-        held = time.monotonic() - before - every
-        if held > 0.25:
-            print(f"  (the event loop was held for {held:.2f} s)", flush=True)
+    try:
+        while True:
+            before = beat[0] = time.monotonic()
+            await asyncio.sleep(every)
+            held = time.monotonic() - before - every
+            if held > 0.25:
+                print(f"  (the event loop was held for {held:.2f} s)", flush=True)
+    finally:
+        over.set()  # the thread beside it ends with the loop's watch, not with the process
 
 
 async def _warm(args) -> None:
@@ -134,15 +136,19 @@ async def _start(app: web.Application) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            for _ in range(120):
-                await asyncio.sleep(0.5)
-                try:
-                    version = await tts.version()
-                    break
-                except Exception:  # noqa: BLE001 - still starting
-                    continue
-            else:
-                raise SystemExit("VOICEVOX did not start") from None
+            try:
+                for _ in range(120):
+                    await asyncio.sleep(0.5)
+                    try:
+                        version = await tts.version()
+                        break
+                    except Exception:  # noqa: BLE001 - still starting
+                        continue
+                else:
+                    raise SystemExit("VOICEVOX did not start") from None
+            except BaseException:
+                await _reap(app.pop("engine"))  # started here, and nothing after this will stop it
+                raise
         print(f"VOICEVOX {version}", flush=True)
     if args.asr == "transcribe":
         app["recognizer"] = lambda: TranscribeSession(args.aws_region, args.aws_profile, vocabulary=args.transcribe_vocabulary)
@@ -154,13 +160,31 @@ async def _start(app: web.Application) -> None:
     print(f"listening on http://{args.host}:{args.port}", flush=True)
 
 
+async def _reap(engine: subprocess.Popen) -> None:
+    """The VOICEVOX started here is ended, and waited for: asked first, then made to."""
+    loop = asyncio.get_running_loop()
+    if engine.poll() is None:
+        engine.terminate()
+    try:
+        await loop.run_in_executor(None, engine.wait, 5)
+    except subprocess.TimeoutExpired:
+        engine.kill()
+        await loop.run_in_executor(None, engine.wait)
+
+
 async def _stop(app: web.Application) -> None:
+    # What was begun as the server started and may still be going on: none of it is to use, after this, what is closed below.
+    begun = [app[name] for name in ("watchdog", "engine_wait", "warm") if name in app] + list(app["clips"].values())
+    for task in begun:
+        task.cancel()
+    await asyncio.gather(*begun, return_exceptions=True)
     if "asr" in app:
         app["asr"].close()
     if "tts" in app:
         await app["tts"].close()
+    await llm.close()
     if "engine" in app:
-        app["engine"].terminate()
+        await _reap(app["engine"])
 
 
 async def _clips(app: web.Application, speaker: int):
@@ -264,6 +288,9 @@ async def _invocations(request: web.Request) -> web.Response:
         await _voiced(request.app)
         return await _speakers(request, asked.get("room"))
     if asked.get("op") == "probe":
+        # It starts another VOICEVOX beside the one in use, for whoever may come in by this door: only where that was asked for.
+        if not request.app["args"].probe:
+            return web.json_response({"error": "the probe is not open here: start the server with --probe"}, status=403)
         try:
             return web.json_response(await probe.run(asked, request.app.get("tts")))
         except ValueError as error:
@@ -310,6 +337,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--runtime",
         action="store_true",
         help="with --sonic: serve as Amazon Bedrock AgentCore Runtime asks of a container (0.0.0.0:8080, /ping, /invocations, /ws)",
+    )
+    engines.add_argument(
+        "--probe",
+        action="store_true",
+        help="with --runtime: /invocations also measures the machine and VOICEVOX on it (op: probe), for whoever may call the Runtime",
     )
 
     speaking = parser.add_argument_group("the voice")
@@ -449,6 +481,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--sonic-gate needs --sonic-transcribe: the names are heard by Transcribe")
     if (args.sonic_transcribe or args.sonic_voice != "nova") and not args.sonic:
         parser.error("--sonic-transcribe and --sonic-voice need --sonic")
+    if args.probe and not args.runtime:
+        parser.error("--probe needs --runtime: it is asked through /invocations")
     if (args.claude_deep or args.claude_fast) and args.claude != "bedrock":
         parser.error("--claude-deep and --claude-fast need --claude bedrock")
     if args.speed is not None and not 0.5 <= args.speed <= 2.0:  # which also refuses what is not a number
