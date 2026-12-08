@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 from . import llm, websearch
@@ -38,7 +38,7 @@ _SENTENCE = re.compile(r"[。！？!?]")
 SEARCHES = 2  # as the prompt says
 
 
-async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None) -> AsyncIterator[str]:
+async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None) -> AsyncGenerator[str]:
     """Opus on what the voice model handed over, from the transcript so far (``turns``: ``[{"role", "text"}]``).
 
     Two parts at most: the first sentence as soon as it is written, so the
@@ -57,6 +57,9 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
     system = PROMPT.format(now=llm.now()) + (_SEARCH if websearch.enabled() else "")
     messages: list[Any] = [{"role": "user", "content": f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")}]
     written, first = "", False
+    # A first sentence written while it may still search is kept back for a moment: it may be only what it says before
+    # searching ("調べてみるね。"), which is not the answer and is not to be said as its beginning.
+    held = ""
     searches = SEARCHES if websearch.enabled() else 0
     try:
         while True:  # an answer, or searches and then an answer
@@ -75,14 +78,23 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
                 async for delta in stream.text_stream:
                     written += delta
                     end = _SENTENCE.search(written)
-                    if not first and end and written[: end.end()].strip():
-                        first = True
-                        yield said(written[: end.end()].strip())
-                        written = written[end.end() :]
+                    if not first and not held and end and written[: end.end()].strip():
+                        sentence, written = written[: end.end()].strip(), written[end.end() :]
+                        if searches:
+                            held = sentence
+                        else:
+                            first = True
+                            yield said(sentence)
+                    if held and written.strip():  # it goes on writing: an answer, and this was its beginning
+                        first, sentence, held = True, held, ""
+                        yield said(sentence)
                 final = await stream.get_final_message()
             if final.stop_reason != "tool_use" or not searches:
+                if held:  # all it wrote
+                    first, sentence, held = True, held, ""
+                    yield said(sentence)
                 break
-            written = ""  # what it wrote before searching is not the answer
+            written = held = ""  # what it wrote before searching is not the answer
             calls = [block for block in final.content if block.type == "tool_use"]
             asked, searches = calls[:searches], searches - len(calls[:searches])  # asked for at once, they count each
             for call in asked:

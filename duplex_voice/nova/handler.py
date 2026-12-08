@@ -43,7 +43,12 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
     room.count += 1
     # Who signed in, where the page came with a token; else what the page calls itself.
     signed = signed_in(request)
-    me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}")
+
+    def cut() -> None:
+        if request.transport is not None:
+            request.transport.abort()  # not closed: a close would wait behind what is not getting through
+
+    me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}", cut)
     if request.app["args"].runtime:
         print(f"room {key}: {f'signed in as {me.name}' if signed else 'no token'}", flush=True)
     room.inbox.put_nowait((me, "join"))
@@ -52,6 +57,7 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
             room.inbox.put_nowait((me, message))
     finally:
         room.inbox.put_nowait((me, None))
+        await me.written(0)  # nothing more can be written to it
     return ws
 
 

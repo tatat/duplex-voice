@@ -78,6 +78,7 @@ def written(monkeypatch):
 
     async def fast(base, messages, begun="", neutral=False):
         reply["asked"] += 1
+        reply["told"] = messages
         if reply["gate"] is not None:
             try:
                 await reply["gate"].wait()
@@ -241,5 +242,27 @@ def test_a_voice_there_is_not_begins_nothing_and_nothing_is_made_for_it(written)
             assert talk.started and made == 1 and list(app["clips"]) == [1]
         finally:
             server.make_clips = original
+
+    asyncio.run(scenario())
+
+
+def test_an_answer_begun_before_more_of_the_last_reply_was_heard_is_written_again(written):
+    async def scenario():
+        made, socket = await begun(Recognizer())
+        await turn(made)
+        said = [m["id"] for m in socket.sent if "id" in m]  # "そうだね。" and "散歩に行こう。", sent and not yet played
+        written["deltas"], written["gate"] = ["いいね。"], asyncio.Event()
+        draft = made._draft(AUDIO)  # the person speaks over it: an answer is begun, the model told nothing was heard
+        while written["asked"] < 2:
+            await asyncio.sleep(0)
+        assert all(m["role"] == "user" for m in written["told"])  # nothing of the reply, as far as it knows
+        await made._control({"type": "played", "id": said[0]})  # and meanwhile the first phrase is heard after all
+        draft.committed.set()
+        made.committed = draft
+        written["gate"].set()
+        await made._spawn(made._deliver(draft))
+        assert written["asked"] == 3  # asked again, for the conversation as it was heard
+        assert written["told"][-2:] == [{"role": "assistant", "content": "そうだね。"}, {"role": "user", "content": "今日はいい天気だね"}]
+        assert [m["text"] for m in socket.sent if "id" in m][-1] == "いいね。"
 
     asyncio.run(scenario())

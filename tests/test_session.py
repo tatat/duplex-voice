@@ -1,6 +1,7 @@
 """The conversation between its streams: one put in another's place, an answer that could not be given, a voice cut in on."""
 
 import asyncio
+import json
 from typing import Any, cast
 
 import pytest
@@ -17,8 +18,10 @@ class Link:
 
     def __init__(self, told=None, fail: bool = False):
         self.told, self.fresh, self.role, self.stage = told or [], bool(told), "", ""
+        self.speaker = None
         self.sent: list[dict] = []
         self.closed, self.fail = False, fail
+        self.gone = False
         self._over = asyncio.Event()
 
     async def send(self, *events: dict) -> None:
@@ -41,8 +44,11 @@ class Socket:
     def __init__(self):
         self.closed, self.got, self.on_bytes = False, [], None
 
-    async def send_json(self, data):
-        self.got.append(data)
+    async def send_str(self, data):
+        self.got.append(json.loads(data))
+
+    async def close(self):
+        self.closed = True
 
     async def send_bytes(self, data):
         self.got.append(data)
@@ -154,5 +160,99 @@ def test_a_voice_cut_in_on_between_two_frames_sends_no_more(opened):
         socket.on_bytes = cut_in
         await session.play(bytes(FRAME * 3))
         assert [len(data) for data in socket.got if isinstance(data, bytes)] == [FRAME]
+
+    asyncio.run(run())
+
+
+def test_what_the_model_writes_of_an_utterance_is_its_speakers_whoever_has_the_microphone_by_then(opened):
+    async def run():
+        session, _ = await begun()
+        link = cast(Any, session.current)
+        a = session.members[0]
+        b = Participant(cast(Any, Socket()), "B")
+        session.members.append(b)
+        session.people.update({a.id: a, b.id: b})
+        session.room.many = True
+        session.give(a)
+        await session.speech_began(link, {})
+        session.recent.append(bytes(960))  # what A said, as a new stream would be played it
+        await session.speech_ended(link, {})
+        await session.leave(a)  # gone before the model has written what it heard
+        session.give(b)
+        assert not session.recent  # nor is A's voice the beginning of what B says
+        link.role = "USER"
+        await session.written(link, {"content": "では失礼します"})
+        assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します")]
+        await session.speech_began(link, {})  # and from B's first words on, the stream's utterance is B's
+        await session.written(link, {"content": "続けましょう"})
+        assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します"), ("B", "続けましょう")]
+
+
+class Ears:
+    """Stands in for Amazon Transcribe listening to one page."""
+
+    def __init__(self, *_, **__):
+        self.on_result = None
+
+    def feed(self, pcm) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+MEETING = ("--sonic-transcribe", "--sonic-gate", "ずんだもん", "--sonic-gate-start", "on")
+
+
+def test_whoever_comes_in_is_told_whether_the_room_is_a_meeting(opened, monkeypatch):
+    async def run():
+        monkeypatch.setattr(session_module, "TranscribeSession", Ears)
+        session, first = await begun(*MEETING)
+        assert session.room.gate is True
+        late = Socket()
+        await session.admit(Participant(cast(Any, late), "B"))
+        await asyncio.sleep(0.01)  # until the pages have been written what they were told
+        started = next(m for m in late.got if isinstance(m, dict) and m.get("type") == "session.started")
+        assert started["gate"] is True  # the room's, whatever B's own page had chosen
+        await session.regate(False)  # one page switches it: it is switched for all
+        assert session.room.gate is False
+        await asyncio.sleep(0.01)
+        for socket in (first, late):
+            assert {"type": "room.gate", "on": False} in socket.got
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
+    async def run():
+        session, socket = await begun()  # no names to be called by
+        assert session.room.gate is None
+        await session.regate(True)
+        await asyncio.sleep(0.01)
+        assert {"type": "room.gate", "on": False} in socket.got and session.current is opened[0]
+
+
+MIC = bytes(960)  # 20 ms of a microphone, quiet
+
+
+def test_a_microphone_frame_to_a_stream_just_ended_ends_the_stream_and_not_the_room(opened):
+    async def run():
+        session, _ = await begun()
+        dead = cast(Link, session.current)
+        dead.fail, told = True, len(dead.sent)  # it takes no more, and its own end has not been heard yet
+        for _ in range(3):
+            await session.hear(session.members[0], MIC)  # raises nothing
+        reason = session.ended[0].result()
+        assert isinstance(reason, RuntimeError) and dead.gone and len(dead.sent) == told
+        # Another is begun, as when a stream ends by itself; frames meanwhile, and the old one's end heard late, say nothing more.
+        session.ended[0] = session.loop.create_future()
+        await session.hear(session.members[0], MIC)
+        await dead.close()
+        await asyncio.sleep(0)
+        assert not session.ended[0].done()
+        assert await session.switch()
+        await session.hear(session.members[0], MIC)
+        now = cast(Link, session.current)
+        assert now is opened[-1] and "audioInput" in now.sent[-1] and not session.ended[0].done()
+        await settled(session)
 
     asyncio.run(run())
