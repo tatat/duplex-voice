@@ -132,8 +132,8 @@ Cognito のアクセストークンには `aud` がなく `client_id` が入る�
 | どこ | いま | この案 |
 |---|---|---|
 | ページの置き場所 | 中継が出す | S3（CloudFront） |
-| WebSocket の宛先 | 同じホストの `/ws/sonic`（[live.js](../duplex_voice/web/live.js)） | Runtime の URL。ARN、セッション ID、トークンをページで組み立てる |
-| 声の一覧など | 同じホストの `api/speakers`（[app.js](../duplex_voice/web/app.js)）→ 中継が `/invocations` に `op: speakers` | 決めること 1 |
+| WebSocket の宛先 | 同じホストの `/ws/sonic`（[live.ts](../web/src/engines/live.ts)） | Runtime の URL。ARN、セッション ID、トークンをページで組み立てる |
+| 声の一覧など | 同じホストの `api/speakers`（[conversation.ts](../web/src/conversation.ts)）→ 中継が `/invocations` に `op: speakers` | 決めること 1 |
 | 認証 | SigV4（中継が署名） | Cognito のトークン（JWT） |
 | セッション | 中継が 1 つを全員で使う | 決めること 2 |
 | アプリ本体・VOICEVOX | — | 変えない。Runtime の `/ws` は届いた接続を会話に渡すだけで、中継があることを前提にしていない |
@@ -189,7 +189,7 @@ Entra ID はつながず、Cognito のユーザープールに手でユーザー
 
 ### ページから
 
-ページは、横に `runtime.json`（リージョン、JWT 認証の Runtime の ARN、アプリクライアント ID）があると、中継を通さずに直接つなぐ（[direct.js](../duplex_voice/web/direct.js)）。`scripts/build_page.sh` がページ一式と `runtime.json` を `build/page/` に作る。手元では `python3 -m http.server -d build/page 8795` で配り、Chrome で開いて話せた。
+ページは、横に `runtime.json`（リージョン、JWT 認証の Runtime の ARN、アプリクライアント ID）があると、中継を通さずに直接つなぐ（[direct.ts](../web/src/direct.ts)）。`scripts/build_page.sh` がページ一式と `runtime.json` を `build/page/` に作る。手元では `python3 -m http.server -d build/page 8795` で配り、Chrome で開いて話せた。
 
 - **ログイン**：ページが Cognito の `InitiateAuth`（`USER_PASSWORD_AUTH`）を直接呼ぶ。CORS は通る（`Access-Control-Allow-Origin: *`）。トークンはそのタブの `sessionStorage` に置き、切れたら更新トークンで取り直す。
 - **声の一覧（決めること 1）**：ページから `/invocations` をトークン付きで直接呼ぶ。CORS は通る。部屋のセッションに送るので、部屋のコンテナを先に起こす役目もそのまま果たす。

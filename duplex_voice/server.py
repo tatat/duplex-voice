@@ -19,7 +19,7 @@ from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
 from .tts import Polly, Voicevox
 
-WEB = Path(__file__).parent / "web"
+WEB = Path(__file__).parent / "web"  # the page as built from web/ (npm run build): not kept in git
 
 
 async def _watchdog() -> None:
@@ -321,6 +321,8 @@ def main() -> None:
         llm.bedrock(args.aws_region, args.aws_profile, args.claude_deep, args.claude_fast)
     if args.web_search:
         websearch.enable(args.aws_region, args.aws_profile)
+    if not (WEB / "index.html").exists():
+        parser.error(f"the page has not been built ({WEB} is empty): npm --prefix web ci && npm --prefix web run build")
     app = web.Application()
     app["args"] = args
     if args.sonic and args.sonic_voice == "voicevox":

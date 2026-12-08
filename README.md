@@ -64,19 +64,20 @@ flowchart LR
 - **Amazon Transcribe** が並行で聞く（`--sonic-transcribe`）。Sonic と聞き取りが食い違うときは両方を Opus に渡す。
 - **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を聞いたときだけ、その発言の頭から Sonic に聞かせる。話が終わったら Sonic が自分で下がる。ページのチェックで途中から切り替えられる。
 - **部屋**：同じアドレス（`?room=…`）を開いた人は同じ会話に入る。Sonic が聞くのは一度に一人（会議モードなら名前を呼んだ人）。Transcribe は一人ずつ聞き、記録に名前を付ける。途中から入った人（出て戻った人も）のページには、直近の 10 発言と、それより前の話を Claude Haiku がまとめたものだけを見せる。詳しくは [docs/rooms.md](docs/rooms.md)。
-- **部屋の生きもの**：会話の画面の上に小さな部屋があり、声の主が丸い生きものとして中で過ごす。話すと手前に来て、言葉が吹き出しに出る。Opus に聞いている間は机に向かう。Sonic が何か言うたびに Claude Haiku が直前のやりとりを読み、合うときだけ動きを決める（「お茶淹れてくるね」ならキッチンでお茶、驚いた話なら驚いた顔）。Sonic 自身にはツールを渡さないので、話すテンポは変わらない。場所とできることは [room.json](duplex_voice/web/room.json) に一か所で書き、ページと Haiku の両方が読む。部屋（Sonic）では生きものの居場所をサーバーが持ち、全員のページに同じ姿を見せる。後から入った人にも、そのときの居場所を送る。`--sonic-body sonic` にすると、Haiku ではなく Sonic 自身がツールで動かす。
+- **部屋の生きもの**：会話の画面の上に小さな部屋があり、声の主が丸い生きものとして中で過ごす。話すと手前に来て、言葉が吹き出しに出る。Opus に聞いている間は机に向かう。Sonic が何か言うたびに Claude Haiku が直前のやりとりを読み、合うときだけ動きを決める（「お茶淹れてくるね」ならキッチンでお茶、驚いた話なら驚いた顔）。Sonic 自身にはツールを渡さないので、話すテンポは変わらない。場所とできることは [room.json](duplex_voice/room.json) に一か所で書き、ページと Haiku の両方が読む。部屋（Sonic）では生きものの居場所をサーバーが持ち、全員のページに同じ姿を見せる。後から入った人にも、そのときの居場所を送る。`--sonic-body sonic` にすると、Haiku ではなく Sonic 自身がツールで動かす。
 - Sonic の接続は 8 分が上限なので、6 分半で切れ目を待って新しい接続に履歴を引き継ぐ。履歴が長くなったら Claude Haiku が要約する。
 
 ## 手元で動かす
 
 ```bash
 uv sync
+(cd web && npm ci && npm run build)   # 画面をビルドする（duplex_voice/web/ にできる。Node 22.12 以上）
 # VOICEVOX エンジンを 127.0.0.1:50021 で動かしておく
 .venv/bin/python -m duplex_voice --sonic --sonic-voice voicevox \
     --sonic-transcribe --sonic-asides over --web-search --aws-profile PROFILE
 ```
 
-http://127.0.0.1:8787 を開く。
+http://127.0.0.1:8787 を開く。画面を直しながら試すときは、サーバーを動かしたまま `cd web && npm run dev` で Vite から配る（`DUPLEX_SERVER` でサーバーの場所。既定は `http://127.0.0.1:8787`）。
 
 - AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える資格情報。`--aws-profile`（なければ `AWS_PROFILE` や既定）のプロファイルを botocore が読む（`aws login`、SSO なども）。
 - Claude：既定は Anthropic の API（`ant auth login` か `ANTHROPIC_API_KEY`）。`--claude bedrock` で Bedrock 経由になる。
@@ -121,7 +122,7 @@ flowchart LR
   - 同じイメージで Runtime が 2 つある。1 つの Runtime は JWT と SigV4 の片方しか受け付けないため。コンテナは Runtime ごとに別なので、ページとスクリプトで同じ部屋名を使っても同じ会話には入らない。
   - **JWT 認証**（`deploy/terraform/cognito.tf`）：人が使う。ページが Cognito でログインし、トークンを付けて直接つなぐ。
   - **IAM 認証**（`deploy/terraform/main.tf`）：スクリプトから試すときに使う。AWS の資格情報で署名する。
-- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の場所）を `build/page/` に作る。静的に配るだけでよい（[direct.js](duplex_voice/web/direct.js)）。
+- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の場所）を `build/page/` に作る。静的に配るだけでよい（[direct.ts](web/src/direct.ts)）。
 - **Cognito**：ユーザーは管理者が入れる。自分で登録はできない。Entra ID とのつなぎ込みはまだ（[docs/cognito.md](docs/cognito.md)）。
 - **Lambda**：VOICEVOX のエンジンだけ（`deploy/Dockerfile.voicevox-lambda`）。公式イメージに Lambda Web Adapter を足したもので、関数 URL から署名付きで呼ぶ。arm64、10GB、4 スレッド、応答はできた分から返す。
 
@@ -179,12 +180,13 @@ terraform apply -var claude=anthropic -var image_tag=TAG \
 - `duplex_voice/websearch.py` AgentCore の Web 検索
 - `duplex_voice/aws.py` AWS の資格情報（botocore がプロファイルかコンテナのロールから取る）
 - `duplex_voice/remote.py` スクリプトから Runtime へ（SigV4 の署名、部屋のセッション）
-- `duplex_voice/web/direct.js` ページから Cognito でログインし、Runtime に直接つなぐ
-- `duplex_voice/web/room.js` `room.json` 会話の画面の部屋：声の主が中で過ごし、話すと手前に来て吹き出しで話す。Opus が考える間は机に向かう
+- `web/src/direct.ts` ページから Cognito でログインし、Runtime に直接つなぐ
+- `web/src/room/` `duplex_voice/room.json` 会話の画面の部屋：声の主が中で過ごし、話すと手前に来て吹き出しで話す。Opus が考える間は机に向かう
 - `duplex_voice/character.py` 部屋の生きものを、声の主の言ったことに合わせて Haiku が動かす
 - `duplex_voice/probe.py` Runtime の中で CPU と合成の速さを測る
 - `duplex_voice/server.py` 起動とフラグ
 - `duplex_voice/conversation.py` `vad.py` `text.py` `llm.py` 最初のパイプライン（認識 → Haiku → 声、先回りと割り込み）
-- `duplex_voice/web/` 画面（マイクと再生は AudioWorklet）
+- `web/` 画面（TypeScript + React、Vite でビルド。マイクと再生は AudioWorklet）。`src/conversation.ts` が状態、`src/engines/` がサーバーとのやりとり、`src/protocol.ts` がメッセージの型、`src/components/` が表示
+- `duplex_voice/web/` ビルドした画面（git には入れない）
 - `deploy/` コンテナと Terraform
 - `scripts/sim_client.py` 録音した声で最初のパイプラインを試す
