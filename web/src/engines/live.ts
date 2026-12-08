@@ -58,6 +58,9 @@ export class Live implements Engine {
   private earlier: number | null = null; // where the summary of what came before goes
   private moveTimer: ReturnType<typeof setTimeout> | undefined;
   private moving = false;
+  // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
+  // an engine is one conversation, and nothing of it is to reach the page once it is over, or the next one.
+  private over = new AbortController();
 
   constructor(private c: Conversation, private setup: Setup) {}
 
@@ -137,10 +140,10 @@ export class Live implements Engine {
       this.moving = true;
       try {
         const turns = this.turns.slice(-6).map(({ role, text }) => ({ role, text }));
-        const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }) });
+        const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }), signal: this.over.signal });
         const moved: CharacterMove | null = response.ok ? await response.json() : null;
-        if (moved) void this.c.scene.event(moved);
-      } catch {} // the conversation goes on without it
+        if (moved && !this.dropped) void this.c.scene.event(moved);
+      } catch {} // the conversation goes on without it, or is over
       finally { this.moving = false; }
     }, 300);
   }
@@ -153,17 +156,19 @@ export class Live implements Engine {
     c.activity({ text: "Opus に質問している", key: `ask-${delegation.id}` });
     // The event names no task: the transcript so far is what there is to answer.
     await new Promise((resolve) => setTimeout(resolve, 150)); // the last words' transcript may still be arriving
+    if (this.dropped) return;
     const turns = this.turns.map(({ role, text }) => ({ role, text }));
     let first = true;
     try {
-      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }) });
+      // Given up with the conversation: the server then asks opus no further.
+      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }), signal: this.over.signal });
       if (!response.ok || !response.body) throw new Error(`api/live/delegate ${response.status}`);
       // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
       const lines = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = "";
       for (;;) {
         const { value, done } = await lines.read();
-        if (done) break;
+        if (done || this.dropped) break;
         pending += value;
         for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
           const { text, activity }: { text?: string; activity?: string } = JSON.parse(pending.slice(0, end));
@@ -223,6 +228,7 @@ export class Live implements Engine {
   private event(event: LiveEvent): void {
     const { c } = this;
     if (event.type === "room.members") c.members(event.members, event.floor, this.me);
+    else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
     else if (event.type === "room.summary") {
       if (this.earlier != null) c.patchTurn(this.earlier, { text: event.text || "前の話は要約できませんでした。" });
@@ -234,7 +240,8 @@ export class Live implements Engine {
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
     else if (event.type === "opus") this.opus = true;
     else if (event.type === "session.delegation.created") {
-      this.delegated(event.delegation).catch((error) => c.error(`裏の係に聞けませんでした: ${error}`));
+      // (Given up because the conversation ended, it is nobody's problem.)
+      this.delegated(event.delegation).catch((error) => this.dropped || c.error(`裏の係に聞けませんでした: ${error}`));
     } else if (event.type === "session.closed") {
       if (event.usage?.seconds != null) c.setTiming(`利用 ${Math.round(event.usage.seconds)} 秒`);
       this.log(`live session closed: ${JSON.stringify(event.usage ?? {})} ${event.reason ?? ""}`);
@@ -311,7 +318,8 @@ export class Live implements Engine {
     let id = 0, pushed = 0, since = 0, running = false, started = false;
     sound.onPlayer((event) => { if (event.type === "idle") running = false; });
     socket.onopen = () => socket.send(JSON.stringify({
-      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? settings.gate : undefined,
+      // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
+      type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
@@ -319,6 +327,7 @@ export class Live implements Engine {
         const event: LiveEvent = JSON.parse(data);
         if (event.type === "session.started") {
           this.me = event.name ?? null;
+          if (event.gate != null) c.gateNow(event.gate); // the room's, which one who came in later did not choose
           started = true;
           c.setState("idle");
         } else if (event.type === "clear") {
@@ -386,17 +395,22 @@ export class Live implements Engine {
     session.stats = setInterval(() => this.stats(peer).catch(() => {}), 15000);
 
     await peer.setLocalDescription(await peer.createOffer());
-    if (peer.iceGatheringState !== "complete") {
+    const { signal } = this.over;
+    if (peer.iceGatheringState !== "complete" && !signal.aborted) {
       await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("接続の準備が時間切れになりました。")), 10000);
+        const settle = (how: () => void) => { clearTimeout(timeout); how(); };
         peer.addEventListener("icegatheringstatechange", () => {
-          if (peer.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); }
+          if (peer.iceGatheringState === "complete") settle(resolve);
         });
+        signal.addEventListener("abort", () => settle(() => reject(signal.reason)), { once: true });
       });
     }
+    signal.throwIfAborted(); // ended while it was being got ready: no session is asked for
     const response = await fetch("api/live/session", {
       method: "POST",
       body: JSON.stringify({ sdp: peer.localDescription!.sdp, persona: settings.persona, voice: settings.speaker }),
+      signal,
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error ?? response.status);
@@ -440,6 +454,7 @@ export class Live implements Engine {
   drop(): void {
     if (this.dropped) return;
     this.dropped = true;
+    this.over.abort();
     clearTimeout(this.closing);
     clearTimeout(this.quiet);
     clearTimeout(this.moveTimer);

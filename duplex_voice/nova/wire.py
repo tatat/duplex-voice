@@ -136,6 +136,7 @@ class Link:
         self.fresh = bool(told)
         self.role, self.stage = "", ""
         self.speaker: Any = None
+        self.gone = False  # its end has been told to the conversation, which is said once
         self._lock = asyncio.Lock()  # events of one content block must not be interleaved with another's
 
     async def send(self, *events: dict) -> None:
