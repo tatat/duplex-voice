@@ -204,7 +204,7 @@ async def think(turns: list[dict], question: str = "", tell=None) -> AsyncIterat
         for _ in range(4):  # an answer, or searches and then an answer
             async with llm.client().beta.messages.stream(
                 model=llm.DEEP,
-                max_tokens=2000,  # thinking counts toward it
+                max_tokens=8000,  # thinking counts toward it; the prompt sets the reply's length
                 system=system,
                 messages=messages,
                 tools=[websearch.TOOL] if websearch.enabled() else [],

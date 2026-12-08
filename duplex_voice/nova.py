@@ -98,7 +98,7 @@ async def unasked(turns: list[dict]) -> str:
     before, after = "\n".join(line(turn) for turn in turns[:last]), "\n".join(line(turn) for turn in turns[last:])
     response = await llm.client().messages.create(
         model=llm.FAST,
-        max_tokens=200,
+        max_tokens=1000,
         system=_WATCH,
         messages=[{"role": "user", "content": (f"その前:\n{before}\n\n" if before else "") + f"最後のやりとり:\n{after}\n\nいま裏の係に聞いている最中の質問: なし"}],
         tools=[_REPORT],
@@ -645,9 +645,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t)}" for t in turns[base["upto"]:upto])
         known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
         reply = await llm.client().messages.create(
-            model=llm.FAST, max_tokens=800, system=_RECAP if readers else _SUMMARY,
+            model=llm.FAST, max_tokens=4000, system=_RECAP if readers else _SUMMARY,
             messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
-            # Left to think, it now and then thinks its 800 tokens away over something odd in the talk, and writes nothing.
+            # Left to think, it now and then thinks the tokens it may write away over something odd in the talk, and writes nothing.
             thinking={"type": "disabled"},
         )
         text = "".join(block.text for block in reply.content if block.type == "text").strip()
