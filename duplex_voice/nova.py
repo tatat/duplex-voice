@@ -70,23 +70,34 @@ _INSTRUCTIONS = """{persona}
 - 話すのは相手に向けた言葉だけ。JSON、かっこ、記号の並びは決して口にしない。
 - 裏の係の答えが届いたら、言い足さずに、自分の口調で短く伝える。"""
 
-_WATCH = """あなたは、音声会話の見張り役です。assistant は、知識、計算、調べもの、考える必要のある質問には自分で答えず、裏の係に聞く決まりです。聞いたときは、その発言に「［裏の係に聞いた: …］」と付いています。
+_WATCH = """あなたは、音声会話の見張り役です。assistant は、知識、計算、調べもの、考える必要のある質問には自分で答えず、裏の係に聞く決まりです。裏の係に聞いて答えを伝えた発言には「［裏の係に聞いた: …］」が付いています。
 
-「最後のやりとり」に、裏の係に聞くべきなのに聞かれていないことがあるかを判定して、report を呼んでください。「その前」は、話の流れを知るためだけに読みます。その前の質問が答えられていなくても、取り上げません。次のどちらかのときだけ、question を書きます。
-1. assistant の最後の発言が「裏の係に聞いている」「調べている」「聞いてみる」「待ってほしい」のように、裏の係の答えを待っているように言っているのに、いま裏の係に聞いている最中の質問がない（下に「なし」とある）。待っている答えは来ないので、前に同じことを聞いて答えを伝えてあっても、これに当たる。question には、user がいま知りたがっていることを、もう一度調べる頼みとして書く（「…を、もう一度調べて」）。
-2. user の最後の発言が、知識や調べものの質問や頼みなのに、assistant の最後の発言がそれに答えておらず、裏の係にも聞いていない。assistant がその前の別の質問の答えだけを伝えたとき（付いている「裏の係に聞いた」が、user の最後の質問とは別のこと）や、聞き流したとき。
+「最後のやりとり」を読んで report を呼びます。「その前」は話の流れを知るためだけに読み、その前の質問が答えられていなくても取り上げません。question を書くのは、次の A か B にはっきり当たるときだけです。
 
-question は、user が最後の発言で知りたがっていることを、前の流れから言葉を補って、user が assistant に頼む短い一文として書きます（「…を教えて」）。
-それ以外は question を空にします。雑談、相づち、感想。すでに伝えた答えへの催促に「もう伝えた」と返した。assistant が自分で答えた。いま裏の係に聞いている最中。迷ったら空にします。"""
+A. 言っただけ。assistant の最後の発言が、自分がいま裏の係に聞いている最中だ、調べている最中だ、答えが届くまで待ってほしい、と言っている（「裏の係に聞いているのだ」「いま調べてるところ」「もう少し待ってほしい」）。しかし実際には何も聞いていない（下に「いま裏の係に聞いている最中の質問: なし」とある）。
+  - 最後の発言に「［裏の係に聞いた: …］」が付いているときは、当たらない。聞いて、答えを伝え終えている。発言の中の「調べてみる」「待って」は、その答えを待つあいだに言った言葉。
+  - 「分からなかった」「見つからなかった」「まだ情報が出ていないのかもしれない」「また教えてほしい」「公式の情報を見てほしい」は、答えを待っているのではないので、当たらない。
+B. 取りこぼし。user の最後の発言が知識や調べものの質問や頼みなのに、assistant の最後の発言はそれに触れていない（その前の別の質問の答えだけを伝えた、聞き流した）。
+  - assistant の最後の発言に付いている「［裏の係に聞いた: …］」が、user の最後の質問とは別のことなら、その発言は前の質問への答え。主語がなくても、user の最後の質問への答えとは読まない。これは B に当たる。
+  - user の最後の発言が、質問や頼みの形をしていること。user が自分の考えや推測、事情を述べただけ（「…かもしれない」「…の話だから」）なら、当たらない。
+  - assistant がその質問に答えた、分からないと答えた、聞き返した、相づちや同意を返した、のどれかなら、当たらない。
+
+A のときは、user がいま知りたがっていることを、もう一度調べる頼みとして書きます（「…を、もう一度調べて」）。B のときは、user の最後の質問を、前の流れから言葉を補って書きます（「…を教えて」）。
+当たらないときは question を空文字にします。雑談、相づち、感想、礼は当たりません。迷ったら空にします。"""
 _REPORT = {
     "name": "report",
     "description": "裏の係に聞くべきなのに聞かれていない質問を知らせる。なければ question を空にする。",
-    "input_schema": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
+    "input_schema": {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["none", "A", "B"], "description": "A に当たれば A、B に当たれば B、どちらでもなければ none"},
+        "question": {"type": "string"},
+    }, "required": ["kind", "question"]},
 }
+_WAITING = re.compile(r"待|聞い|調べ|確認|考え|探し")  # what a voice that says it is waiting for the expert says
 
 
-async def unasked(turns: list[dict]) -> str:
-    """What the voice should have asked the expert in its last exchange and did not, by the fast model; empty for nothing.
+async def unasked(turns: list[dict]) -> tuple[str, str]:
+    """What the voice should have asked the expert in its last exchange and did not, by the fast model: which of the
+    two it is (A: it said it was asking; B: it let the user's question go by) and the question; ("", "") for nothing.
 
     ``turns``: the last few, {role, text, asked?}, asked being what the expert was asked for an assistant's turn.
     """
@@ -106,7 +117,12 @@ async def unasked(turns: list[dict]) -> str:
         thinking={"type": "disabled"},
     )
     call = next((block for block in response.content if block.type == "tool_use"), None)
-    return str(call.input.get("question") or "").strip() if call else ""
+    kind, question = (call.input.get("kind"), str(call.input.get("question") or "").strip(" 　\"'「」『』")) if call else ("", "")
+    if kind not in ("A", "B") or (kind == "A" and (turns[-1].get("asked") or not _WAITING.search(turns[-1]["text"]))):
+        if question:
+            print(f"  (the watcher's {kind} not taken up: {question})", flush=True)
+        return "", ""  # the fast model alone takes too much for a promise: the voice must have said it in so many words
+    return (kind, question) if len(_plain(question)) > 3 else ("", "")  # now and then, for nothing, a pair of quotation marks
 
 
 _DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
@@ -786,10 +802,14 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     recent = [{"role": t["role"], "text": spoken(t), **({"asked": t["asked"]} if t.get("asked") else {})}
                               for t in turns[-6:] if t["text"].strip()]
                     try:
-                        question = await unasked(recent)
+                        kind, question = await unasked(recent)
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
                         print(f"  (not watched: {error})", flush=True)
-                        question = ""
+                        kind, question = "", ""
+                    if kind == "B":
+                        # Let go by: the user's own words again. Left to word the question, the fast model
+                        # now and then words the one before it, which has been answered.
+                        question = last["text"].strip() or question
                     # Written to while it speaks, the voice takes itself to be cut in on, and what it was saying is dropped.
                     patience = time.monotonic() + 20
                     while question and time.monotonic() < patience and (not lines.empty() or time.monotonic() < state["until"] + 0.3):
@@ -807,6 +827,8 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                             {"textInput": {"promptName": prompt, "contentName": name, "content": question}},
                             {"contentEnd": {"promptName": prompt, "contentName": name}},
                         )
+                    elif question:
+                        print(f"  (the watcher's question came too late to be put: {question})", flush=True)
                 if not watching["again"]:
                     break
         finally:
@@ -1219,6 +1241,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 break
             recovered = time.monotonic()
             print(f"sonic stream ended by itself ({reason}): starting another", flush=True)
+            if state["opus"]:
+                print("  (the answer the expert had given it went with it: not told)", flush=True)
+                state["opus"] = False
             tell("接続が切れたので、つなぎ直している", "renew")
             try:
                 await switch()
