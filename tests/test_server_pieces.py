@@ -218,6 +218,8 @@ def test_what_the_server_began_is_ended_with_it(monkeypatch):
         assert engine.asked == 1 and engine.killed  # asked to end, and made to when it did not
 
     asyncio.run(scenario())
+
+
 def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
     async def scenario():
         asked: list[str] = []
