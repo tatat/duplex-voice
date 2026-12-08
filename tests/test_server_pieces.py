@@ -187,6 +187,8 @@ def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
         director.said([{"role": "assistant", "text": "third"}])  # the room's last words, as it closes
         await asyncio.sleep(0)
         assert asked == ["first"] and ended == ["first"] and not told and not director.busy
+
+
 def asked(method: str, path: str, **headers: str) -> web.Request:
     return make_mocked_request(method, path, headers={"Host": "127.0.0.1:8787", **headers})
 
@@ -247,6 +249,8 @@ def test_opus_is_asked_no_further_for_a_page_that_has_left(monkeypatch, parts):
                 await closed.wait()
 
     asyncio.run(scenario())
+
+
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
 def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
     (tmp_path / "index.html").write_text("")
