@@ -120,6 +120,7 @@ class Room:
         self.many = False  # whether more than one has ever been in it: then who said what is kept
         self.count = 0
         self.floor: str | None = None  # whose microphone the model hears, by name
+        self.gate: bool | None = None  # whether it is a meeting now (the model answers when named); None: it cannot be one
 
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
         """To everyone in the room, or to those named (who get it at once, held or not).
@@ -152,11 +153,12 @@ ROOMS: dict[str, Room] = {}
 
 
 def room_now(key: str) -> dict:
-    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None}``."""
+    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None}``, and
+    ``"gate"``, whether it is a meeting, where a conversation is going on that says so."""
     room = ROOMS.get(key)
     if room is None or room.task is None or room.task.done():
         return {"members": [], "floor": None}
-    return {"members": [p.name for p in room.members], "floor": room.floor}
+    return {"members": [p.name for p in room.members], "floor": room.floor, **({} if room.gate is None else {"gate": room.gate})}
 
 
 def room_key(asked: str | None) -> str:

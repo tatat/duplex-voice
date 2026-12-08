@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 from . import llm, websearch
@@ -38,7 +38,7 @@ _SENTENCE = re.compile(r"[。！？!?]")
 SEARCHES = 2  # as the prompt says
 
 
-async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None) -> AsyncIterator[str]:
+async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None) -> AsyncGenerator[str]:
     """Opus on what the voice model handed over, from the transcript so far (``turns``: ``[{"role", "text"}]``).
 
     Two parts at most: the first sentence as soon as it is written, so the
