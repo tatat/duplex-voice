@@ -124,6 +124,14 @@ def client() -> anthropic.AsyncAnthropic:
     return _client
 
 
+async def close() -> None:
+    """The process's client, if one was made, is closed: as the server stops."""
+    global _client
+    made, _client = _client, None
+    if made is not None:
+        await made.close()
+
+
 def federate(region: str, profile: str | None) -> None:
     """Anthropic's API with no key, by Workload Identity Federation: AWS STS signs a short-lived token saying which
     role this is, and the SDK trades it for an Anthropic token, again before each runs out. The rule, organization,

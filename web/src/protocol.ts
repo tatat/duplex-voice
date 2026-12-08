@@ -19,6 +19,8 @@ export interface Speakers {
 export interface Present {
   members: string[];
   floor: string | null;
+  /** Whether the conversation going on in the room is a meeting; absent where none is, or it cannot be one. */
+  gate?: boolean;
 }
 
 // --- The first pipeline (conversation.py): recognizer, Claude, a speech engine, over /ws.
@@ -84,7 +86,9 @@ export interface CharacterMove {
 }
 
 export type LiveEvent =
-  | { type: "session.started"; name?: string; room?: string }
+  | { type: "session.started"; name?: string; room?: string; gate?: boolean | null }
+  /** The room is a meeting from here on, or no longer one: whoever switched it. */
+  | { type: "room.gate"; on: boolean }
   | { type: "clear" }
   | ({ type: "room.members"; many?: boolean } & Present)
   | { type: "room.history"; turns: { role: "user" | "assistant"; text: string; name?: string; id?: number }[]; earlier: boolean }

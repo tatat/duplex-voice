@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 
 from duplex_voice import character, live, probe, remote, server
 
@@ -159,3 +160,161 @@ def test_a_voice_that_does_not_come_is_said_with_the_reason(monkeypatch):
         await server._voiced(cast(Any, {"ready": asyncio.Event()}))  # no VOICEVOX to wait for: Nova Sonic's own voice
 
     asyncio.run(scenario())
+
+
+def test_the_probe_is_open_only_where_it_was_asked_for():
+    class Asked:
+        can_read_body = True
+
+        def __init__(self, probe: bool) -> None:
+            self.app = {"args": server.arguments(["--sonic", "--runtime", *(["--probe"] if probe else [])])}
+
+        async def json(self) -> Any:
+            return {"op": "probe", "speaker": "x"}
+
+    async def scenario():
+        closed = await server._invocations(cast(Any, Asked(False)))
+        opened = await server._invocations(cast(Any, Asked(True)))
+        assert closed.status == 403 and opened.status == 400  # refused at the door; let in, and told what it asked wrongly
+
+    asyncio.run(scenario())
+
+
+def test_what_the_server_began_is_ended_with_it(monkeypatch):
+    async def scenario():
+        ended: list[str] = []
+
+        async def going(name: str) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(name)
+
+        class Engine:
+            def __init__(self) -> None:
+                self.asked, self.killed = 0, False
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                self.asked += 1
+
+            def wait(self, within=None):
+                if within is not None and not self.killed:
+                    raise server.subprocess.TimeoutExpired("voicevox", within)
+                return 0
+
+            def kill(self) -> None:
+                self.killed = True
+
+        engine = Engine()
+        app: dict = {"clips": {3: asyncio.ensure_future(going("clips"))}, "engine": engine}
+        for name in ("watchdog", "engine_wait", "warm"):
+            app[name] = asyncio.ensure_future(going(name))
+        await asyncio.sleep(0)
+        await server._stop(cast(Any, app))
+        assert sorted(ended) == ["clips", "engine_wait", "warm", "watchdog"]
+        assert engine.asked == 1 and engine.killed  # asked to end, and made to when it did not
+
+    asyncio.run(scenario())
+
+
+def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
+    async def scenario():
+        asked: list[str] = []
+        told: list[dict] = []
+        ended: list[str] = []
+
+        async def direct(turns):
+            asked.append(turns[-1]["text"])
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(turns[-1]["text"])
+
+        async def send(event):
+            told.append(event)
+
+        monkeypatch.setattr(character, "direct", direct)
+        director = character.Director(send)
+        director.said([{"role": "assistant", "text": "first"}])
+        director.said([{"role": "assistant", "text": "second"}])  # waiting behind the first
+        await asyncio.sleep(0)
+        await director.close()
+        director.said([{"role": "assistant", "text": "third"}])  # the room's last words, as it closes
+        await asyncio.sleep(0)
+        assert asked == ["first"] and ended == ["first"] and not told and not director.busy
+
+
+def asked(method: str, path: str, **headers: str) -> web.Request:
+    return make_mocked_request(method, path, headers={"Host": "127.0.0.1:8787", **headers})
+
+
+def test_only_this_servers_own_page_may_open_its_sockets_and_post_to_it():
+    async def scenario():
+        async def handler(request):
+            return web.Response(text="let in")
+
+        async def let_in(request: web.Request) -> bool:
+            try:
+                return (await server._same_origin(request, handler)).text == "let in"
+            except web.HTTPForbidden:
+                return False
+
+        socket = {"Upgrade": "websocket", "Connection": "Upgrade"}
+        assert await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:8787", **socket))  # its own page
+        assert await let_in(asked("GET", "/ws", **socket))  # a script: no browser, no Origin
+        assert not await let_in(asked("GET", "/ws", Origin="https://elsewhere.example", **socket))
+        assert not await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
+        assert not await let_in(asked("GET", "/ws", Origin="null", **socket))  # a page from a file, or boxed in
+        assert not await let_in(asked("POST", "/api/live/delegate", Origin="https://elsewhere.example"))
+        assert await let_in(asked("POST", "/api/live/delegate", Origin="http://127.0.0.1:8787"))
+        assert await let_in(asked("GET", "/assets/index.js", Origin="https://elsewhere.example"))  # reading the page is nothing
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("parts", [0, 1])  # the page leaves before anything was written, or in the middle
+def test_opus_is_asked_no_further_for_a_page_that_has_left(monkeypatch, parts):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from duplex_voice import expert
+
+    async def scenario():
+        begun, closed = asyncio.Event(), asyncio.Event()
+
+        async def think(turns, question="", tell=None):
+            try:
+                begun.set()
+                for _ in range(parts):
+                    yield "はい。"
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(expert, "think", think)
+        monkeypatch.setattr(live, "GONE", 0.02)
+        app = web.Application()
+        app.add_routes(live.routes())
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/live/delegate", json={"turns": [{"role": "user", "text": "富士山の高さは？"}]})
+            if parts:
+                assert await response.content.readline() == '{"text": "はい。"}\n'.encode()
+            await begun.wait()
+            response.close()  # as a page does that ends its call: the request is given up
+            async with asyncio.timeout(2):
+                await closed.wait()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("")
+    monkeypatch.setattr(server, "WEB", tmp_path)
+
+    async def middlewares(*argv: str) -> int:
+        return len(server.application(server.arguments(list(argv))).middlewares)
+
+    assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares("--sonic", "--runtime")) + 1

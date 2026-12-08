@@ -68,3 +68,30 @@ def test_a_voice_made_faster_piece_by_piece_is_the_same_voice():
     pieces = b"".join(stretch.feed(voice[at : at + 960]) for at in range(0, len(voice), 960)) + stretch.flush()
     assert pieces == paced(voice, 1.25)
     assert stretch.feed(b"") == b"" and stretch.flush() == b""  # and the slate is clean
+
+
+def test_a_polly_request_given_up_keeps_its_slot_until_it_is_over():
+    import threading
+
+    from duplex_voice.tts import Polly
+
+    async def scene() -> None:
+        polly = Polly("ap-northeast-1", None)
+        polly._slots = asyncio.Semaphore(1)
+        let_go, begun = threading.Event(), threading.Event()
+
+        def slow() -> str:
+            begun.set()
+            let_go.wait(5)
+            return "first"
+
+        first = asyncio.ensure_future(polly._call(slow))
+        await asyncio.get_running_loop().run_in_executor(None, begun.wait)
+        first.cancel()  # the reply it was for was cut in on
+        second = asyncio.ensure_future(polly._call(lambda: "second"))
+        await asyncio.sleep(0.1)
+        assert not second.done()  # Polly is still at the first: the second does not go beside it
+        let_go.set()
+        assert await second == "second"
+
+    asyncio.run(scene())
