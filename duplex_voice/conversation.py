@@ -229,8 +229,9 @@ class Conversation:
             try:
                 self.speaker = int(message.get("speaker", self.options.speaker))
                 self.clips = await self._clips(self.speaker)
-            except (TypeError, ValueError) as error:  # not a voice there is
+            except (TypeError, ValueError) as error:  # not a voice there is: nothing to stay for
                 await self._send(type="error", message=f"その声では始められません: {error}")
+                await self.ws.close()
                 return
             self.recognizer = self._recognizer()
             self.backchannel = bool(message.get("backchannel", True))
@@ -590,8 +591,9 @@ class Conversation:
                     more, again = self.options.opener_more, len(pcm) / SAMPLE_RATE + self.options.opener_gap
                 else:
                     more = 0
-            if first and not self.endpointer.speaking:  # nothing to say came of it: the page is not left waiting
-                await self._send(type="state", state="idle")
+            # All of the reply has been sent, be it nothing: the page, which goes by this and not by its player
+            # having run dry (as it does between two phrases, or after a filler), is not left waiting.
+            await self._send(type="assistant_end")
         except ConnectionResetError:
             pass
         finally:

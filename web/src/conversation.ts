@@ -146,7 +146,10 @@ export class Conversation {
   // What the server (or the room's container on the Runtime) answers: its voices, and for a room who is in it.
   private async ask(): Promise<Speakers> {
     const direct = await directReady; // straight to the Runtime (direct.ts), or this page's own server
-    return direct ? directSpeakers(direct, this.room) : (await fetch(`api/speakers?room=${this.room}`)).json();
+    if (direct) return directSpeakers(direct, this.room);
+    const response = await fetch(`api/speakers?room=${this.room}`);
+    if (!response.ok) throw new Error(`api/speakers ${response.status}`);
+    return response.json();
   }
 
   private async load(): Promise<void> {
@@ -205,11 +208,17 @@ export class Conversation {
     }
   }
 
-  /** The microphone the conversation will use: the one chosen, if it is still there. */
+  /** The microphone the conversation will use: the one chosen, unless the list shows it is not there any more.
+   *  (Before the page may use a microphone a browser lists none by name: the one chosen is then asked for as it is.) */
   get mic(): string {
     const { mics, settings } = this.view;
-    return mics.some((mic) => mic.id === settings.mic) ? settings.mic : "";
+    return !mics.length || mics.some((mic) => mic.id === settings.mic) ? settings.mic : "";
   }
+
+  /** The microphone chosen was asked for and is not there: the conversation goes on with the browser's own. */
+  micGone = (): void => {
+    this.addTurn("error", "選んでいたマイクが見つからないため、既定のマイクを使います。");
+  };
 
   async listMics(): Promise<void> {
     const devices = (await navigator.mediaDevices?.enumerateDevices()) ?? [];
@@ -232,7 +241,7 @@ export class Conversation {
   }
 
   async logout(): Promise<void> {
-    await directLogout(await directReady);
+    await directLogout(await directReady.catch(() => null));
   }
 
   // --- Into a conversation, and out of it
@@ -267,7 +276,10 @@ export class Conversation {
     this.ticking();
     this.onLevel(0);
     this.scene.stop();
-    this.store.set({ state: "off", inCall: false, past: this.view.turns.length > 0 });
+    // Ended on a problem (the session could not begin, the connection broke): said on the lobby's card too,
+    // the log being below it.
+    const last = this.view.turns.at(-1);
+    this.store.set({ state: "off", inCall: false, past: this.view.turns.length > 0, notice: last?.kind === "error" ? last.text : "" });
     if (this.view.setup?.inRoom) void this.look();
   }
 

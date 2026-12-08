@@ -29,6 +29,8 @@ export type PipelineMessage =
   | { type: "state"; state: PipelineState }
   | { type: "user"; text: string; final?: boolean }
   | { type: "assistant_start" }
+  /** All of the reply has been sent (it may still be playing). */
+  | { type: "assistant_end" }
   | { type: "timing"; wait: number; asr: number }
   | { type: "pause" | "resume" | "clear" }
   | { type: "error"; message: string };

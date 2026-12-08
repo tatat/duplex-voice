@@ -319,6 +319,8 @@ export class RoomScene {
     this.following = false;
     this.creature.plan++;
     cancelAnimationFrame(this.frame);
+    this.creature.route?.done(false); // nothing will walk it to its end now: whoever waits for the arrival is told
+    this.creature.route = null;
   }
 
   said(turn: number, text: string, opus = false): void {

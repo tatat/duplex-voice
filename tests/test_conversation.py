@@ -20,9 +20,13 @@ class Socket:
 
     def __init__(self) -> None:
         self.sent: list[Any] = []
+        self.closed = False
 
     async def send_json(self, message: dict) -> None:
         self.sent.append(message)
+
+    async def close(self) -> None:
+        self.closed = True
 
     async def send_bytes(self, frame: bytes) -> None:
         length = struct.unpack("<I", frame[:4])[0]
@@ -108,6 +112,7 @@ def test_a_turn_is_answered_a_phrase_at_a_time(written):
         made, socket = await begun(Recognizer())
         await turn(made)
         assert [m["text"] for m in socket.sent if "id" in m] == ["そうだね。", "散歩に行こう。"]
+        assert socket.kinds()[-1] == "assistant_end"  # the page is told the reply is all there
         assert socket.kinds()[:2] == ["state idle", "user"]
 
     asyncio.run(scenario())
@@ -128,7 +133,7 @@ def test_a_reply_with_nothing_to_say_does_not_leave_the_page_waiting(written):
         written["deltas"] = ["（うなずく）"]
         made, socket = await begun(Recognizer())
         await turn(made)
-        assert "state thinking" in socket.kinds() and socket.kinds()[-1] == "state idle"
+        assert socket.kinds()[-2:] == ["state thinking", "assistant_end"]
         assert not any("id" in m for m in socket.sent)
 
     asyncio.run(scenario())
@@ -230,7 +235,7 @@ def test_a_voice_there_is_not_begins_nothing_and_nothing_is_made_for_it(written)
             talk = Conversation(cast(Any, socket), Recognizer, Voice(), lambda speaker: server._clips(app, speaker), Options())
             for asked in (7, 8, -1, None, "x"):
                 await talk._control({"type": "start", "speaker": asked})
-                assert socket.kinds()[-1] == "error" and not talk.started
+                assert socket.kinds()[-1] == "error" and not talk.started and socket.closed
             assert not made and not app["clips"]
             await talk._control({"type": "start", "speaker": 1})
             assert talk.started and made == 1 and list(app["clips"]) == [1]
