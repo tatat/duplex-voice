@@ -17,7 +17,7 @@ from typing import Any
 import aiohttp
 import numpy as np
 
-from .. import character, live, llm
+from .. import character, expert, llm, voice
 from ..recognizers import TranscribeSession
 from ..stretch import Stretch
 from . import prompts, speech, transcript, wire
@@ -53,7 +53,7 @@ class Session:
             self.clips_of = ("voicevox", self.speaker, self.holds)
         else:
             self.voice, self.speaker = str(self.asked["voice"]) if self.asked.get("voice") in dict(wire.VOICES) else wire.VOICES[0][0], 0
-            self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or live.PERSONA
+            self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or voice.PERSONA
             self.clips_of = self.voice
         # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
         # room: the page says so when the conversation starts, and may say otherwise at any time during it.
@@ -288,7 +288,7 @@ class Session:
             *wire.text(
                 "system",
                 "SYSTEM",
-                prompts.INSTRUCTIONS.format(persona=self.persona, pace=live.PACES[self.args.pace])
+                prompts.INSTRUCTIONS.format(persona=self.persona, pace=voice.PACES[self.args.pace])
                 + (character.BODY_TOOL if self.args.sonic_body == "sonic" else character.BODY)
                 + (prompts.MEETING.format(name=self.names[0]) if self.names else "")
                 + (prompts.ROOM if self.room.many else "")
@@ -505,7 +505,7 @@ class Session:
             # Telling a repeated question from another one by its wording is not reliable (a rephrasing is
             # missed, two questions of one pattern are taken for one), and the conversation survives it.
             self.tell(f"Opus に質問: {question}", key)
-            answer = asyncio.ensure_future(_whole(live.think(await self.script(), question, tell=self.tell)))
+            answer = asyncio.ensure_future(_whole(expert.think(await self.script(), question, tell=self.tell)))
             clips = speech.HOLD.get(self.clips_of)
             if clips and not self.state["speaking"]:
                 # Never the one said last: the same words twice running sound like a machine.

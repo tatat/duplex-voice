@@ -191,7 +191,9 @@ uv run pytest                                 # テスト
   - `speech.py` `asides.py` `watcher.py` 読み上げとつなぎの言葉、相づちの聞き分け、聞かれなかった質問の見張り
   - `prompts.py` モデルに渡す文面
 - `tests/` 記録・要約・小さな部品のテスト
-- `duplex_voice/live.py` GPT-Live の中継と、裏で考える係（Opus）
+- `duplex_voice/live.py` GPT-Live の中継
+- `duplex_voice/expert.py` 裏で考える係（Opus）。GPT-Live と Nova Sonic のどちらからも聞かれる
+- `duplex_voice/voice.py` 声のモデルに共通の人物設定と話す速さ
 - `duplex_voice/tts.py` VOICEVOX（手元、または Lambda の URL）と Polly
 - `duplex_voice/recognizers.py` Whisper と Transcribe
 - `duplex_voice/websearch.py` AgentCore の Web 検索
