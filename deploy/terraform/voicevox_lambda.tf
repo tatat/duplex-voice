@@ -3,7 +3,7 @@
 #
 #   terraform apply -target=aws_ecr_repository.voicevox     # 1. where the images go
 #   ../push-voicevox.sh                                     # 2. build and push both
-#   terraform apply                                         # 3. the functions
+#   terraform apply                                         # 3. the functions (again after each push: it takes up what was built)
 
 variable "voicevox_lambda_memory" {
   description = "MB of memory for the VOICEVOX functions: Lambda gives processors in proportion (10240: 6 vCPUs)."
@@ -18,6 +18,27 @@ locals {
 resource "aws_ecr_repository" "voicevox" {
   name         = "duplex-voice-voicevox"
   force_delete = true
+}
+
+# push-voicevox.sh moves the two tags to what it built: what they pointed at before goes after a week.
+resource "aws_ecr_lifecycle_policy" "voicevox" {
+  repository = aws_ecr_repository.voicevox.name
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "what a tag was moved away from"
+      selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 7 }
+      action       = { type = "expire" }
+    }]
+  })
+}
+
+# What each tag points at now. A function keeps the image its tag named when it was made, and Terraform sees no
+# change in a tag that was moved: named by what it is, a rebuilt image is a change, and the next apply takes it up.
+data "aws_ecr_image" "voicevox" {
+  for_each        = local.voicevox_lambda
+  repository_name = aws_ecr_repository.voicevox.name
+  image_tag       = each.key
 }
 
 resource "aws_iam_role" "voicevox_lambda" {
@@ -38,7 +59,7 @@ resource "aws_lambda_function" "voicevox" {
   function_name = "duplex-voice-voicevox-${each.key}"
   role          = aws_iam_role.voicevox_lambda.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.voicevox.repository_url}:${each.key}"
+  image_uri     = "${aws_ecr_repository.voicevox.repository_url}@${data.aws_ecr_image.voicevox[each.key].image_digest}"
   architectures = [each.value]
   memory_size   = var.voicevox_lambda_memory
   timeout       = 120

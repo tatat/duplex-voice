@@ -85,9 +85,15 @@ async def _start(app: web.Application) -> None:
                         await app["tts"].synthesize("あ", 3 if args.speaker is None else args.speaker)
                         app["ready"].set()
                         return
-                    except Exception:  # noqa: BLE001 - not yet
+                    except Exception as error:  # noqa: BLE001 - not yet
+                        # Why not, each time the reason is another: refused (a signature, a wrong address) reads
+                        # unlike not there yet, and neither is to be found out by waiting.
+                        why = f"{type(error).__name__}: {error}"
+                        if why != app.get("voiceless"):
+                            app["voiceless"] = why
+                            print(f"  (VOICEVOX not ready at {args.tts_url}: {why})", flush=True)
                         await asyncio.sleep(0.5)
-                print(f"VOICEVOX does not answer at {args.tts_url}", flush=True)
+                print(f"VOICEVOX does not answer at {args.tts_url}: {app.get('voiceless')}", flush=True)
 
             if args.runtime:
                 app["engine_wait"] = asyncio.ensure_future(engine())
@@ -236,6 +242,16 @@ async def _ping(request: web.Request) -> web.Response:
     return web.json_response({"status": "HealthyBusy" if request.app["talking"] else "Healthy", "time_of_last_update": int(time.time())})
 
 
+async def _voiced(app: web.Application) -> None:
+    """VOICEVOX answers, where it reads what is said: waited for as a container starts, and said, with the reason, if it does not come."""
+    if "tts" not in app:
+        return
+    try:
+        await asyncio.wait_for(app["ready"].wait(), 120)
+    except TimeoutError:
+        raise web.HTTPServiceUnavailable(text=f"VOICEVOX is not answering: {app.get('voiceless', 'no reason known yet')}") from None
+
+
 async def _invocations(request: web.Request) -> web.Response:
     """AgentCore Runtime's one HTTP door: what a page would otherwise ask with a GET."""
     try:
@@ -245,8 +261,7 @@ async def _invocations(request: web.Request) -> web.Response:
     if not isinstance(asked, dict):
         return web.json_response({"error": "a JSON object is asked for"}, status=400)
     if asked.get("op") == "speakers":
-        if "tts" in request.app:
-            await asyncio.wait_for(request.app["ready"].wait(), 120)
+        await _voiced(request.app)
         return await _speakers(request, asked.get("room"))
     if asked.get("op") == "probe":
         try:
@@ -259,8 +274,7 @@ async def _invocations(request: web.Request) -> web.Response:
 async def _runtime_socket(request: web.Request) -> web.WebSocketResponse:
     request.app["talking"] += 1
     try:
-        if "tts" in request.app:
-            await asyncio.wait_for(request.app["ready"].wait(), 120)
+        await _voiced(request.app)
         return await nova.socket(request)
     finally:
         request.app["talking"] -= 1

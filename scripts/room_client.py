@@ -49,10 +49,10 @@ class Page:
 
 
 async def synthesize(http: aiohttp.ClientSession, engine: str, text: str, speaker: int) -> np.ndarray:
-    async with http.post(f"{engine}/audio_query", params={"text": text, "speaker": speaker}) as response:
+    async with http.post(f"{engine}/audio_query", params={"text": text, "speaker": speaker}, raise_for_status=True) as response:
         query = await response.json()
     query.update(outputSamplingRate=RATE, outputStereo=False)
-    async with http.post(f"{engine}/synthesis", params={"speaker": speaker}, json=query) as response:
+    async with http.post(f"{engine}/synthesis", params={"speaker": speaker}, json=query, raise_for_status=True) as response:
         wav = await response.read()
     return np.frombuffer(wav[44:], dtype=np.int16)
 
@@ -145,6 +145,8 @@ async def main() -> None:
                 page.speech = await synthesize(http, args.engine, step["text"], page.voice)
                 log(page.name, f"says {step['text']}  ({len(page.speech) / RATE:.1f} s)")
                 while len(page.speech):
+                    if any(task.done() for task in page.tasks):  # nobody is left to send it
+                        raise SystemExit(f"{page.name}: the connection closed while it was speaking")
                     await asyncio.sleep(0.05)
             elif "quiet" in step:
                 await asyncio.sleep(step["quiet"])

@@ -6,7 +6,7 @@ from typing import Any, cast
 import pytest
 from aiohttp import web
 
-from duplex_voice import character, live, probe, remote
+from duplex_voice import character, live, probe, remote, server
 
 
 def test_only_moves_the_page_knows_are_passed_on():
@@ -141,5 +141,21 @@ def test_two_measurements_do_not_start_two_engines_on_the_port(monkeypatch):
         monkeypatch.setattr(probe, "_another", another)
         await asyncio.gather(*(probe.run({"threads": 1}, None) for _ in range(3)))
         assert most == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_voice_that_does_not_come_is_said_with_the_reason(monkeypatch):
+    async def scenario():
+        async def at_once(waiting, seconds):
+            waiting.close()
+            raise TimeoutError
+
+        monkeypatch.setattr(server.asyncio, "wait_for", at_once)
+        app: Any = {"tts": object(), "ready": asyncio.Event(), "voiceless": "ClientResponseError: 403, message='Forbidden'"}
+        with pytest.raises(web.HTTPServiceUnavailable) as refused:
+            await server._voiced(app)
+        assert "403" in (refused.value.text or "")
+        await server._voiced(cast(Any, {"ready": asyncio.Event()}))  # no VOICEVOX to wait for: Nova Sonic's own voice
 
     asyncio.run(scenario())

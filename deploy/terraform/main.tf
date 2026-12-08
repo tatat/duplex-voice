@@ -16,9 +16,8 @@ variable "region" {
 }
 
 variable "image_tag" {
-  description = "The tag of the image in the repository that the Runtime runs."
+  description = "The tag of the image in the repository that the Runtime runs: the one given to push.sh. A new one each time, since a Runtime is not made anew for a tag it already has."
   type        = string
-  default     = "v5"
 }
 
 variable "app_args" {
@@ -28,7 +27,7 @@ variable "app_args" {
 }
 
 variable "voicevox_args" {
-  description = "More flags for the VOICEVOX engine in the container. Two threads: the Runtime has 2 vCPUs, and the engine would use one."
+  description = "More flags for the VOICEVOX engine in the container, where it is there (deploy/Dockerfile, run without DUPLEX_TTS_URL; as set up here VOICEVOX is the Lambda function, and these go unused). Two threads: the Runtime has 2 vCPUs, and the engine would use one."
   type        = string
   default     = "--cpu_num_threads 2"
 }
@@ -60,6 +59,27 @@ locals {
 resource "aws_ecr_repository" "app" {
   name         = "duplex-voice"
   force_delete = true # a trial: destroy takes the images with it
+}
+
+# Each push is a new tag: the last few are kept, to go back to.
+resource "aws_ecr_lifecycle_policy" "app" {
+  repository = aws_ecr_repository.app.name
+  policy = jsonencode({
+    rules = [
+      {
+        rulePriority = 1
+        description  = "what a tag was moved away from"
+        selection    = { tagStatus = "untagged", countType = "sinceImagePushed", countUnit = "days", countNumber = 7 }
+        action       = { type = "expire" }
+      },
+      {
+        rulePriority = 2
+        description  = "the last ten"
+        selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 10 }
+        action       = { type = "expire" }
+      },
+    ]
+  })
 }
 
 # Who the container is to AWS.
@@ -113,13 +133,15 @@ resource "aws_iam_role_policy" "runtime" {
         Condition = { StringEquals = { "cloudwatch:namespace" = "bedrock-agentcore" } }
       },
       {
-        # Nova Sonic (a two-way stream) and Claude, the latter through profiles that may answer from another region.
+        # Nova Sonic (a two-way stream), here; and Claude, through profiles that may answer from another region
+        # (a global one names its model with no region at all).
         Sid    = "Models"
         Effect = "Allow"
         Action = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream", "bedrock:InvokeModelWithBidirectionalStream"]
         Resource = [
-          "arn:aws:bedrock:*::foundation-model/*",
-          "arn:aws:bedrock:*:${local.account}:inference-profile/*",
+          "arn:aws:bedrock:${var.region}::foundation-model/amazon.nova-*",
+          "arn:aws:bedrock:*::foundation-model/anthropic.*",
+          "arn:aws:bedrock:${var.region}:${local.account}:inference-profile/*.anthropic.*",
         ]
       },
       { Sid = "Listen", Effect = "Allow", Action = "transcribe:StartStreamTranscription", Resource = "*" },
@@ -129,7 +151,12 @@ resource "aws_iam_role_policy" "runtime" {
         Action   = ["lambda:InvokeFunctionUrl", "lambda:InvokeFunction"]
         Resource = aws_lambda_function.voicevox["arm64"].arn
       },
-      { Sid = "Search", Effect = "Allow", Action = "bedrock-agentcore:InvokeWebSearch", Resource = "*" },
+      {
+        Sid      = "Search"
+        Effect   = "Allow"
+        Action   = "bedrock-agentcore:InvokeWebSearch"
+        Resource = "arn:aws:bedrock-agentcore:${var.region}:aws:tool/web-search.v1"
+      },
       ], [
       # A token from AWS STS saying who this is, traded for Anthropic's (anthropic.tf).
       for _ in local.federated : { Sid = "Federation", Effect = "Allow", Action = "sts:GetWebIdentityToken", Resource = "*" }
@@ -193,4 +220,8 @@ output "runtime_arn" {
 
 output "repository" {
   value = aws_ecr_repository.app.repository_url
+}
+
+output "region" {
+  value = var.region
 }
