@@ -65,8 +65,65 @@ _INSTRUCTIONS = """{persona}
   - 雑談、感想、別の話題のとき: 待ってとは言わずに、いつもどおり自分で返す。
   - 別の、知識や考えのいる質問のとき: その質問のために、もう一度 ask_expert を呼ぶ。
   - 自分で答えを作ってはいけないのは、いま裏の係に聞いている質問の答えだけ。
+- 待っているのは、ask_expert を呼んでから、その答えが届くまでのあいだだけ。答えを伝えたら、もう何も待っていない。そのあとで「まだ？」「調べてるの？」と言われても、待ってほしいとも、聞いているところだとも言わない。もう伝えたと言うか、もっと知りたいことをたずねる。
+- ask_expert を呼ばずに、「裏の係に聞いている」「調べている」「聞いてみる」と言ってはいけない。そう言うなら、その場で ask_expert を呼ぶ。
 - 話すのは相手に向けた言葉だけ。JSON、かっこ、記号の並びは決して口にしない。
 - 裏の係の答えが届いたら、言い足さずに、自分の口調で短く伝える。"""
+
+_WATCH = """あなたは、音声会話の見張り役です。assistant は、知識、計算、調べもの、考える必要のある質問には自分で答えず、裏の係に聞く決まりです。裏の係に聞いて答えを伝えた発言には「［裏の係に聞いた: …］」が付いています。
+
+「最後のやりとり」を読んで report を呼びます。「その前」は話の流れを知るためだけに読み、その前の質問が答えられていなくても取り上げません。question を書くのは、次の A か B にはっきり当たるときだけです。
+
+A. 言っただけ。assistant の最後の発言が、自分がいま裏の係に聞いている最中だ、調べている最中だ、答えが届くまで待ってほしい、と言っている（「裏の係に聞いているのだ」「いま調べてるところ」「もう少し待ってほしい」）。しかし実際には何も聞いていない（下に「いま裏の係に聞いている最中の質問: なし」とある）。
+  - 最後の発言に「［裏の係に聞いた: …］」が付いているときは、当たらない。聞いて、答えを伝え終えている。発言の中の「調べてみる」「待って」は、その答えを待つあいだに言った言葉。
+  - 「分からなかった」「見つからなかった」「まだ情報が出ていないのかもしれない」「また教えてほしい」「公式の情報を見てほしい」は、答えを待っているのではないので、当たらない。
+B. 取りこぼし。user の最後の発言が知識や調べものの質問や頼みなのに、assistant の最後の発言はそれに触れていない（その前の別の質問の答えだけを伝えた、聞き流した）。
+  - assistant の最後の発言に付いている「［裏の係に聞いた: …］」が、user の最後の発言とは別のことなら、その発言は前の質問への答えで、主語がなくても、user の最後の発言への答えとは読まない。そのうえで user の最後の発言が質問や頼みなら、B に当たる。
+  - user の最後の発言が、質問や頼みの形をしていること。user が自分の考えや推測、事情を述べただけ（「…かもしれない」「…の話だから」）なら、当たらない。
+  - assistant がその質問に答えた、分からないと答えた、聞き返した、相づちや同意を返した、のどれかなら、当たらない。
+
+A のときは、user がいま知りたがっていることを、もう一度調べる頼みとして書きます（「…を、もう一度調べて」）。B のときは、user の最後の質問を、前の流れから言葉を補って書きます（「…を教えて」）。
+当たらないときは question を空文字にします。雑談、相づち、感想、礼は当たりません。迷ったら空にします。"""
+_REPORT = {
+    "name": "report",
+    "description": "裏の係に聞くべきなのに聞かれていない質問を知らせる。なければ question を空にする。",
+    "input_schema": {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["none", "A", "B"], "description": "A に当たれば A、B に当たれば B、どちらでもなければ none"},
+        "question": {"type": "string"},
+    }, "required": ["kind", "question"]},
+}
+_WAITING = re.compile(r"待|聞い|調べ|確認|考え|探し")  # what a voice that says it is waiting for the expert says
+
+
+async def unasked(turns: list[dict]) -> tuple[str, str]:
+    """What the voice should have asked the expert in its last exchange and did not, by the fast model: which of the
+    two it is (A: it said it was asking; B: it let the user's question go by) and the question; ("", "") for nothing.
+
+    ``turns``: the last few, {role, text, asked?}, asked being what the expert was asked for an assistant's turn.
+    """
+    def line(turn: dict) -> str:
+        asked = "".join(f"［裏の係に聞いた: {one['question']}］" for one in turn.get("asked") or [])
+        return f"{turn['role']}: {turn['text']}{asked}"
+
+    last = max((index for index, turn in enumerate(turns) if turn["role"] == "user"), default=0)
+    before, after = "\n".join(line(turn) for turn in turns[:last]), "\n".join(line(turn) for turn in turns[last:])
+    response = await llm.client().messages.create(
+        model=llm.FAST,
+        max_tokens=1000,
+        system=_WATCH,
+        messages=[{"role": "user", "content": (f"その前:\n{before}\n\n" if before else "") + f"最後のやりとり:\n{after}\n\nいま裏の係に聞いている最中の質問: なし"}],
+        tools=[_REPORT],
+        tool_choice={"type": "tool", "name": "report"},
+        thinking={"type": "disabled"},
+    )
+    call = next((block for block in response.content if block.type == "tool_use"), None)
+    kind, question = (call.input.get("kind"), str(call.input.get("question") or "").strip(" 　\"'「」『』")) if call else ("", "")
+    if kind not in ("A", "B") or (kind == "A" and (turns[-1].get("asked") or not _WAITING.search(turns[-1]["text"]))):
+        if question:
+            print(f"  (the watcher's {kind} not taken up: {question})", flush=True)
+        return "", ""  # the fast model alone takes too much for a promise: the voice must have said it in so many words
+    return (kind, question) if len(_plain(question)) > 3 else ("", "")  # now and then, for nothing, a pair of quotation marks
+
 
 _DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
 _AUDIO = {"mediaType": "audio/lpcm", "sampleRateHertz": 24000, "sampleSizeBits": 16, "channelCount": 1, "audioType": "SPEECH", "encoding": "base64"}
@@ -83,6 +140,7 @@ async def client(region: str, profile: str | None):
 RENEW = 6.5 * 60  # seconds after which a stream is replaced: the model ends one at 8 minutes
 REMEMBERED = 60  # turns of the conversation a new stream is told of, word for word, at most
 DIGEST, KEEP = 40, 20  # with more turns than DIGEST not yet summarized, all but the last KEEP are
+RETRY = 6  # turns after a summary that could not be made before another is tried
 RECENT = 10  # turns a page coming into a room is shown word for word; what came before, it is given as a summary
 
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
@@ -458,9 +516,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
 
     # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
     faster = Stretch(args.speed) if args.speed and args.speed > 1.01 and not tts else None
-    memo = {"text": "", "upto": 0, "busy": False}  # the summary of turns[:upto]
+    memo = {"text": "", "upto": 0, "busy": False, "after": 0}  # the summary of turns[:upto]; after: no new try before this many turns
     digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
-    state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0}
+    state = {"heard": 0, "speaking": False, "opus": False, "mute": False, "until": 0.0, "cut": 0, "hearing": False, "asking": 0, "asks": 0}
     lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
     # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
     gate = {"open": not names, "opening": False, "touched": 0.0}
@@ -551,9 +609,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 if turn["role"] == "user" and turn["close"] == float("inf"):
                     close(turn)
             turns.append({"role": role, "text": text})
-        if len(turns) - memo["upto"] > digest_over and not memo["busy"]:
+        if len(turns) - memo["upto"] > digest_over and not memo["busy"] and len(turns) >= memo["after"]:
             memo["busy"] = True
-            asyncio.ensure_future(digest())
+            memo["task"] = asyncio.ensure_future(digest())  # kept: a task nobody holds may be thrown away before it is done
         return turns[-1]
 
     def heard(p: Participant, start: float, end: float, text: str, partial: bool) -> None:
@@ -603,11 +661,17 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t)}" for t in turns[base["upto"]:upto])
         known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
         reply = await llm.client().messages.create(
-            model=llm.FAST, max_tokens=800, system=_RECAP if readers else _SUMMARY,
+            model=llm.FAST, max_tokens=4000, system=_RECAP if readers else _SUMMARY,
             messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
+            # Left to think, it now and then thinks the tokens it may write away over something odd in the talk, and writes nothing.
+            thinking={"type": "disabled"},
         )
         text = "".join(block.text for block in reply.content if block.type == "text").strip()
-        return text if reply.stop_reason == "end_turn" else ""
+        if reply.stop_reason != "end_turn" or not text:
+            print(f"  (Haiku's summary not kept: it stopped on {reply.stop_reason} after {reply.usage.output_tokens} tokens, "
+                  f"with {len(text)} characters written, in {[block.type for block in reply.content]})", flush=True)
+            return ""
+        return text
 
     # What a page coming into the room is told of the turns before the last RECENT: a summary for people, which
     # goes on from the last one, or from memo (the model's own notes) where that reaches further.
@@ -650,10 +714,13 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 memo["text"], memo["upto"] = text, upto
                 print(f"  [haiku] summary of the first {upto} turns: {text}", flush=True)
                 tell(f"Haiku が最初の {upto} 発言を要約した", "digest", done=True)
-        except Exception as error:  # noqa: BLE001 - the turns are still there, word for word
-            print(f"  (not summarized: {error})", flush=True)
+        except BaseException as error:  # noqa: BLE001 - the turns are still there, word for word
+            print(f"  (not summarized: {type(error).__name__}: {error})", flush=True)
+            if not isinstance(error, Exception):
+                raise
         finally:
             if memo["upto"] != upto:
+                memo["after"] = len(turns) + RETRY  # not again at every turn
                 tell("要約できなかった（発言はそのまま残る）", "digest", done=True)
             memo["busy"] = False
 
@@ -667,6 +734,8 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
         beforehand, is played instead, and the model's side of things stays as it is.
         """
         state["asking"] += 1
+        state["asks"] += 1
+        after = next((turn["id"] for turn in reversed(turns) if turn["role"] == "user"), 0)  # the turn it is asked for
         await avatar.asking(True)
         try:
             try:
@@ -696,7 +765,7 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 tell("Opus の答えが届いたが、つなぎ直しと重なって伝えられなかった", key, done=True)
                 return
             name = "tool-" + uuid.uuid4().hex[:8]
-            state["opus"] = {"question": question, "answer": found}
+            state["opus"] = {"question": question, "answer": found, "after": after}
             tell("Opus の答えが届いた。Nova Sonic が伝える", key, done=True)
             await link.send(
                 {"contentStart": {"promptName": prompt, "contentName": name, "type": "TOOL", "role": "TOOL", "interactive": False,
@@ -709,6 +778,75 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
             state["asking"] -= 1
             if not state["asking"]:
                 await avatar.asking(False)
+
+    watching = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
+
+    async def oversee() -> None:
+        """Haiku reads what the voice has just said, and what it should have asked the expert and did not is asked of it again.
+
+        The voice now and then says it is asking and calls nothing, or lets a question go by that came just as
+        an answer did. Its instructions forbid both, and it does both. So the question is put to it once more, in
+        writing, as the user's: it then asks the expert in the usual way, and the answer comes back as any other.
+        Once for a turn of the user's: if that does not make it ask, nothing will.
+        """
+        if watching["busy"]:
+            watching["again"] = True  # what has been said meanwhile is read next
+            return
+        watching["busy"] = True
+        try:
+            while True:
+                watching["again"] = False
+                link, asks = current, state["asks"]
+                last = next((turn for turn in reversed(turns) if turn["role"] == "user"), None)
+                if last and last["id"] != watching["turn"] and not state["asking"] and gate["open"] and not link.fresh:
+                    began = time.monotonic()
+                    recent = [{"role": t["role"], "text": spoken(t), **({"asked": t["asked"]} if t.get("asked") else {})}
+                              for t in turns[-6:] if t["text"].strip()]
+                    try:
+                        kind, question = await unasked(recent)
+                    except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
+                        print(f"  (not watched: {error})", flush=True)
+                        kind, question = "", ""
+                    if kind == "B" and not (watching["told"][1] == last["id"] != watching["told"][0]):
+                        # A question is let go by when the answer to an earlier one comes just as it is asked, and
+                        # the voice tells that answer only. The fast model sees questions let go by in any talk
+                        # (an answer of the voice's own, a question back), so it is believed of that moment only.
+                        print(f"  (the watcher's B not taken up, no answer to an earlier question having just been told: {question})", flush=True)
+                        kind, question = "", ""
+                    if kind == "B":
+                        # The user's own words again. Left to word the question, the fast model now and then
+                        # words the one before it, which has been answered.
+                        question = last["text"].strip() or question
+                    # Written to while it speaks, the voice takes itself to be cut in on, and what it was saying is dropped.
+                    patience = time.monotonic() + 20
+                    while question and time.monotonic() < patience and (not lines.empty() or time.monotonic() < state["until"] + 0.3):
+                        await asyncio.sleep(0.1)
+                    still = next((turn for turn in reversed(turns) if turn["role"] == "user"), None)
+                    if (question and link is current and asks == state["asks"] and not state["asking"] and still is last
+                            and not state["hearing"] and gate["open"]):
+                        watching["turn"], watching["wrote"] = last["id"], question
+                        print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
+                        tell(f"Haiku: 裏の係に聞いていなかったので、聞き直させた: {question}")
+                        name = "again-" + uuid.uuid4().hex[:8]
+                        await link.send(
+                            {"contentStart": {"promptName": prompt, "contentName": name, "type": "TEXT", "interactive": True, "role": "USER",
+                                              "textInputConfiguration": plain}},
+                            {"textInput": {"promptName": prompt, "contentName": name, "content": question}},
+                            {"contentEnd": {"promptName": prompt, "contentName": name}},
+                        )
+                    elif question:
+                        print(f"  (the watcher's question came too late to be put: {question})", flush=True)
+                if not watching["again"]:
+                    break
+        finally:
+            watching["busy"] = False
+
+    overseeing: set[asyncio.Future] = set()  # kept: a task nobody holds may be thrown away before it is done
+
+    def watch_said() -> None:
+        task = asyncio.ensure_future(oversee())
+        overseeing.add(task)
+        task.add_done_callback(lambda done: (overseeing.discard(done), done.cancelled() or done.exception()))  # the conversation may end first
 
     async def up() -> None:
         """What the pages send, in the order it arrives: who comes and goes, their microphones, what they ask for.
@@ -859,6 +997,8 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 text = body.get("content", "")
                 if '"interrupted"' in text:
                     await stopped()
+                elif role == "USER" and watching["wrote"] and _plain(text) == _plain(watching["wrote"]):
+                    watching["wrote"] = ""  # what was written to it (oversee), not what anyone said
                 elif role == "USER":
                     if over and time.monotonic() < state["until"] and len(_plain(text)) > 5:
                         await hush()  # words, though not loud enough to have been taken for an interruption
@@ -876,9 +1016,12 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                     # What is about to be said; the same text comes again as FINAL once it has been.
                     said = note("assistant", text + " ")
                     if state["opus"]:  # what was asked of the expert for it, and answered
-                        said.setdefault("asked", []).append(state["opus"])
+                        said.setdefault("asked", []).append({key: state["opus"][key] for key in ("question", "answer")})
+                        # which turn of the user's it was asked for, and which is the last now that its answer is told
+                        watching["told"] = (state["opus"]["after"], next((turn["id"] for turn in reversed(turns) if turn["role"] == "user"), 0))
                     if director:
                         director.said(turns)
+                    watch_said()
                     await avatar.said(text)
                     gate["answered"] = True
                     state["until"] = max(state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
@@ -1107,6 +1250,9 @@ async def _conversation(room: Room, asked: dict, args, tts) -> None:
                 break
             recovered = time.monotonic()
             print(f"sonic stream ended by itself ({reason}): starting another", flush=True)
+            if state["opus"]:
+                print("  (the answer the expert had given it went with it: not told)", flush=True)
+                state["opus"] = False
             tell("接続が切れたので、つなぎ直している", "renew")
             try:
                 await switch()

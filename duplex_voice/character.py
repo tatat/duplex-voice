@@ -113,7 +113,7 @@ async def direct(turns: list[dict]) -> dict | None:
         return None
     response = await llm.client().messages.create(
         model=llm.FAST,
-        max_tokens=120,
+        max_tokens=1000,
         system=_DIRECTOR,
         messages=[{"role": "user", "content": "会話:\n" + "\n".join(lines)}],
         tools=[TOOL],

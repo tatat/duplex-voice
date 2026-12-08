@@ -195,7 +195,7 @@ async def opener(base: str, messages: list[dict[str, str]], prompt: str = "") ->
     text = ""
     async with client().messages.stream(
         model=FAST,
-        max_tokens=30,
+        max_tokens=200,
         system=base + (prompt or _OPENER),
         messages=_turns(messages),
         thinking={"type": "disabled"},
@@ -224,7 +224,7 @@ async def fast(base: str, messages: list[dict[str, str]], begun: str = "", neutr
     """
     async with client().messages.stream(
         model=FAST,
-        max_tokens=300,
+        max_tokens=2000,
         system=base + _FAST.format(handoff=HANDOFF) + ((_BEGUN_ANY if neutral else _BEGUN) if begun else _BRIDGE).format(begun=begun, handoff=HANDOFF),
         messages=_turns(messages),
         thinking={"type": "disabled"},  # the user is waiting for a voice
