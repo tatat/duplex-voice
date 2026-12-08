@@ -179,10 +179,12 @@ def test_whoever_comes_in_is_told_whether_the_room_is_a_meeting(opened, monkeypa
         assert session.room.gate is True
         late = Socket()
         await session.admit(Participant(cast(Any, late), "B"))
+        await asyncio.sleep(0.01)  # until the pages have been written what they were told
         started = next(m for m in late.got if isinstance(m, dict) and m.get("type") == "session.started")
         assert started["gate"] is True  # the room's, whatever B's own page had chosen
         await session.regate(False)  # one page switches it: it is switched for all
         assert session.room.gate is False
+        await asyncio.sleep(0.01)
         for socket in (first, late):
             assert {"type": "room.gate", "on": False} in socket.got
         await settled(session)
@@ -195,7 +197,8 @@ def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
         session, socket = await begun()  # no names to be called by
         assert session.room.gate is None
         await session.regate(True)
-        assert socket.got[-1] == {"type": "room.gate", "on": False} and session.current is opened[0]
+        await asyncio.sleep(0.01)
+        assert {"type": "room.gate", "on": False} in socket.got and session.current is opened[0]
         await settled(session)
 
     asyncio.run(run())
