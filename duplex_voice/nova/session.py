@@ -35,6 +35,7 @@ RECENT = 10  # turns a page coming into a room is shown word for word; what came
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
 
 GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
+LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
 
 
@@ -256,6 +257,8 @@ class Session:
             if self.floor["was"] is not p:
                 self.recent.clear()  # the last one's words: not the beginning of this one's, should a new stream be played it
             self.floor["was"], p.quiet = p, 0.0
+            if self.current:
+                self.current.whose = p
             self.asides[0] = Asides(kept=self.args.sonic_asides == "keep")
         if self.room.many:
             print(f"floor: {p.name if p else 'nobody'}", flush=True)
@@ -805,12 +808,15 @@ class Session:
         """The model takes someone to have begun speaking."""
         self.mark("the model heard speech begin")
         self.state["hearing"], self.gate["touched"] = True, time.monotonic()
-        link.speaker = self.floor["p"] or self.floor["was"]  # the utterance is theirs, whoever has the microphone when it is written
+        # The utterance is theirs whose microphone the stream was being played, whoever has it when it is written;
+        # and a tape is played to a stream before its owner is given the floor (see ``call``).
+        link.speaker = link.whose or self.floor["p"] or self.floor["was"]
 
     async def speech_ended(self, link: wire.Link, body: dict) -> None:
         """The model takes the utterance to be over: its answer is timed from here."""
         self.mark("the model heard speech end")
         self.state["heard"], self.state["hearing"], self.gate["touched"] = self.now(), False, time.monotonic()
+        link.ended = time.monotonic()
         if self.gate.get("called"):
             print(f"  (the model took the utterance to be over {time.monotonic() - self.gate.pop('called'):.2f} s after its name was heard)", flush=True)
         who = link.speaker or self.floor["p"]
@@ -832,6 +838,10 @@ class Session:
         elif link.role == "USER" and self.watching["wrote"] and transcript.plain(text) == transcript.plain(self.watching["wrote"]):
             self.watching["wrote"] = ""  # what was written to it (oversee), not what anyone said
         elif link.role == "USER":
+            if link.whose is not link.speaker and not self.state["hearing"] and time.monotonic() - link.ended > LATE:
+                # Not the last of an utterance over long ago: the first of one whose beginning went unannounced,
+                # as that of a tape played all at once may.
+                link.speaker = link.whose
             await self.user_said(text, link.speaker)
         elif link.role == "ASSISTANT" and link.stage == "SPECULATIVE" and DATA.match(text):
             # Now and then the model, tired of waiting, makes up the tool's result and would read it out, brackets and all.
@@ -962,7 +972,7 @@ class Session:
             return False
         try:
             if self.state["hearing"]:  # in the middle of a sentence: the new stream hears its beginning too
-                fresh.fresh, fresh.speaker = False, old.speaker
+                fresh.fresh, fresh.whose, fresh.speaker, fresh.ended = False, old.whose, old.speaker, old.ended
                 for frame in list(self.recent):
                     await fresh.send(wire.audio(frame))
         except BaseException:
@@ -1004,6 +1014,7 @@ class Session:
                     link = await self.connect(history, self.memory.text)
                 opened = time.monotonic()
                 try:
+                    link.whose = p  # from here on, though the floor is p's only once the tape is caught up with
                     cursor, played = start - 0.3, 0
                     while True:  # what was said meanwhile too, until the tape has been caught up with
                         frames = [(at, frame) for at, frame in p.tape if at > cursor]

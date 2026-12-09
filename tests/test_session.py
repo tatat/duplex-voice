@@ -18,7 +18,7 @@ class Link:
 
     def __init__(self, told=None, fail: bool = False):
         self.told, self.fresh, self.role, self.stage = told or [], bool(told), "", ""
-        self.speaker = None
+        self.whose, self.speaker, self.ended = None, None, 0.0
         self.sent: list[dict] = []
         self.closed, self.fail = False, fail
         self.gone = False
@@ -186,6 +186,56 @@ def test_what_the_model_writes_of_an_utterance_is_its_speakers_whoever_has_the_m
         await session.speech_began(link, {})  # and from B's first words on, the stream's utterance is B's
         await session.written(link, {"content": "続けましょう"})
         assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します"), ("B", "続けましょう")]
+
+
+async def called(session: Session, announced: bool) -> Participant:
+    """A meeting in which A has been answered and the model has stepped back; then B names it, on the same stream."""
+    link = cast(Any, session.current)
+    a = session.members[0]
+    b = Participant(cast(Any, Socket()), "B")
+    session.members.append(b)
+    session.people.update({a.id: a, b.id: b})
+    session.room.many = True
+    session.give(a)
+    await session.speech_began(link, {})
+    link.role = "USER"
+    await session.written(link, {"content": "ずんだもん、明日の天気は"})
+    await session.speech_ended(link, {})
+    link.ended -= 5  # a while ago
+    session.gate["open"] = False
+    session.shut()
+    link.told = session.to_tell()  # as a spare, opened in the pause, has been
+    b.tape.extend((1.0 + index / 50, bytes(960)) for index in range(5))
+    send = link.send
+
+    async def played(*events):
+        await send(*events)
+        if announced and len([event for event in link.sent if "audioInput" in event]) == 2:
+            await session.speech_began(link, {})  # while the tape is being played: the floor is not yet B's
+
+    link.send = played
+    await session.call(b, 1.0, 1.1)
+    assert session.current is link and session.floor["p"] is b
+    await session.written(link, {"content": "ずんだもん、会議室は空いてる"})
+    return b
+
+
+def test_an_utterance_that_called_is_the_callers_though_it_began_before_the_floor_was_theirs(opened):
+    async def run():
+        session, _ = await begun("--sonic-transcribe", "--sonic-gate", "ずんだもん")
+        await called(session, announced=True)
+        assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "ずんだもん、明日の天気は"), ("B", "ずんだもん、会議室は空いてる")]
+
+    asyncio.run(run())
+
+
+def test_an_utterance_whose_beginning_went_unannounced_is_whoevers_microphone_was_being_played(opened):
+    async def run():
+        session, _ = await begun("--sonic-transcribe", "--sonic-gate", "ずんだもん")
+        await called(session, announced=False)
+        assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "ずんだもん、明日の天気は"), ("B", "ずんだもん、会議室は空いてる")]
+
+    asyncio.run(run())
 
 
 class Ears:
