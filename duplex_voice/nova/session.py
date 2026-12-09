@@ -35,6 +35,7 @@ RECENT = 10  # turns a page coming into a room is shown word for word; what came
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
 
 GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
+CARRIED = 20.0  # seconds an answer brought to a new stream waits for that stream to ask for it
 LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
 
@@ -103,6 +104,7 @@ class Session:
 
         self.over = self.args.sonic_asides == "over"
 
+        self.carried: dict | None = None  # an answer of the expert's whose stream is gone, for the next to ask (bring)
         self.watching: dict[str, Any] = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
 
         self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation and outlives it (aside)
@@ -166,7 +168,7 @@ class Session:
                     failure = reason or RuntimeError("the stream keeps ending")
                     break
                 recovered = time.monotonic()
-                print(f"sonic stream ended by itself ({reason}): starting another", flush=True)
+                print(f"sonic stream ended by itself ({why(reason)}): starting another", flush=True)
                 self.tell("接続が切れたので、つなぎ直している", "renew")
                 try:
                     await self.switch()
@@ -174,7 +176,7 @@ class Session:
                     failure = error
                     break
             if failure:
-                print(f"sonic session ended: {failure}", flush=True)
+                print(f"sonic session ended: {why(failure)}", flush=True)
                 await self.room.send_json({"type": "error", "error": {"message": f"Nova Sonic との接続が切れました: {failure}"}})
         finally:
             if ROOMS.get(self.room.key) is self.room:
@@ -569,10 +571,19 @@ class Session:
             # again. Both are answered, the second some time after the first and by what has been said since.
             # Telling a repeated question from another one by its wording is not reliable (a rephrasing is
             # missed, two questions of one pattern are taken for one), and the conversation survives it.
-            self.tell(f"Opus に質問: {question}", key)
-            answer = asyncio.ensure_future(_whole(expert.think(await self.script(), question, tell=self.tell)))
+            brought, self.carried = self.carried, None
+            if brought and time.monotonic() < brought["until"]:
+                # Asked already, of a stream that is gone, and answered: this stream was put the question to be given it.
+                question, after = brought["question"], brought["after"]
+                self.tell(f"Opus の答えは届いている。Nova Sonic に渡す: {question}", key)
+                answer = self.loop.create_future()
+                answer.set_result(brought["answer"])
+            else:
+                self.tell(f"Opus に質問: {question}", key)
+                answer = asyncio.ensure_future(_whole(expert.think(await self.script(), question, tell=self.tell)))
+                brought = None
             clips = speech.HOLD.get(self.clips_of)
-            if clips and not self.state["speaking"]:
+            if clips and not self.state["speaking"] and not brought:
                 # Never the one said last: the same words twice running sound like a machine.
                 phrase, pcm = random.choice([clip for clip in clips if clip[0] != self.state.get("held")] or clips)
                 self.state["held"] = phrase
@@ -582,10 +593,12 @@ class Session:
                 await self.room.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": self.now(), "wait_ms": wait})
                 await self.play(pcm if self.tts else speech.paced(pcm, self.args.speed))
             found = await answer
-            await asyncio.sleep(float(os.environ.get("DUPLEX_EXPERT_DELAY", "0")))  # for trying out a slow answer
+            if not brought:
+                await asyncio.sleep(float(os.environ.get("DUPLEX_EXPERT_DELAY", "0")))  # for trying out a slow answer
             if link is not self.current:
-                print("  (the answer came after the stream that asked was replaced: not told)", flush=True)
-                self.tell("Opus の答えが届いたが、つなぎ直しと重なって伝えられなかった", key, done=True)
+                print("  (the answer came after the stream that asked was replaced: brought to the one there is now)", flush=True)
+                self.tell("Opus の答えが届いたが、つなぎ直しと重なった。今の接続に聞き直させて伝える", key, done=True)
+                self.spawn(self.bring({"question": question, "answer": found, "after": after}))
                 return
             # Marked before it is given, for the model may begin to say it at once; unmarked if it could not be given.
             given = self.state["opus"] = {"question": question, "answer": found, "after": after}
@@ -601,6 +614,32 @@ class Session:
             self.state["asking"] -= 1
             if not self.state["asking"]:
                 await self.avatar.asking(False)
+
+    async def bring(self, given: dict) -> None:
+        """An answer whose stream is gone is told by the stream there is now.
+
+        Only the stream that asked can be given a tool's result. So the user's question is put to this one once more,
+        in writing, as the user's (as ``oversee`` does): it asks the expert in the usual way, and is given the answer
+        there already is, at once.
+        """
+        asked = next((turn for turn in self.turns if turn["role"] == "user" and turn["id"] == given["after"]), None)
+        words = (asked["text"].strip() if asked else "") or given["question"]
+        # Written to while it speaks, the voice takes itself to be cut in on; while it hears, the words would be mixed.
+        patience = time.monotonic() + 20
+        while time.monotonic() < patience and (self.state["hearing"] or not self.lines.empty() or time.monotonic() < self.state["until"] + 0.3):
+            await asyncio.sleep(0.1)
+        link = self.current
+        if not link or link.gone:
+            print("  (no stream to bring the expert's answer to: not told)", flush=True)
+            return
+        self.carried = {**given, "until": time.monotonic() + CARRIED}
+        self.watching["wrote"], link.fresh = words, False
+        print(f"  (put to the new stream again, to be given the answer there is: {words})", flush=True)
+        try:
+            await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", words, interactive=True))
+        except Exception as error:  # noqa: BLE001 - that stream is over too
+            self.carried = None
+            print(f"  (the expert's answer could not be brought to the new stream: {error})", flush=True)
 
     async def oversee(self) -> None:
         """Haiku reads what the voice has just said, and what it should have asked the expert and did not is asked of it again.
@@ -980,11 +1019,12 @@ class Session:
             raise
         self.current = fresh
         self.state["hearing"] = False
-        if self.state["opus"]:
-            # Only the stream that asked can be given the answer, and say it: what the next one says is its own.
-            print("  (the answer the expert had given went with the stream that asked: not told)", flush=True)
-            self.state["opus"] = False
+        unsaid, self.state["opus"] = self.state["opus"], False
         self.pumps[id(fresh)] = asyncio.ensure_future(self.pump(fresh))
+        if unsaid:
+            # Only the stream that asked can be given the answer, and say it: this one is put the question again.
+            print("  (the answer the expert had given went with the stream that asked: brought to this one)", flush=True)
+            self.spawn(self.bring(unsaid))
         if spare:
             print(f"  (a spare stream told {len(history)} turns is ready)", flush=True)
         else:
@@ -1108,6 +1148,11 @@ class Session:
             except Exception as error:  # noqa: BLE001 - the old stream goes on for as long as it lasts
                 print(f"sonic stream not renewed: {error}", flush=True)
                 self.tell(f"つなぎ直せなかった（今の接続を使い続ける）: {error}", "renew", done=True)
+
+
+def why(reason: BaseException | None) -> str:
+    """How a stream ended, with the kind of error it was: the service's words alone do not say whose mistake it is."""
+    return f"{type(reason).__name__}: {reason}" if reason else "closed by the model"
 
 
 async def _whole(parts) -> str:

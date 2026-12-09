@@ -118,16 +118,96 @@ def test_a_stream_that_cannot_be_told_how_to_begin_is_closed(opened, monkeypatch
     asyncio.run(run())
 
 
-def test_an_answer_that_went_with_its_stream_is_not_the_next_ones(opened):
+def written(link: Link) -> list[str]:
+    """What has been put to a stream in writing, as said now."""
+    return [event["textInput"]["content"] for event in link.sent if "textInput" in event and event["textInput"]["contentName"].startswith("again-")]
+
+
+def results(link: Link) -> list[dict]:
+    return [json.loads(event["toolResult"]["content"]) for event in link.sent if "toolResult" in event]
+
+
+def test_an_answer_that_went_with_its_stream_is_brought_to_the_next(opened, monkeypatch):
+    async def think(turns, question="", tell=None):
+        raise AssertionError("asked of the expert again")
+        yield
+
     async def run():
+        monkeypatch.setattr(expert, "think", think)
+        monkeypatch.setattr(session_module.speech, "HOLD", {})
         session, _ = await begun()
-        session.state["opus"] = {"question": "q", "answer": "a", "after": 0}
+        asked = session.note("user", "富士山の高さって何メートルだっけ")
+        session.state["opus"] = {"question": "富士山の高さは", "answer": "3776メートルです。", "after": asked["id"]}
         assert not await session.switch(calm=True)  # in a quiet moment it waits for the answer to be said
         assert session.state["opus"] and session.current is opened[0]
-        assert await session.switch()  # made to (the meeting turned on or off, the stream ended): the answer is lost with it
+        assert await session.switch()  # made to (the meeting turned on or off, the stream ended)
         assert session.state["opus"] is False
+        await asyncio.gather(*session.working)
+        link = cast(Link, session.current)
+        # The stream that asked is gone: this one is put the user's question, and is to speak though nobody has spoken to it.
+        assert written(link) == ["富士山の高さって何メートルだっけ"] and not link.fresh
+        await session.written(cast(Any, link), {"content": "富士山の高さって何メートルだっけ"})  # its own echo of that: nobody said it
+        assert len(session.turns) == 1
+        await session.expert({"toolUseId": "t2", "content": '{"question": "富士山の高さ"}'}, cast(Any, link))
+        assert results(link) == [{"answer": "3776メートルです。"}]  # at once, and not asked of the expert again
+        assert cast(dict, session.state["opus"])["after"] == asked["id"] and session.carried is None
 
     asyncio.run(run())
+
+
+def test_an_answer_that_comes_after_its_stream_is_gone_is_brought_to_the_one_there_is(opened, monkeypatch):
+    found = asyncio.Event()
+    asks: list[str] = []
+
+    async def think(turns, question="", tell=None):
+        asks.append(question)
+        await found.wait()
+        yield "3776メートルです。"
+
+    async def run():
+        monkeypatch.setattr(expert, "think", think)
+        monkeypatch.setattr(session_module.speech, "HOLD", {})
+        session, socket = await begun()
+        first = cast(Link, session.current)
+        session.note("user", "富士山の高さって何メートルだっけ")
+        asking = asyncio.ensure_future(session.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, first)))
+        await asyncio.sleep(0.01)
+        assert await session.switch()  # the stream ended under the question
+        found.set()
+        await asking
+        await asyncio.gather(*session.working)
+        link = cast(Link, session.current)
+        assert not results(first) and written(link) == ["富士山の高さって何メートルだっけ"]
+        await session.expert({"toolUseId": "t2", "content": '{"question": "富士山の高さ"}'}, cast(Any, link))
+        assert results(link) == [{"answer": "3776メートルです。"}] and asks == ["富士山の高さは"]
+        await asyncio.sleep(0.01)
+        assert "聞き直させて伝える" in str(socket.got)
+
+    asyncio.run(run())
+
+
+def test_an_answer_brought_to_a_stream_that_does_not_ask_for_it_is_not_another_questions(opened, monkeypatch):
+    async def think(turns, question="", tell=None):
+        yield "8849メートルです。"
+
+    async def run():
+        monkeypatch.setattr(expert, "think", think)
+        monkeypatch.setattr(session_module.speech, "HOLD", {})
+        monkeypatch.setattr(session_module, "CARRIED", 0.01)
+        session, _ = await begun()
+        asked = session.note("user", "富士山の高さって何メートルだっけ")
+        await session.bring({"question": "富士山の高さは", "answer": "3776メートルです。", "after": asked["id"]})
+        await asyncio.sleep(0.05)  # it said something else, or nothing
+        link = cast(Link, session.current)
+        await session.expert({"toolUseId": "t3", "content": '{"question": "エベレストの高さは"}'}, cast(Any, link))
+        assert results(link) == [{"answer": "8849メートルです。"}]
+
+    asyncio.run(run())
+
+
+def test_how_a_stream_ended_is_told_with_the_kind_of_error():
+    assert session_module.why(ValueError("Invalid input request")) == "ValueError: Invalid input request"
+    assert session_module.why(None) == "closed by the model"
 
 
 def test_an_answer_that_could_not_be_given_is_not_marked_as_given(opened, monkeypatch):
