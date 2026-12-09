@@ -81,6 +81,8 @@ export interface View {
   floor: string | null;
   me: string | null;
   mics: { id: string; label: string }[];
+  /** A conversation is going on in the room, and whether it is a meeting is the room's: not to be chosen from outside. */
+  held: boolean;
   settings: Settings;
 }
 
@@ -96,7 +98,7 @@ export class Conversation {
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], busy: "", members: [], floor: null, me: null, mics: [],
+    turns: [], past: false, doings: [], busy: "", members: [], floor: null, me: null, mics: [], held: false,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -175,6 +177,7 @@ export class Conversation {
     // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
     // A conversation already going on in the room is what it is: the choice is the first one's who came in.
     if (gate) this.gateNow(present?.gate ?? (localStorage.gate == null ? gate.on : localStorage.gate === "1"));
+    this.store.set({ held: present?.gate != null });
     if (inRoom) {
       // The address says the room from now on: a reload, or the link passed on, comes back to it.
       const params = new URLSearchParams(location.search);
@@ -183,6 +186,10 @@ export class Conversation {
         history.replaceState(null, "", `${location.pathname}?${params}`);
       }
       this.members(present?.members ?? [], present?.floor ?? null);
+      // Looked at again after a while: who is in the room, and whether it is a meeting, may have changed meanwhile.
+      const again = () => void (!document.hidden && !this.view.inCall && this.look());
+      document.addEventListener("visibilitychange", again);
+      window.addEventListener("focus", again);
     }
   }
 
@@ -192,6 +199,7 @@ export class Conversation {
       const { room: present } = await this.ask();
       if (this.view.inCall) return;
       this.members(present?.members ?? [], present?.floor ?? null);
+      this.store.set({ held: present?.gate != null });
       if (present?.gate != null) this.gateNow(present.gate);
       else if (this.view.setup?.gate && localStorage.gate != null) this.gateNow(localStorage.gate === "1"); // nobody's now: one's own choice again
     } catch {} // what was shown stays
@@ -199,7 +207,10 @@ export class Conversation {
 
   /** What the person chooses in the lobby, kept for the next time the page is opened. */
   choose(patch: Partial<Settings>): void {
-    this.store.set({ settings: { ...this.view.settings, ...patch } });
+    // Whether a room in conversation is a meeting is the room's, as long as one is outside it: changed from inside,
+    // where everyone is told.
+    if (this.view.held && !this.view.inCall) patch = { ...patch, gate: undefined };
+    this.store.set({ settings: { ...this.view.settings, ...patch, gate: patch.gate ?? this.view.settings.gate } });
     if (patch.mic != null) localStorage.mic = patch.mic;
     if (patch.speaker != null) localStorage[this.key("speaker")] = patch.speaker;
     if (patch.persona != null) localStorage[this.key("persona")] = patch.persona;
