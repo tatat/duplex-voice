@@ -46,8 +46,9 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
             <span>相づち<small>話の途中で相づちを打つ</small></span>
           </label>
           <label className="check" id="gate-row" hidden={!setup?.gate}>
-            <input type="checkbox" id="gate" checked={settings.gate} onChange={(event) => c.choose({ gate: event.target.checked })} />
-            <span>会議モード<small><span className="gate-name">{setup?.gate ? `「${setup.gate}」` : ""}</span>と呼ばれたときだけ答える</small></span>
+            <input type="checkbox" id="gate" checked={settings.gate} disabled={view.held} onChange={(event) => c.choose({ gate: event.target.checked })} />
+            <span>会議モード<small><span className="gate-name">{setup?.gate ? `「${setup.gate}」` : ""}</span>と呼ばれたときだけ答える</small>
+              <small id="gate-held" hidden={!view.held}>この部屋は会話中で、いまは{settings.gate ? "会議モード" : "1 対 1"}です。入ってから切り替えられます。</small></span>
           </label>
           <details className="more"><summary>人物設定</summary>
             <textarea id="persona" rows={4} placeholder="空にすると、既定の人物になります。" value={settings.persona} onChange={(event) => c.choose({ persona: event.target.value })} />
