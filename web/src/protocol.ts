@@ -114,6 +114,11 @@ export interface LiveStart {
   gate?: boolean;
   room?: string;
   name?: string;
-  /** In a room: the others' voices are sent too, and every frame of sound then says first whose it is (0: the model's). */
-  voices?: boolean;
+  /** In a room: the others' voices are sent too, and every frame of sound then says first whose it is (0: the
+   *  model's), and one of somebody's, next, how it is sent (0: 16-bit samples, 1: an Opus packet). "opus": packets
+   *  are taken, from those whose pages make them. */
+  voices?: boolean | "opus";
+  /** In a room: this page sends each frame of its microphone as an Opus packet too, for the others; every frame it
+   *  sends then says first which it is (0: the samples, 1: the packet made of them). */
+  opus?: boolean;
 }

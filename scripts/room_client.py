@@ -1,6 +1,6 @@
 """Several pages in one Nova Sonic room, saying what they are told to, and what each of them got back.
 
-    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] [--voices] SCRIPT
+    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] [--voices | --opus] SCRIPT
     python scripts/room_client.py --runtime ARN --aws-profile PROFILE SCRIPT      # the app on AgentCore Runtime
 
 With --runtime the pages go straight to the Runtime that takes SigV4 (``terraform output -raw runtime_arn``),
@@ -17,7 +17,8 @@ SCRIPT is a JSON list of steps, each one of:
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
 with its name, and at the end how many seconds of voice each was sent. With --voices the pages ask for each
-other's voices too, and how much of whose each got is said as well.
+other's voices too, and how much of whose each got is said as well; with --opus they take them as Opus
+packets from the pages that make them (a browser's: these pages send samples only), and count them without unpacking.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ class Page:
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
         self.muted = False
         self.voice_bytes = 0
-        self.others: dict[int, int] = {}  # whose voice (the number the room knows it by) -> bytes of it
+        self.others: dict[int, list[float]] = {}  # whose voice (the number the room knows it by) -> [seconds, bytes, packets] of it
         self.last_other: dict[int, float] = {}  # and when it last came
         self.last_voice = 0.0
         self.ws: Any = None  # its socket, once it has come in
@@ -70,10 +71,12 @@ async def main() -> None:
     parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
     parser.add_argument("--gate", action="store_true", help="begin as a meeting")
     parser.add_argument("--voices", action="store_true", help="the pages hear each other's voices, as well as the model's")
+    parser.add_argument("--opus", action="store_true", help="--voices, taken as Opus packets where the speaker's page makes them")
     parser.add_argument("--runtime", metavar="ARN", help="the app on AgentCore Runtime (AWS_IAM), instead of --url")
     parser.add_argument("--aws-profile")
     parser.add_argument("--aws-region", default="ap-northeast-1")
     args = parser.parse_args()
+    args.voices = args.voices or args.opus
     steps = json.loads(Path(args.script).read_text(encoding="utf-8"))  # noqa: ASYNC240 - before anything is going on
     began = time.monotonic()
     pages: dict[str, Page] = {}
@@ -82,7 +85,10 @@ async def main() -> None:
         print(f"{time.monotonic() - began:7.2f}  {name:>6}  {text}", flush=True)
 
     def got(page: Page) -> str:
-        others = "".join(f", {size / 48000:.1f} s of {whose}'s" for whose, size in sorted(page.others.items()))
+        others = "".join(
+            f", {seconds:.1f} s of {whose}'s" + (f" ({packets} packets, {size * 8 / seconds / 1000:.0f} kbps)" if packets else "")
+            for whose, (seconds, size, packets) in sorted(page.others.items())
+        )
         return f"got {page.voice_bytes / 48000:.1f} s of voice{others}"
 
     async def connect(http: aiohttp.ClientSession):
@@ -113,7 +119,11 @@ async def main() -> None:
                         if time.monotonic() - page.last_other.get(whose, 0.0) > 1.0:
                             log(page.name, f"hears {whose}")  # after a while of not hearing it
                         page.last_other[whose] = time.monotonic()
-                        page.others[whose] = page.others.get(whose, 0) + len(message.data) - 1
+                        got = page.others.setdefault(whose, [0.0, 0, 0])
+                        packed = message.data[1] == 1  # then how it is sent: samples, or an Opus packet of 20 ms
+                        got[0] += 0.02 if packed else (len(message.data) - 2) / 48000
+                        got[1] += len(message.data) - 2
+                        got[2] += packed
                         continue
                     page.voice_bytes += len(message.data) - (1 if args.voices else 0)
                     page.last_voice = time.monotonic()
@@ -155,7 +165,9 @@ async def main() -> None:
             if "join" in step:
                 page = pages[step["join"]] = Page(step["join"], VOICES[len(pages) % len(VOICES)])
                 page.ws = await connect(http)
-                start = {"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate, "voices": args.voices}
+                start = {"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate}
+                if args.voices:
+                    start["voices"] = "opus" if args.opus else True
                 await page.ws.send_json(start)
                 page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
                 await asyncio.wait_for(page.started.wait(), 120)  # a Runtime may have to start first

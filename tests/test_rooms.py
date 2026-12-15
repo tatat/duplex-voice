@@ -155,8 +155,8 @@ def test_a_voice_is_passed_on_to_the_others_who_ask_and_each_frame_says_whose():
         room.pass_on(c, b"too")
         await room.send_bytes(b"voice")
         await written(a, b, c)
-        assert to_a.got == [b"\x03too", b"\0voice"]  # not its own
-        assert to_b.got == [b"\x01said", b"\x03too", b"\0voice"]
+        assert to_a.got == [b"\x03\0too", b"\0voice"]  # not its own (whose it is, that it is samples, and the samples)
+        assert to_b.got == [b"\x01\0said", b"\x03\0too", b"\0voice"]
         assert to_c.got == [b"voice"]  # it did not ask: the model's voice, as it always was
 
     asyncio.run(run())
@@ -180,7 +180,7 @@ def test_a_voice_is_not_kept_for_a_page_that_is_behind_or_still_coming_in():
             room.number(one)
         c.held = []
         to_b.through.clear()
-        frame = bytes(959)  # with whose it is, 960 bytes: 25 of them are half a second
+        frame = bytes(960)  # 20 ms: 25 of them are half a second
         for _ in range(40):
             room.pass_on(a, frame)
         assert b.behind == rooms.BEHIND and c.held == []
@@ -206,6 +206,25 @@ def test_cut_in_on_the_models_voice_is_dropped_and_the_others_are_not():
         await room.send_json({"type": "clear"})
         to_b.through.set()
         await written(b)
-        assert to_b.got == [b"\x01said", {"type": "clear"}] and b.waiting == 0 and b.behind == 0
+        assert to_b.got == [b"\x01\0said", {"type": "clear"}] and b.waiting == 0 and b.behind == 0
+
+    asyncio.run(run())
+
+
+def test_a_voice_goes_packed_to_those_who_take_it_so_from_a_page_that_packs_it_and_as_samples_to_the_rest():
+    async def run():
+        room, (a, b, c, d), (to_a, to_b, to_c, to_d) = room_of("A", "B", "C", "D")
+        for one in (a, b, c, d):
+            room.number(one)
+        a.packs = True  # A's page sends each frame twice: B takes the packet, C the samples, D neither
+        b.voices = b.opus = c.voices = True
+        a.voices = a.opus = True
+        room.pass_on(a, b"samples")
+        room.pass_on(a, b"packet", rooms.OPUS)
+        room.pass_on(c, b"samples of C")  # C's page packs nothing: everyone who hears it gets its samples
+        await written(a, b, c, d)
+        assert to_b.got == [b"\x01\x01packet", b"\x03\0samples of C"]
+        assert to_c.got == [b"\x01\0samples"]
+        assert to_a.got == [b"\x03\0samples of C"] and to_d.got == []
 
     asyncio.run(run())

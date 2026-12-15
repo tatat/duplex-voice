@@ -18,14 +18,17 @@ TAPE = 15.0  # seconds of the microphone kept, to be played to the model from wh
 # What may wait to be written to one page, in bytes: some three minutes of the voice. An answer read out arrives in
 # seconds and is played for a minute, so much may wait for a page that is keeping up; more than this, and it is not.
 WAITING = 8 * 1024 * 1024
-# What of the others' voices may wait to be written to one page, in bytes: half a second. They are heard as they are
-# said or not at all: to a page that is behind by more than this, what is said meanwhile is not sent.
-BEHIND = 24000
+# What of the others' voices may wait to be written to one page, in frames (20 ms each): half a second. They are heard
+# as they are said or not at all: to a page that is behind by more than this, what is said meanwhile is not sent.
+BEHIND = 25
 BEFORE = 4  # frames of a microphone from just before its voice was loud, passed on with it: a first sound is not cut off
+SAMPLES, OPUS = 0, 1  # how a frame of somebody's voice is sent: 16-bit samples as they came, or the Opus packet its page made of them
+PACKET = 1275  # bytes: no Opus packet of one frame is longer
 
 
 class Heard(bytes):
-    """A frame of somebody's microphone on its way to another page: whose it is (a byte), and the frame."""
+    """A frame of somebody's microphone on its way to another page: whose it is (a byte), how it is sent (a byte:
+    SAMPLES or OPUS), and the frame."""
 
 
 class Participant:
@@ -55,8 +58,12 @@ class Participant:
         # The others' voices: whether this page hears them (then every frame it is sent says first whose it is: 0, the
         # model's), and the number its own is known to the others by (0: not passed on).
         self.voices, self.number = False, 0
-        self.behind = 0  # how much of the others' voices is waiting to be written to it
+        # Opus: whether this page takes the others' voices so (it can decode them), and whether it sends its own so
+        # too, beside the samples the model and its ears are given (then what it sends says first which it is).
+        self.opus = self.packs = self.tagged = False  # (tagged: what it sends says which; packs: packets are among it still)
+        self.behind = 0  # how many frames of the others' voices are waiting to be written to it
         self.before: deque[bytes] = deque(maxlen=BEFORE)  # its microphone just now, while it is not being passed on
+        self.packed: deque[bytes] = deque(maxlen=BEFORE)  # and the same as its page packed it
         # How much of its microphone (in bytes) since its voice was last loud, for those who hear it (``quiet`` is the model's).
         self.still: float = float("inf")
 
@@ -65,9 +72,9 @@ class Participant:
         if self.leaving or self.lost or self.ws.closed:
             return
         if isinstance(data, Heard):
-            if self.behind + len(data) > BEHIND:
+            if self.behind >= BEHIND:
                 return  # it would be heard late
-            self.behind += len(data)
+            self.behind += 1
         self.waiting += len(data)
         if self.waiting > WAITING:
             self.lose()
@@ -115,7 +122,7 @@ class Participant:
                     await (self.ws.send_bytes(data) if isinstance(data, bytes) else self.ws.send_str(data))
                     self.waiting -= len(data)
                     if isinstance(data, Heard):
-                        self.behind -= len(data)
+                        self.behind -= 1
         except Exception:  # noqa: BLE001 - gone meanwhile: its socket's end is heard elsewhere
             self.outbox.clear()
 
@@ -166,15 +173,17 @@ class Room:
             else:
                 one.send(mine)
 
-    def pass_on(self, speaker: Participant, frame: bytes) -> None:
-        """A frame of ``speaker``'s microphone, to the other pages that hear the others.
+    def pass_on(self, speaker: Participant, frame: bytes, how: int = SAMPLES) -> None:
+        """A frame of ``speaker``'s microphone, to the other pages that hear the others: as samples, or (``how``) as
+        its page packed it. Each page gets one of the two: the packet if it takes them and the speaker's page makes
+        them, the samples otherwise.
 
         Not to one that is still coming in: what it would be kept would be heard late."""
         if not speaker.number:
             return
         for one in self.members:
-            if one is not speaker and one.voices and one.held is None:
-                one.send(Heard(bytes([speaker.number]) + frame))
+            if one is not speaker and one.voices and one.held is None and how == (OPUS if one.opus and speaker.packs else SAMPLES):
+                one.send(Heard(bytes([speaker.number, how]) + frame))
 
     def number(self, one: Participant) -> None:
         """``one`` is given a number its voice is known by, that nobody in the room has.

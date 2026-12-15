@@ -23,7 +23,7 @@ from ..stretch import Stretch
 from . import prompts, speech, transcript, wire
 from .asides import Asides, is_loud
 from .memory import Memory
-from .rooms import ROOMS, Participant, Room
+from .rooms import OPUS, PACKET, ROOMS, Participant, Room
 from .watcher import unasked
 
 DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
@@ -750,7 +750,14 @@ class Session:
             if p not in self.members:
                 continue
             if message.type == aiohttp.WSMsgType.BINARY:
-                await self.hear(p, message.data)
+                # A page that packs its voice sends each frame twice, and says first which this is: the samples
+                # (for the model, its ears, and whoever takes no packets), or the packet.
+                if not p.tagged:
+                    await self.hear(p, message.data)
+                elif message.data[:1] == b"\0":
+                    await self.hear(p, message.data[1:])
+                else:
+                    self.packet(p, message.data[1:])
             elif message.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
                 if event.get("type") == "session.close":
@@ -762,6 +769,15 @@ class Session:
                     self.spawn(self.regate(bool(event.get("on"))))
                 if event.get("type") == "session.mute":
                     self.mute(p, event.get("on") is True)
+                if event.get("type") == "session.packs" and event.get("on") is False:
+                    self.unpacked(p)
+
+    def unpacked(self, p: Participant) -> None:
+        """``p``'s page packs its voice no more (its encoder failed): its samples are passed on to everyone, as if it never had.
+
+        (What it sends still says first which it is: that is the page's for as long as it is here.)"""
+        p.packs = False
+        p.packed.clear()
 
     def mute(self, p: Participant, on: bool) -> None:
         """``p``'s microphone is muted, or is not any more: muted, its page sends none of it, and nothing here waits for any.
@@ -776,6 +792,7 @@ class Session:
             if self.floor["p"] is p:
                 self.give(None)
             p.before.clear()
+            p.packed.clear()
             p.lately.clear()
             p.still = float("inf")
             if p.ears:
@@ -805,7 +822,10 @@ class Session:
             if p.still > TRAIL * 48000:
                 for frame in p.before:  # none of these was passed on
                     self.room.pass_on(p, frame)
+                for packet in p.packed:
+                    self.room.pass_on(p, packet, OPUS)
                 p.before.clear()
+                p.packed.clear()
             p.still = 0
         else:
             p.still += len(data)
@@ -813,6 +833,17 @@ class Session:
             self.room.pass_on(p, data)
         else:
             p.before.append(data)  # kept for when its voice is next loud: what was passed on is not passed on again
+
+    def packet(self, p: Participant, data: bytes) -> None:
+        """A frame of ``p``'s microphone as its page packed it (Opus): passed on while the samples are, to those who take it so.
+
+        It comes just after the samples it was made of, so whether ``p`` is speaking is known by then (``pass_on``)."""
+        if p.muted or not p.packs or not data or len(data) > PACKET:
+            return
+        if p.still <= TRAIL * 48000:
+            self.room.pass_on(p, data, OPUS)
+        else:
+            p.packed.append(data)
 
     async def hear(self, p: Participant, data: bytes) -> None:
         """A frame of ``p``'s microphone: its ears hear all of it; the model, only whoever has the floor.

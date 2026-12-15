@@ -448,7 +448,7 @@ def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_q
             session.pass_on(a, frame, loud=frame.startswith(b"loud"))
             await asyncio.sleep(0)  # as they come, B's page is written them
         await written()
-        said = [bytes(data[1:]) for data in to_b.got]
+        said = [bytes(data[2:]) for data in to_b.got]
         # The four frames before it, the loud one, and 0.6 s after (30 frames); all A's.
         assert said == [*quiet[6:10], b"loud" * 240, *quiet[10:40]] and {data[0] for data in to_b.got} == {a.number}
         assert to_a.got == []
@@ -456,7 +456,7 @@ def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_q
         to_b.got.clear()
         session.pass_on(a, b"LOUD" * 240, loud=True)
         await written()
-        assert [bytes(data[1:]) for data in to_b.got] == [*quiet[46:50], b"LOUD" * 240]
+        assert [bytes(data[2:]) for data in to_b.got] == [*quiet[46:50], b"LOUD" * 240]
         to_b.got.clear()
         session.pass_on(a, quiet[50], loud=False)
         for frame in quiet[51:53]:  # (30 frames of quiet, to where it stops; and one more)
@@ -467,7 +467,7 @@ def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_q
         to_b.got.clear()
         session.pass_on(a, b"LOUD" * 240, loud=True)
         await written()
-        assert [bytes(data[1:]) for data in to_b.got] == [quiet[52], b"LOUD" * 240]  # the one frame that was not
+        assert [bytes(data[2:]) for data in to_b.got] == [quiet[52], b"LOUD" * 240]  # the one frame that was not
 
     asyncio.run(run())
 
@@ -538,5 +538,43 @@ def test_a_muted_microphone_lets_go_of_the_model_is_waited_for_by_nothing_and_is
         await session.hear(a, loud)
         assert session.floor["p"] is a and session.pacer() is a
         await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_packed_voice_is_passed_on_while_its_samples_are_and_kept_from_just_before(opened):
+    async def run():
+        room, (to_a, to_b) = Room("r"), (Socket(), Socket())
+        a, b = (Participant(cast(Any, socket), name) for socket, name in ((to_a, "A"), (to_b, "B")))
+        a.packs = a.tagged = b.voices = b.opus = True
+        for one in (a, b):
+            room.number(one)
+            room.members.append(one)
+        session = Session(room, {}, server.arguments(["--sonic"]), None)
+
+        async def said(n: int, loud: bool) -> None:  # as A's page sends a frame: its samples, then its packet
+            session.pass_on(a, bytes(960), loud)
+            session.packet(a, b"packet %d" % n)
+            await asyncio.sleep(0)
+
+        for n in range(10):
+            await said(n, loud=False)
+        await said(10, loud=True)
+        for n in range(11, 50):
+            await said(n, loud=False)
+        async with asyncio.timeout(2):
+            while b.outbox or b.waiting:
+                await asyncio.sleep(0)
+        # The four before it was loud, the loud one, 0.6 s after: packets only, B's page taking them.
+        assert to_b.got == [b"\x01\x01packet %d" % n for n in range(6, 41)]
+        to_b.got.clear()
+        session.unpacked(a)  # A's encoder failed: its samples from here on, and what it still sends as packets is let go
+        await said(50, loud=True)
+        async with asyncio.timeout(2):
+            while b.outbox or b.waiting:
+                await asyncio.sleep(0)
+        assert [data[:2] for data in to_b.got] == [b"\x01\0"] * 5  # the four kept, and this one
+        session.packet(a, b"x" * 2000)  # (and nothing is made of what no packet can be)
+        assert not a.packed
 
     asyncio.run(run())

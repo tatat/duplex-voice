@@ -7,6 +7,7 @@ import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
 import type { CharacterMove, LiveEvent, LiveStart, Transcript } from "../protocol";
+import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
 import type { Engine } from "./engine";
 
 /** A turn as the transcripts tell it, and its line in the log. */
@@ -45,6 +46,8 @@ interface Session {
   audio?: HTMLAudioElement;
   frame?: ReturnType<typeof setInterval>;
   stats?: ReturnType<typeof setInterval>;
+  /** What packs this page's voice for the others in a room, and unpacks theirs. */
+  codecs?: { close(): void }[];
   /** What ends the session if something does not come in time: its beginning, or a lost connection's return. */
   deadline?: ReturnType<typeof setTimeout>;
 }
@@ -310,6 +313,34 @@ export class Live implements Engine {
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
     // phrase at once, and says when what is waiting should be thrown away.
     c.scene.follow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike
+    // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
+    // They go packed (Opus) where the browser can: this page's to the others, whether or not it hears them, and
+    // theirs to this one. (Found out before the socket is there: once it is, nothing is waited for until it is listened to.)
+    const inRoom = !steady && this.setup.inRoom;
+    const voices = inRoom && settings.voices;
+    const codecs: { close(): void }[] = (session.codecs = []);
+    let packer: Packer | null = null;
+    if (inRoom) {
+      packer = await openPacker(
+        (packet) => {
+          if (!started || socket.readyState !== 1 || c.view.muted || !packer) return;
+          const tagged = new Uint8Array(1 + packet.length);
+          tagged[0] = 1;
+          tagged.set(packet, 1);
+          socket.send(tagged);
+        },
+        () => {
+          packer = null; // the samples go on, said to be samples as they have been from the beginning
+          if (socket.readyState === 1) socket.send(JSON.stringify({ type: "session.packs", on: false }));
+        },
+      );
+      if (gone()) return void packer?.close();
+      if (packer) codecs.push(packer);
+    }
+    const tagged = packer !== null; // for as long as the socket is there, whatever becomes of the packer
+    const unpacks = voices && (await canUnpack());
+    if (gone()) return;
+    const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
     const socket = direct && !steady
       ? await directSocket(direct, c.room)
       : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${c.room}`}`);
@@ -328,8 +359,6 @@ export class Live implements Engine {
     // and when more than BEHIND has piled up, silence is skipped until it is caught up.
     const AHEAD = 0.25, BEHIND = 0.8;
     let id = 0, pushed = 0, since = 0, running = false, started = false;
-    // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
-    const voices = !steady && this.setup.inRoom && settings.voices;
     // (Said of an earlier unit, after more was given: the player is not idle, and no quiet is put before the next.)
     sound.onPlayer((event) => { if (event.type === "idle" && event.last === id - 1) running = false; });
     session.deadline = setTimeout(() => {
@@ -340,7 +369,8 @@ export class Live implements Engine {
     socket.onopen = () => socket.send(JSON.stringify({
       // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
-      room: steady ? undefined : c.room, name: settings.name.trim() || undefined, voices: voices || undefined,
+      room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
+      voices: voices ? (unpacks ? "opus" : true) : undefined, opus: tagged || undefined,
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
       if (typeof data === "string") {
@@ -360,8 +390,17 @@ export class Live implements Engine {
         return this.event(event);
       }
       const from = voices ? new Uint8Array(data, 0, 1)[0] ?? 0 : 0;
+      if (from) {
+        // Somebody in the room: heard as it comes, whatever the model is saying.
+        if (new Uint8Array(data, 1, 1)[0] === 0) return sound.hear(from, toFloat(new Int16Array(data.slice(2))).samples);
+        let unpacker = unpackers.get(from);
+        if (!unpacker) {
+          unpackers.set(from, (unpacker = new Unpacker((samples) => sound.hear(from, samples))));
+          codecs.push(unpacker);
+        }
+        return unpacker.unpack(data.slice(2));
+      }
       const { samples, peak } = toFloat(new Int16Array(voices ? data.slice(1) : data));
-      if (from) return sound.hear(from, samples); // somebody in the room: heard as it comes, whatever the model is saying
       if (!running) {
         running = true;
         pushed = AHEAD * 24000;
@@ -387,7 +426,12 @@ export class Live implements Engine {
       c.onLevel(peak);
       // Muted, the room is sent nothing (it has been told, and waits for nothing); GPT-Live's server is sent the
       // silence a muted microphone gives, which is what it keeps time by.
-      if (started && socket.readyState === 1 && !(c.view.muted && !steady)) socket.send(pcm);
+      if (!started || socket.readyState !== 1 || (c.view.muted && !steady)) return;
+      if (!tagged) return socket.send(pcm);
+      const samples = new Uint8Array(1 + pcm.byteLength); // (begun with a 0: the samples)
+      samples.set(new Uint8Array(pcm), 1);
+      socket.send(samples);
+      packer?.pack(pcm);
     });
   }
 
@@ -495,6 +539,7 @@ export class Live implements Engine {
     clearInterval(ended.stats);
     clearTimeout(ended.deadline);
     void ended.meter?.close();
+    ended.codecs?.forEach((codec) => codec.close());
     ended.microphone.getTracks().forEach((track) => track.stop());
     ended.events.onclose = null;
     ended.events.close();
