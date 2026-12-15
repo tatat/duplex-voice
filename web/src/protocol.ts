@@ -112,4 +112,6 @@ export interface LiveStart {
   gate?: boolean;
   room?: string;
   name?: string;
+  /** In a room: the others' voices are sent too, and every frame of sound then says first whose it is (0: the model's). */
+  voices?: boolean;
 }

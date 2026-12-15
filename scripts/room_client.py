@@ -1,6 +1,6 @@
 """Several pages in one Nova Sonic room, saying what they are told to, and what each of them got back.
 
-    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] SCRIPT
+    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] [--voices] SCRIPT
     python scripts/room_client.py --runtime ARN --aws-profile PROFILE SCRIPT      # the app on AgentCore Runtime
 
 With --runtime the pages go straight to the Runtime that takes SigV4 (``terraform output -raw runtime_arn``),
@@ -15,7 +15,8 @@ SCRIPT is a JSON list of steps, each one of:
     {"leave": "名前"}                        the page says goodbye
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
-with its name, and at the end how many seconds of voice each was sent.
+with its name, and at the end how many seconds of voice each was sent. With --voices the pages ask for each
+other's voices too, and how much of whose each got is said as well.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ class Page:
         self.name, self.voice = name, voice
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
         self.voice_bytes = 0
+        self.others: dict[int, int] = {}  # whose voice (the number the room knows it by) -> bytes of it
         self.last_voice = 0.0
         self.ws: Any = None  # its socket, once it has come in
         self.tasks: list[asyncio.Task] = []
@@ -64,6 +66,7 @@ async def main() -> None:
     parser.add_argument("--engine", default="http://127.0.0.1:50021")
     parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
     parser.add_argument("--gate", action="store_true", help="begin as a meeting")
+    parser.add_argument("--voices", action="store_true", help="the pages hear each other's voices, as well as the model's")
     parser.add_argument("--runtime", metavar="ARN", help="the app on AgentCore Runtime (AWS_IAM), instead of --url")
     parser.add_argument("--aws-profile")
     parser.add_argument("--aws-region", default="ap-northeast-1")
@@ -74,6 +77,10 @@ async def main() -> None:
 
     def log(name: str, text: str) -> None:
         print(f"{time.monotonic() - began:7.2f}  {name:>6}  {text}", flush=True)
+
+    def got(page: Page) -> str:
+        others = "".join(f", {size / 48000:.1f} s of {whose}'s" for whose, size in sorted(page.others.items()))
+        return f"got {page.voice_bytes / 48000:.1f} s of voice{others}"
 
     async def connect(http: aiohttp.ClientSession):
         if not args.runtime:
@@ -98,7 +105,11 @@ async def main() -> None:
         async def receive(page: Page) -> None:
             async for message in page.ws:
                 if message.type == aiohttp.WSMsgType.BINARY:
-                    page.voice_bytes += len(message.data)
+                    whose = message.data[0] if args.voices else 0  # then every frame says first whose it is: 0, the model's
+                    if whose:
+                        page.others[whose] = page.others.get(whose, 0) + len(message.data) - 1
+                        continue
+                    page.voice_bytes += len(message.data) - (1 if args.voices else 0)
                     page.last_voice = time.monotonic()
                     continue
                 event = json.loads(message.data)
@@ -137,7 +148,8 @@ async def main() -> None:
             if "join" in step:
                 page = pages[step["join"]] = Page(step["join"], VOICES[len(pages) % len(VOICES)])
                 page.ws = await connect(http)
-                await page.ws.send_json({"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate})
+                start = {"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate, "voices": args.voices}
+                await page.ws.send_json(start)
                 page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
                 await asyncio.wait_for(page.started.wait(), 120)  # a Runtime may have to start first
             elif "say" in step:
@@ -165,10 +177,10 @@ async def main() -> None:
                 await page.ws.close()
                 for task in page.tasks:
                     task.cancel()
-                log(page.name, f"left; got {page.voice_bytes / 48000:.1f} s of voice")
+                log(page.name, f"left; {got(page)}")
         await asyncio.sleep(1)
         for page in pages.values():
-            log(page.name, f"got {page.voice_bytes / 48000:.1f} s of voice")
+            log(page.name, got(page))
             await page.ws.send_json({"type": "session.close"})
         await asyncio.sleep(2)
         for page in pages.values():

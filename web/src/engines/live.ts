@@ -327,6 +327,8 @@ export class Live implements Engine {
     // and when more than BEHIND has piled up, silence is skipped until it is caught up.
     const AHEAD = 0.25, BEHIND = 0.8;
     let id = 0, pushed = 0, since = 0, running = false, started = false;
+    // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
+    const voices = !steady && this.setup.inRoom && settings.voices;
     // (Said of an earlier unit, after more was given: the player is not idle, and no quiet is put before the next.)
     sound.onPlayer((event) => { if (event.type === "idle" && event.last === id - 1) running = false; });
     session.deadline = setTimeout(() => {
@@ -337,7 +339,7 @@ export class Live implements Engine {
     socket.onopen = () => socket.send(JSON.stringify({
       // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
-      room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
+      room: steady ? undefined : c.room, name: settings.name.trim() || undefined, voices: voices || undefined,
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
       if (typeof data === "string") {
@@ -355,7 +357,9 @@ export class Live implements Engine {
         }
         return this.event(event);
       }
-      const { samples, peak } = toFloat(new Int16Array(data));
+      const from = voices ? new Uint8Array(data, 0, 1)[0] ?? 0 : 0;
+      const { samples, peak } = toFloat(new Int16Array(voices ? data.slice(1) : data));
+      if (from) return sound.hear(from, samples); // somebody in the room: heard as it comes, whatever the model is saying
       if (!running) {
         running = true;
         pushed = AHEAD * 24000;

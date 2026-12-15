@@ -386,3 +386,26 @@ def test_a_microphone_frame_to_a_stream_just_ended_ends_the_stream_and_not_the_r
         await settled(session)
 
     asyncio.run(run())
+
+
+def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_quiet_a_while(opened):
+    async def run():
+        room, (to_a, to_b) = Room("r"), (Socket(), Socket())
+        a, b = (Participant(cast(Any, socket), name) for socket, name in ((to_a, "A"), (to_b, "B")))
+        b.voices = True
+        for one in (a, b):
+            room.number(one)
+            room.members.append(one)
+        session = Session(room, {}, server.arguments(["--sonic"]), None)
+        quiet = [bytes([n]) * 960 for n in range(1, 60)]  # each its own, to be told apart: 20 ms
+        for frame in [*quiet[:10], b"loud" * 240, *quiet[10:50]]:  # 0.2 s of quiet, a sound, 0.8 s of quiet
+            session.pass_on(a, frame, loud=frame.startswith(b"loud"))
+            await asyncio.sleep(0)  # as they come, B's page is written them
+        await a.written(0.05)
+        await b.written(0.05)
+        said = [bytes(data[1:]) for data in to_b.got]
+        # The four frames before it, the loud one, and 0.6 s after (30 frames); all A's.
+        assert said == [*quiet[6:10], b"loud" * 240, *quiet[10:40]] and {data[0] for data in to_b.got} == {a.number}
+        assert to_a.got == []
+
+    asyncio.run(run())

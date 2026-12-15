@@ -1,4 +1,5 @@
-// The microphone and the player, as every engine uses them: mono at 24 kHz, in 20 ms frames, on the audio thread
+// The microphone and the players (the model's voice; in a room, the others'), as every engine uses them: mono at
+// 24 kHz, in 20 ms frames, on the audio thread
 // (public/worklets.js, which a browser loads by its address, so it is not bundled with the rest).
 
 /** A frame of the microphone, and how loud it was at its loudest. */
@@ -34,6 +35,8 @@ export interface Sound {
   onFrame: (heard: (frame: MicFrame) => void) => void;
   onPlayer: (said: (event: PlayerEvent) => void) => void;
   play: (order: PlayerOrder) => void;
+  /** More of somebody's voice (`from`: the number the room knows it by), played as it comes, over whatever else is. */
+  hear: (from: number, samples: Float32Array) => void;
 }
 
 /** The microphone into frames, and a player to the speakers. */
@@ -46,11 +49,14 @@ export async function openSound(microphone: MediaStream): Promise<Sound> {
     context.createMediaStreamSource(microphone).connect(mic);
     const player = new AudioWorkletNode(context, "player", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
     player.connect(context.destination);
+    const voices = new AudioWorkletNode(context, "voices", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+    voices.connect(context.destination);
     return {
       context,
       onFrame: (heard) => (mic.port.onmessage = ({ data }: MessageEvent<MicFrame>) => heard(data)),
       onPlayer: (said) => (player.port.onmessage = ({ data }: MessageEvent<PlayerEvent>) => said(data)),
       play: (order) => player.port.postMessage(order, order.type === "push" ? [order.samples.buffer] : []),
+      hear: (from, samples) => voices.port.postMessage({ from, samples }, [samples.buffer]),
     };
   } catch (error) {
     void context.close(); // nobody else holds it yet

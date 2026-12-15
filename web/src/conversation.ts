@@ -46,6 +46,8 @@ export interface Settings {
   gate: boolean;
   transport: "ws" | "webrtc";
   name: string;
+  /** In a room: whether the others' voices are heard here (not where they are in the same place, and heard as they are). */
+  voices: boolean;
 }
 
 /** What the server is, as it answered when the page opened. */
@@ -101,7 +103,7 @@ export class Conversation {
     turns: [], past: false, doings: [], busy: "", members: [], floor: null, me: null, mics: [], held: false,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
-      transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
+      transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "", voices: localStorage.voices !== "0",
     },
   });
   /** How loud the microphone is, to whoever draws it: told at every frame, so not through the store. */
@@ -217,6 +219,7 @@ export class Conversation {
     if (patch.backchannel != null) localStorage.backchannel = patch.backchannel ? "1" : "0";
     if (patch.transport != null) localStorage.transport = patch.transport;
     if (patch.name != null) localStorage.name = patch.name.trim();
+    if (patch.voices != null) localStorage.voices = patch.voices ? "1" : "0";
     if (patch.gate != null) {
       localStorage.gate = patch.gate ? "1" : "0";
       this.engine?.setGate?.(patch.gate); // the meeting mode changes at once, in the conversation too

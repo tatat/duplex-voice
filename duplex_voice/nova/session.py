@@ -38,6 +38,7 @@ GRACE = 20.0  # seconds a room is kept after its last page went away without say
 CARRIED = 20.0  # seconds an answer brought to a new stream waits for that stream to ask for it
 LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
+TRAIL = 0.6  # seconds of quiet after which one's microphone is no longer passed on to the others: its voice, and not its silence
 
 
 class Session:
@@ -391,6 +392,7 @@ class Session:
         # What is told to everyone from here on waits for this page until it has been given the talk so far (as it
         # stands at this moment): otherwise a turn being said just now would reach it twice, as it is said and in the past.
         p.held = []
+        self.room.number(p)
         self.members.append(p)
         self.people[p.id] = p
         if len(self.members) > 1 and not self.room.many:
@@ -739,10 +741,25 @@ class Session:
                 if event.get("type") == "session.gate":
                     self.spawn(self.regate(bool(event.get("on"))))
 
+    def pass_on(self, p: Participant, data: bytes, loud: bool) -> None:
+        """A frame of ``p``'s microphone, for the others in the room to hear, whoever the model is listening to.
+
+        While ``p`` is speaking: from just before its voice is loud, until it has been quiet for TRAIL."""
+        if loud:
+            if p.still > TRAIL * 48000:
+                for frame in p.before:  # none of these was passed on
+                    self.room.pass_on(p, frame)
+            p.still = 0
+        else:
+            p.still += len(data)
+        if p.still <= TRAIL * 48000:
+            self.room.pass_on(p, data)
+        p.before.append(data)
+
     async def hear(self, p: Participant, data: bytes) -> None:
         """A frame of ``p``'s microphone: its ears hear all of it; the model, only whoever has the floor.
 
-        The model hears one microphone. In a meeting, the floor is given to whoever names it (see ``call``).
+        The others in the room hear it too, where they ask to (``pass_on``). The model hears one microphone. In a meeting, the floor is given to whoever names it (see ``call``).
         Otherwise, alone in the room, one has it all the time; with several, whoever speaks up when nobody has it,
         until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page.
         """
@@ -751,6 +768,8 @@ class Session:
             self.mark("more than a second of the microphones waiting")
         if p.ears:  # all of it, asides too
             p.ears.feed(np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768)
+        loud = is_loud(data)
+        self.pass_on(p, data, loud)
         pacer = self.members[0] is p
         if self.names:
             p.tape.append((p.at(), data))
@@ -759,7 +778,6 @@ class Session:
                     await self.feed(wire.SILENCE)  # nothing of the meeting
                 return
         else:
-            loud = is_loud(data)
             if self.floor["p"] is None and (len(self.members) == 1 or loud):
                 self.give(p)
                 for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough

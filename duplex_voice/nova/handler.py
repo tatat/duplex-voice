@@ -49,6 +49,7 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
             request.transport.abort()  # not closed: a close would wait behind what is not getting through
 
     me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}", cut)
+    me.voices = asked.get("voices") is True
     if request.app["args"].runtime:
         print(f"room {key}: {f'signed in as {me.name}' if signed else 'no token'}", flush=True)
     room.inbox.put_nowait((me, "join"))
