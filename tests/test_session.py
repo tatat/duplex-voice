@@ -352,6 +352,37 @@ def test_whoever_comes_in_is_told_whether_the_room_is_a_meeting(opened, monkeypa
     asyncio.run(run())
 
 
+def test_a_room_is_made_a_meeting_the_first_time_a_second_page_comes_in_and_not_again(opened, monkeypatch):
+    async def run():
+        monkeypatch.setattr(session_module, "TranscribeSession", Ears)
+        session, first = await begun("--sonic-transcribe", "--sonic-gate", "ずんだもん", "--sonic-gate-start", "off")
+        assert session.room.gate is False
+        second = Socket()
+        await session.admit(Participant(cast(Any, second), "B"))
+        await asyncio.gather(*session.working)
+        await asyncio.sleep(0.01)  # until the pages have been written what they were told
+        assert session.room.gate is True
+        for socket in (first, second):
+            assert {"type": "room.gate", "on": True} in socket.got
+        await session.regate(False)  # somebody switches it back: it stays as they left it, whoever comes in
+        await session.admit(Participant(cast(Any, Socket()), "C"))
+        await asyncio.gather(*session.working)
+        assert session.room.gate is False
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_room_that_cannot_be_a_meeting_stays_as_it_is_when_a_second_page_comes_in(opened):
+    async def run():
+        session, _ = await begun()  # no names to be called by
+        await session.admit(Participant(cast(Any, Socket()), "B"))
+        assert session.room.gate is None and not session.working
+        await settled(session)
+
+    asyncio.run(run())
+
+
 def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
     async def run():
         session, socket = await begun()  # no names to be called by

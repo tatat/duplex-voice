@@ -59,7 +59,8 @@ class Session:
             self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or voice.PERSONA
             self.clips_of = self.voice
         # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
-        # room: the page says so when the conversation starts, and may say otherwise at any time during it.
+        # room: the page says so when the conversation starts, and may say otherwise at any time during it. (The
+        # first time a second page comes in it is made one, where it was not: see ``admit``.)
         self.callable_by = (
             [transcript.plain(name) for name in (self.args.sonic_gate or "").split(",") if transcript.plain(name)] if self.args.sonic_transcribe else []
         )
@@ -395,7 +396,8 @@ class Session:
         self.room.number(p)
         self.members.append(p)
         self.people[p.id] = p
-        if len(self.members) > 1 and not self.room.many:
+        first = len(self.members) > 1 and not self.room.many
+        if first:
             self.room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
         # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
         cut = max(0, len(self.turns) - RECENT)
@@ -417,6 +419,11 @@ class Session:
             if cut:
                 self.spawn(self.catch_up(p, cut))
             self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
+        if first and self.callable_by and not self.names:
+            # The first time there are several: they have each other to talk to, and the model would answer everything
+            # they say. Once: whoever switches it back means it, and it is theirs from then on.
+            self.tell("何人かになったので、会議モードにする（スイッチでいつでも戻せる）")
+            self.spawn(self.regate(True))
         else:
             self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
         if not p.number:
