@@ -44,6 +44,7 @@ class Page:
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
         self.voice_bytes = 0
         self.others: dict[int, int] = {}  # whose voice (the number the room knows it by) -> bytes of it
+        self.last_other: dict[int, float] = {}  # and when it last came
         self.last_voice = 0.0
         self.ws: Any = None  # its socket, once it has come in
         self.tasks: list[asyncio.Task] = []
@@ -107,6 +108,9 @@ async def main() -> None:
                 if message.type == aiohttp.WSMsgType.BINARY:
                     whose = message.data[0] if args.voices else 0  # then every frame says first whose it is: 0, the model's
                     if whose:
+                        if time.monotonic() - page.last_other.get(whose, 0.0) > 1.0:
+                            log(page.name, f"hears {whose}")  # after a while of not hearing it
+                        page.last_other[whose] = time.monotonic()
                         page.others[whose] = page.others.get(whose, 0) + len(message.data) - 1
                         continue
                     page.voice_bytes += len(message.data) - (1 if args.voices else 0)
