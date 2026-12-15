@@ -8,17 +8,10 @@ from __future__ import annotations
 
 import asyncio
 
-from anthropic.types.beta import BetaToolParam
+from strands import tool
+from strands.types.tools import ToolContext
 
-TOOL: BetaToolParam = {
-    "name": "web_search",
-    "description": "Web を検索して、上位の結果（題名、URL、本文の抜粋）を得る。新しい出来事、製品、数値など、確かでないことを確かめるのに使う。",
-    "input_schema": {
-        "type": "object",
-        "properties": {"query": {"type": "string", "description": "検索語。200字まで。"}},
-        "required": ["query"],
-    },
-}
+SEARCHES = 2  # for one answer, as the expert's prompt says
 EXTRACT = 1200  # characters of each page handed to the model
 
 _where: tuple[str, str | None] | None = None  # (region, profile); None: no web search
@@ -62,3 +55,18 @@ async def search(query: str, count: int = 5) -> str:
         return await asyncio.get_running_loop().run_in_executor(None, _search, query, count)
     except Exception as error:  # noqa: BLE001
         return f"検索できなかった: {error}"
+
+
+@tool(context=True)
+async def web_search(query: str, tool_context: ToolContext) -> str:
+    """Web を検索して、上位の結果（題名、URL、本文の抜粋）を得る。新しい出来事、製品、数値など、確かでないことを確かめるのに使う。
+
+    Args:
+        query: 検索語。200字まで。
+    """
+    state = tool_context.invocation_state  # the expert's, for this answer: the searches left of it, and how to say what is done
+    if state["searches"] <= 0:  # asked for at once, they count each
+        return "検索はここまで。いま分かっていることで答える。"
+    state["searches"] -= 1
+    state["note"](f"Web を検索: {query}")
+    return await search(query)

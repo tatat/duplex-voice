@@ -14,6 +14,7 @@ dependencies = [
     "numpy",
     "scipy",
     "soundfile",
+    "strands-agents[anthropic]>=1.69.0",
 ]
 
 [build-system]
