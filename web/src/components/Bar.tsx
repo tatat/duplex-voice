@@ -39,10 +39,15 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
       </span>
       <span id="state" className="state incall" data-state={view.state}>
         <Meter c={c} />
-        <span id="state-text">{STATES[view.state]}</span>
+        <span id="state-text">{view.muted && (view.state === "idle" || view.state === "hearing") ? "ミュート中" : STATES[view.state]}</span>
       </span>
       <span id="timing" className="timing incall">{view.timing}</span>
       <span className="spacer" />
+      <label className="toggle incall" id="mute-row" title="マイクの音を、ほかの人にも AI にも送らない">
+        <input type="checkbox" id="mute" checked={view.muted} onChange={(event) => c.mute(event.target.checked)} />
+        <span className="switch" />
+        ミュート
+      </label>
       <label className="toggle incall" id="gate-call-row" hidden={!setup?.gate} title={setup?.gate ? `「${setup.gate}」と呼ばれたときだけ答える` : ""}>
         <input type="checkbox" id="gate-call" checked={settings.gate} onChange={(event) => c.choose({ gate: event.target.checked })} />
         <span className="switch" />

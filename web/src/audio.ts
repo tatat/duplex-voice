@@ -29,6 +29,11 @@ export async function openMicrophone(device: string, gone: () => void = () => {}
   }
 }
 
+/** A microphone muted is still open, and gives silence: whatever takes its frames goes on at the same pace. */
+export function mute(microphone: MediaStream | null | undefined, on: boolean): void {
+  microphone?.getAudioTracks().forEach((track) => (track.enabled = !on));
+}
+
 export interface Sound {
   context: AudioContext;
   /** Each frame of the microphone, as it is filled. */

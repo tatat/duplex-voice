@@ -71,6 +71,8 @@ export interface View {
   /** Set while the person is asked to sign in: what to do with what they type. */
   signIn: ((user: string, password: string) => Promise<void>) | null;
   inCall: boolean;
+  /** In a conversation: the microphone is heard by nobody (a conversation begins with it heard). */
+  muted: boolean;
   state: StateName;
   timing: string;
   notice: string;
@@ -99,7 +101,7 @@ export class Conversation {
     || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
-    setup: null, failed: false, signIn: null, inCall: false, state: "off", timing: "", notice: "",
+    setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
     turns: [], past: false, doings: [], busy: "", members: [], floor: null, me: null, mics: [], held: false,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
@@ -274,7 +276,7 @@ export class Conversation {
     const { setup } = this.view;
     if (this.engine || !setup) return;
     this.store.set({
-      notice: "", timing: "", turns: [], past: false, doings: [], busy: "", inCall: true,
+      notice: "", timing: "", turns: [], past: false, doings: [], busy: "", inCall: true, muted: false,
       ...(setup.inRoom ? { members: [], floor: null, me: null } : {}),
     });
     this.scene.start();
@@ -286,6 +288,12 @@ export class Conversation {
       engine.drop();
       this.error(error?.name === "NotAllowedError" ? "マイクの使用が許可されていません。" : String(error));
     });
+  }
+
+  /** The microphone is heard by nobody, the model included, until it is unmuted: nothing of it leaves the page. */
+  mute(on: boolean): void {
+    this.store.set({ muted: on });
+    this.engine?.setMuted(on);
   }
 
   /** The person ends the conversation. */

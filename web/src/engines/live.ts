@@ -3,7 +3,7 @@
 // when the voice model hands a question over, answers it with Claude Opus; with GPT-Live the page passes the
 // answer back to be said, with Nova Sonic the server does.
 
-import { openMicrophone, openSound, toFloat } from "../audio";
+import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
 import type { CharacterMove, LiveEvent, LiveStart, Transcript } from "../protocol";
@@ -297,6 +297,7 @@ export class Live implements Engine {
     const { settings } = c.view;
     const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    mute(microphone, c.view.muted); // as chosen while it was being opened
     // Held from here on, so that whatever ends the conversation, or goes wrong on the way into it, lets go of it.
     const session: Session = (this.live = { microphone, events: NONE });
     const gone = () => this.live !== session;
@@ -393,6 +394,7 @@ export class Live implements Engine {
     const { settings } = c.view;
     const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    mute(microphone, c.view.muted);
     // Held from here on, each thing as it is got, so that whatever goes wrong on the way lets go of what there is.
     const session: Session = (this.live = { microphone, events: NONE });
     void c.listMics();
@@ -457,6 +459,10 @@ export class Live implements Engine {
     if (this.live !== session) return; // stopped meanwhile
     await peer.setRemoteDescription({ type: "answer", sdp: result.transport.sdp });
     c.setState("idle");
+  }
+
+  setMuted(on: boolean): void {
+    mute(this.live?.microphone, on);
   }
 
   setGate(on: boolean): void {
