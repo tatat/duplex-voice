@@ -12,6 +12,7 @@ SCRIPT is a JSON list of steps, each one of:
     {"say": "名前", "text": "…"}             it says this (VOICEVOX makes the voice), and the step is over when it has
     {"quiet": 3.5}                           seconds in which nobody says anything
     {"wait": 20}                             until the voice has been quiet for 2 s (or this many seconds have gone)
+    {"mute": "名前"} / {"unmute": "名前"}    the page mutes its microphone (tells the room, and sends none), or sends it again
     {"leave": "名前"}                        the page says goodbye
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
@@ -42,6 +43,7 @@ class Page:
     def __init__(self, name: str, voice: int) -> None:
         self.name, self.voice = name, voice
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
+        self.muted = False
         self.voice_bytes = 0
         self.others: dict[int, int] = {}  # whose voice (the number the room knows it by) -> bytes of it
         self.last_other: dict[int, float] = {}  # and when it last came
@@ -128,7 +130,7 @@ async def main() -> None:
                 elif kind == "session.output_transcript.delta":
                     log(page.name, f"said            {event['delta']}")
                 elif kind == "room.members":
-                    log(page.name, f"members {event['members']}  floor {event['floor']}  many {event['many']}")
+                    log(page.name, f"members {event['members']}  floor {event['floor']}  muted {event.get('muted')}  many {event['many']}")
                 elif kind == "room.history":
                     log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
                 elif kind == "character.state":
@@ -144,7 +146,8 @@ async def main() -> None:
                 page.speech = page.speech[FRAME:]
                 if len(frame) < FRAME:
                     frame = np.concatenate([frame, np.zeros(FRAME - len(frame), dtype=np.int16)])
-                await page.ws.send_bytes(frame.tobytes())
+                if not page.muted:
+                    await page.ws.send_bytes(frame.tobytes())
                 tick += FRAME / RATE
                 await asyncio.sleep(max(0.0, tick - time.monotonic()))
 
@@ -174,6 +177,11 @@ async def main() -> None:
                     if last > waiting and time.monotonic() - last > 2.0:
                         break
                     await asyncio.sleep(0.2)
+            elif "mute" in step or "unmute" in step:
+                page = pages[step.get("mute") or step["unmute"]]
+                page.muted = "mute" in step
+                await page.ws.send_json({"type": "session.mute", "on": page.muted})
+                log(page.name, "mutes" if page.muted else "unmutes")
             elif "leave" in step:
                 page = pages.pop(step["leave"])
                 await page.ws.send_json({"type": "session.close"})

@@ -150,7 +150,7 @@ class Session:
 
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
 
-        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.renew(), self.avatar.live())]
+        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.renew(), self.avatar.live(), self.tick())]
         if self.tts:
             tasks.append(asyncio.ensure_future(self.read()))
         if self.callable_by:
@@ -248,6 +248,7 @@ class Session:
             "room": self.room.key,
             "members": [p.name for p in self.members],
             "floor": self.floor["p"].name if self.floor["p"] else None,
+            "muted": [p.name for p in self.members if p.muted],
             "many": self.room.many,
         }
 
@@ -419,13 +420,13 @@ class Session:
             if cut:
                 self.spawn(self.catch_up(p, cut))
             self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
+        else:
+            self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
         if first and self.callable_by and not self.names:
             # The first time there are several: they have each other to talk to, and the model would answer everything
             # they say. Once: whoever switches it back means it, and it is theirs from then on.
             self.tell("何人かになったので、会議モードにする（スイッチでいつでも戻せる）")
             self.spawn(self.regate(True))
-        else:
-            self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
         if not p.number:
             self.unheard(p, "部屋がいっぱいで、あなたの声はほかの人に届かない（誰かが出ると届く）")
         self.post(self.roster())
@@ -759,6 +760,42 @@ class Session:
                     p.leave()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":
                     self.spawn(self.regate(bool(event.get("on"))))
+                if event.get("type") == "session.mute":
+                    self.mute(p, event.get("on") is True)
+
+    def mute(self, p: Participant, on: bool) -> None:
+        """``p``'s microphone is muted, or is not any more: muted, its page sends none of it, and nothing here waits for any.
+
+        What its frames did besides being heard is done without them: the model is let go of at once (its quiet
+        cannot be counted), its ears are told there is no more for now (a second of silence first, for them to finish
+        what they have), and the stream is kept going by somebody else's microphone, or by ``tick``."""
+        if p.muted == on:
+            return
+        p.muted = on
+        if on:
+            if self.floor["p"] is p:
+                self.give(None)
+            p.before.clear()
+            p.lately.clear()
+            p.still = float("inf")
+            if p.ears:
+                p.ears.feed(np.zeros(24000, dtype=np.float32))
+                p.ears.pause()
+        print(f"room {self.room.key}: {p.name} {'muted' if on else 'unmuted'}", flush=True)
+        self.post(self.roster())
+
+    def pacer(self) -> Participant | None:
+        """Whose microphone keeps the stream going while the model is listening to nobody: the first that sends one."""
+        return next((p for p in self.members if not p.muted), None)
+
+    async def tick(self) -> None:
+        """With pages in the room and no microphone coming from any (all muted), the stream is kept going from here: silence, at a microphone's pace."""
+        at = time.monotonic()
+        while True:
+            at = max(at + 0.02, time.monotonic() - 0.1)  # held up for longer than that, what was missed is not made up for
+            await asyncio.sleep(max(0.0, at - time.monotonic()))
+            if self.members and self.pacer() is None and not self.gate["opening"]:
+                await self.feed(wire.SILENCE)
 
     def pass_on(self, p: Participant, data: bytes, loud: bool) -> None:
         """A frame of ``p``'s microphone, for the others in the room to hear, whoever the model is listening to.
@@ -782,10 +819,13 @@ class Session:
 
         The others in the room hear it too, where they ask to (``pass_on``). The model hears one microphone. In a meeting, the floor is given to whoever names it (see ``call``).
         Otherwise, alone in the room, one has it all the time; with several, whoever speaks up when nobody has it,
-        until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page.
+        until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page
+        that sends any (``pacer``).
         """
         if not data or len(data) % 2:
             return  # not 16-bit samples: nothing a page's microphone sends, and nothing to hear or to pass on
+        if p.muted:
+            return  # sent before its page knew, or by a page that does not do as it says
         self.mark("a microphone's first frame")
         if self.room.inbox.qsize() > 50:
             self.mark("more than a second of the microphones waiting")
@@ -793,7 +833,7 @@ class Session:
             p.ears.feed(np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768)
         loud = is_loud(data)
         self.pass_on(p, data, loud)
-        pacer = self.members[0] is p
+        pacer = self.pacer() is p
         if self.names:
             p.tape.append((p.at(), data))
             if not self.gate["open"] or self.floor["p"] is not p:

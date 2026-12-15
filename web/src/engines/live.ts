@@ -238,7 +238,7 @@ export class Live implements Engine {
 
   private event(event: LiveEvent): void {
     const { c } = this;
-    if (event.type === "room.members") c.members(event.members, event.floor, this.me);
+    if (event.type === "room.members") c.members(event, this.me);
     else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
     else if (event.type === "room.summary") {
@@ -350,6 +350,7 @@ export class Live implements Engine {
           if (event.gate != null) c.gateNow(event.gate); // the room's, which one who came in later did not choose
           started = true;
           clearTimeout(session.deadline);
+          if (c.view.muted) this.setMuted(true); // muted while the session was being begun: it is told now
           c.setState("idle");
         } else if (event.type === "clear") {
           running = false;
@@ -384,7 +385,9 @@ export class Live implements Engine {
     };
     sound.onFrame(({ pcm, peak }) => {
       c.onLevel(peak);
-      if (started && socket.readyState === 1) socket.send(pcm);
+      // Muted, the room is sent nothing (it has been told, and waits for nothing); GPT-Live's server is sent the
+      // silence a muted microphone gives, which is what it keeps time by.
+      if (started && socket.readyState === 1 && !(c.view.muted && !steady)) socket.send(pcm);
     });
   }
 
@@ -463,6 +466,7 @@ export class Live implements Engine {
 
   setMuted(on: boolean): void {
     mute(this.live?.microphone, on);
+    if (!this.steady && this.live?.events.readyState === "open") this.live.events.send(JSON.stringify({ type: "session.mute", on }));
   }
 
   setGate(on: boolean): void {

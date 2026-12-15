@@ -14,7 +14,7 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
         <div id="room-part" className="part" hidden={!setup?.inRoom}>
           <div className="section-title">部屋</div>
           <div className="room-head"><code className="room-id">{c.room}</code><CopyLink room={c.room} /></div>
-          <People id="lobby-people" members={view.members} floor={view.floor} me={view.me} />
+          <People id="lobby-people" members={view.members} floor={view.floor} me={view.me} mutes={view.mutes} />
           <div className="empty-note">リンクを送った人は、同じ会話に入れます。</div>
         </div>
 

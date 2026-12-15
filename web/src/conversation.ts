@@ -6,7 +6,7 @@ import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
 import { Pipeline } from "./engines/pipeline";
-import type { ActivityEvent, Speakers } from "./protocol";
+import type { ActivityEvent, Present, Speakers } from "./protocol";
 import { RoomScene } from "./room/scene";
 import { Store } from "./store";
 
@@ -82,6 +82,8 @@ export interface View {
   doings: Doing[];
   busy: string;
   members: string[];
+  /** Whose microphones are muted, as the room says (this page's own: `muted`). */
+  mutes: string[];
   floor: string | null;
   me: string | null;
   mics: { id: string; label: string }[];
@@ -102,7 +104,7 @@ export class Conversation {
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], busy: "", members: [], floor: null, me: null, mics: [], held: false,
+    turns: [], past: false, doings: [], busy: "", members: [], mutes: [], floor: null, me: null, mics: [], held: false,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "", voices: localStorage.voices !== "0",
@@ -189,7 +191,7 @@ export class Conversation {
         params.set("room", this.room);
         history.replaceState(null, "", `${location.pathname}?${params}`);
       }
-      this.members(present?.members ?? [], present?.floor ?? null);
+      this.members(present ?? { members: [], floor: null });
       // Looked at again after a while: who is in the room, and whether it is a meeting, may have changed meanwhile.
       const again = () => void (!document.hidden && !this.view.inCall && this.look());
       document.addEventListener("visibilitychange", again);
@@ -202,7 +204,7 @@ export class Conversation {
     try {
       const { room: present } = await this.ask();
       if (this.view.inCall) return;
-      this.members(present?.members ?? [], present?.floor ?? null);
+      this.members(present ?? { members: [], floor: null });
       this.store.set({ held: present?.gate != null });
       if (present?.gate != null) this.gateNow(present.gate);
       else if (this.view.setup?.gate && localStorage.gate != null) this.gateNow(localStorage.gate === "1"); // nobody's now: one's own choice again
@@ -277,7 +279,7 @@ export class Conversation {
     if (this.engine || !setup) return;
     this.store.set({
       notice: "", timing: "", turns: [], past: false, doings: [], busy: "", inCall: true, muted: false,
-      ...(setup.inRoom ? { members: [], floor: null, me: null } : {}),
+      ...(setup.inRoom ? { members: [], mutes: [], floor: null, me: null } : {}),
     });
     this.scene.start();
     const engine = (this.engine = setup.duplex ? new Live(this, setup) : new Pipeline(this));
@@ -290,7 +292,8 @@ export class Conversation {
     });
   }
 
-  /** The microphone is heard by nobody, the model included, until it is unmuted: nothing of it leaves the page. */
+  /** The microphone is heard by nobody, the model included, until it is unmuted: nothing of it leaves the page,
+   *  and a room is told so (it waits for nothing from this page meanwhile, and shows the others). */
   mute(on: boolean): void {
     this.store.set({ muted: on });
     this.engine?.setMuted(on);
@@ -348,8 +351,8 @@ export class Conversation {
   }
 
   /** Who is in the room; `me`: what the room calls this page. */
-  members(members: string[], floor: string | null, me: string | null = null): void {
-    this.store.set({ members, floor, me });
+  members({ members, floor, muted }: Present, me: string | null = null): void {
+    this.store.set({ members, floor, me, mutes: muted ?? [] });
   }
 
   // What goes on behind the voice (a question to opus, a search, a summary, a new connection), as the server tells it:

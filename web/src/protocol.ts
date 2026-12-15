@@ -19,6 +19,8 @@ export interface Speakers {
 export interface Present {
   members: string[];
   floor: string | null;
+  /** Whose microphones are muted. */
+  muted?: string[];
   /** Whether the conversation going on in the room is a meeting; absent where none is, or it cannot be one. */
   gate?: boolean;
 }

@@ -51,6 +51,7 @@ class Participant:
         self.tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (its ears' time, a frame of its microphone)
         self.lately: deque[bytes] = deque(maxlen=15)  # its microphone's last 0.3 s
         self.quiet = 0.0  # seconds since its voice was last loud
+        self.muted = False  # it sends no microphone for now, and says so: nothing is waited for from it
         # The others' voices: whether this page hears them (then every frame it is sent says first whose it is: 0, the
         # model's), and the number its own is known to the others by (0: not passed on).
         self.voices, self.number = False, 0
@@ -193,12 +194,13 @@ ROOMS: dict[str, Room] = {}
 
 
 def room_now(key: str) -> dict:
-    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None}``, and
+    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None, "muted": [names]}``, and
     ``"gate"``, whether it is a meeting, where a conversation is going on that says so."""
     room = ROOMS.get(key)
     if room is None or room.task is None or room.task.done():
-        return {"members": [], "floor": None}
-    return {"members": [p.name for p in room.members], "floor": room.floor, **({} if room.gate is None else {"gate": room.gate})}
+        return {"members": [], "floor": None, "muted": []}
+    present = {"members": [p.name for p in room.members], "floor": room.floor, "muted": [p.name for p in room.members if p.muted]}
+    return {**present, **({} if room.gate is None else {"gate": room.gate})}
 
 
 def room_key(asked: str | None) -> str:
