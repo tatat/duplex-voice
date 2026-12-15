@@ -13,6 +13,7 @@ from typing import Any
 from aiohttp import web
 
 from ..recognizers import TranscribeSession
+from .opus import Unpacker
 
 TAPE = 15.0  # seconds of the microphone kept, to be played to the model from where an utterance that names it began
 # What may wait to be written to one page, in bytes: some three minutes of the voice. An answer read out arrives in
@@ -22,8 +23,7 @@ WAITING = 8 * 1024 * 1024
 # as they are said or not at all: to a page that is behind by more than this, what is said meanwhile is not sent.
 BEHIND = 25
 BEFORE = 4  # frames of a microphone from just before its voice was loud, passed on with it: a first sound is not cut off
-SAMPLES, OPUS = 0, 1  # how a frame of somebody's voice is sent: 16-bit samples as they came, or the Opus packet its page made of them
-PACKET = 1275  # bytes: no Opus packet of one frame is longer
+SAMPLES, OPUS = 0, 1  # how a frame of somebody's voice is sent: as 16-bit samples, or as the Opus packet its page made of it
 
 
 class Heard(bytes):
@@ -58,12 +58,13 @@ class Participant:
         # The others' voices: whether this page hears them (then every frame it is sent says first whose it is: 0, the
         # model's), and the number its own is known to the others by (0: not passed on).
         self.voices, self.number = False, 0
-        # Opus: whether this page takes the others' voices so (it can decode them), and whether it sends its own so
-        # too, beside the samples the model and its ears are given (then what it sends says first which it is).
-        self.opus = self.packs = self.tagged = False  # (tagged: what it sends says which; packs: packets are among it still)
+        # Opus: whether this page takes the others' voices so (it can unpack them), and whether it sends its own
+        # microphone so (then it is unpacked here, for the model and its ears: ``unpacker``, once there is a packet).
+        self.opus = self.packs = False
+        self.unpacker: Unpacker | None = None
         self.behind = 0  # how many frames of the others' voices are waiting to be written to it
         self.before: deque[bytes] = deque(maxlen=BEFORE)  # its microphone just now, while it is not being passed on
-        self.packed: deque[bytes] = deque(maxlen=BEFORE)  # and the same as its page packed it
+        self.packed: deque[bytes] = deque(maxlen=BEFORE)  # and the same as its page packed it, where it did
         # How much of its microphone (in bytes) since its voice was last loud, for those who hear it (``quiet`` is the model's).
         self.still: float = float("inf")
 

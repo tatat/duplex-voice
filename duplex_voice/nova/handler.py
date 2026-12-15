@@ -50,9 +50,9 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
 
     me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}", cut)
     # The others' voices: asked for (true), or asked for as Opus where their pages make it ("opus"); and whether this
-    # page sends its own as Opus too.
+    # page's own microphone comes as Opus packets, and not as samples.
     me.voices, me.opus = asked.get("voices") in (True, "opus"), asked.get("voices") == "opus"
-    me.packs = me.tagged = asked.get("opus") is True
+    me.packs = asked.get("opus") is True
     if request.app["args"].runtime:
         print(f"room {key}: {f'signed in as {me.name}' if signed else 'no token'}", flush=True)
     room.inbox.put_nowait((me, "join"))

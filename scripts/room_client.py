@@ -17,8 +17,8 @@ SCRIPT is a JSON list of steps, each one of:
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
 with its name, and at the end how many seconds of voice each was sent. With --voices the pages ask for each
-other's voices too, and how much of whose each got is said as well; with --opus they take them as Opus
-packets from the pages that make them (a browser's: these pages send samples only), and count them without unpacking.
+other's voices too, and how much of whose each got is said as well; with --opus they do as a browser that
+can: their own microphones go as Opus packets, and the others' voices are taken so (counted, not unpacked).
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import numpy as np
 from yarl import URL
 
 from duplex_voice import remote
+from duplex_voice.nova.opus import Packer
 
 RATE, FRAME = 24_000, 480  # 20 ms frames, as the page's worklet sends them
 VOICES = [8, 2, 13, 14]  # VOICEVOX speakers for the pages: not the room's own voice
@@ -45,6 +46,7 @@ class Page:
         self.name, self.voice = name, voice
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
         self.muted = False
+        self.packer: Packer | None = None  # with --opus: its microphone goes packed
         self.voice_bytes = 0
         self.others: dict[int, list[float]] = {}  # whose voice (the number the room knows it by) -> [seconds, bytes, packets] of it
         self.last_other: dict[int, float] = {}  # and when it last came
@@ -71,7 +73,9 @@ async def main() -> None:
     parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
     parser.add_argument("--gate", action="store_true", help="begin as a meeting")
     parser.add_argument("--voices", action="store_true", help="the pages hear each other's voices, as well as the model's")
-    parser.add_argument("--opus", action="store_true", help="--voices, taken as Opus packets where the speaker's page makes them")
+    parser.add_argument(
+        "--opus", action="store_true", help="--voices, and Opus as a browser does it: the pages' microphones go packed, and the others' voices are taken so"
+    )
     parser.add_argument("--runtime", metavar="ARN", help="the app on AgentCore Runtime (AWS_IAM), instead of --url")
     parser.add_argument("--aws-profile")
     parser.add_argument("--aws-region", default="ap-northeast-1")
@@ -157,7 +161,8 @@ async def main() -> None:
                 if len(frame) < FRAME:
                     frame = np.concatenate([frame, np.zeros(FRAME - len(frame), dtype=np.int16)])
                 if not page.muted:
-                    await page.ws.send_bytes(frame.tobytes())
+                    for sound in page.packer.pack(frame.tobytes()) if page.packer else [frame.tobytes()]:
+                        await page.ws.send_bytes(sound)
                 tick += FRAME / RATE
                 await asyncio.sleep(max(0.0, tick - time.monotonic()))
 
@@ -168,6 +173,8 @@ async def main() -> None:
                 start = {"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate}
                 if args.voices:
                     start["voices"] = "opus" if args.opus else True
+                if args.opus:
+                    start["opus"], page.packer = True, Packer()
                 await page.ws.send_json(start)
                 page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
                 await asyncio.wait_for(page.started.wait(), 120)  # a Runtime may have to start first

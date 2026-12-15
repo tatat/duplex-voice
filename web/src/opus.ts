@@ -1,10 +1,11 @@
-// A voice packed for the way to the others in a room, and unpacked where it is heard: Opus, by the browser's own
-// codecs (WebCodecs). A frame of the microphone (20 ms, 960 bytes as samples) is some 60 bytes so. Where a browser
-// has no such codec, or not this one, there is none: the room then passes the samples on as they are.
+// A microphone packed for the way to a room, and the others' voices unpacked where they are heard: Opus, by the
+// browser's own codecs (WebCodecs). A frame of the microphone (20 ms, 960 bytes as samples) is some 120 bytes so.
+// The room unpacks it for the model and its ears, and passes the packet on to the others as it is. Where a browser
+// has no such codec, or not this one, there is none: the samples are sent, and passed on, as they are.
 
 const RATE = 24000;
 const PACKING: AudioEncoderConfig = {
-  codec: "opus", sampleRate: RATE, numberOfChannels: 1, bitrate: 24000, opus: { frameDuration: 20000, format: "opus" },
+  codec: "opus", sampleRate: RATE, numberOfChannels: 1, bitrate: 48000, opus: { frameDuration: 20000, format: "opus" },
 };
 const UNPACKING: AudioDecoderConfig = { codec: "opus", sampleRate: RATE, numberOfChannels: 1 };
 
@@ -22,8 +23,8 @@ export interface Packer {
   close(): void;
 }
 
-/** What packs this page's voice, or null where the browser cannot. `failed`: it could at first, and cannot any more. */
-export async function openPacker(packed: (packet: Uint8Array) => void, failed: () => void): Promise<Packer | null> {
+/** What packs this page's microphone, or null where the browser cannot. `failed`: it could at first, and cannot any more. */
+export async function openPacker(packed: (packet: Uint8Array<ArrayBuffer>) => void, failed: () => void): Promise<Packer | null> {
   if (typeof AudioEncoder === "undefined" || !(await can(() => AudioEncoder.isConfigSupported(PACKING)))) return null;
   let at = 0;
   const encoder = new AudioEncoder({

@@ -118,7 +118,7 @@ export interface LiveStart {
    *  model's), and one of somebody's, next, how it is sent (0: 16-bit samples, 1: an Opus packet). "opus": packets
    *  are taken, from those whose pages make them. */
   voices?: boolean | "opus";
-  /** In a room: this page sends each frame of its microphone as an Opus packet too, for the others; every frame it
-   *  sends then says first which it is (0: the samples, 1: the packet made of them). */
+  /** In a room: this page sends its microphone as Opus packets, one for each frame, and not as samples (until it
+   *  says it cannot any more: `session.packs`, `on: false`). */
   opus?: boolean;
 }

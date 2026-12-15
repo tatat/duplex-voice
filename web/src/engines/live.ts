@@ -314,8 +314,9 @@ export class Live implements Engine {
     // phrase at once, and says when what is waiting should be thrown away.
     c.scene.follow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike
     // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
-    // They go packed (Opus) where the browser can: this page's to the others, whether or not it hears them, and
-    // theirs to this one. (Found out before the socket is there: once it is, nothing is waited for until it is listened to.)
+    // Sound goes packed (Opus) where the browser can: this page's microphone to the room, which unpacks it for the
+    // model and passes it on as it is; and the others' voices to this page. (Found out before the socket is there:
+    // once it is, nothing is waited for until it is listened to.)
     const inRoom = !steady && this.setup.inRoom;
     const voices = inRoom && settings.voices;
     const codecs: { close(): void }[] = (session.codecs = []);
@@ -323,21 +324,16 @@ export class Live implements Engine {
     if (inRoom) {
       packer = await openPacker(
         (packet) => {
-          if (!started || socket.readyState !== 1 || c.view.muted || !packer) return;
-          const tagged = new Uint8Array(1 + packet.length);
-          tagged[0] = 1;
-          tagged.set(packet, 1);
-          socket.send(tagged);
+          if (started && socket.readyState === 1 && !c.view.muted && packer) socket.send(packet);
         },
         () => {
-          packer = null; // the samples go on, said to be samples as they have been from the beginning
+          packer = null; // samples from here on, and the room is told so before the first of them
           if (socket.readyState === 1) socket.send(JSON.stringify({ type: "session.packs", on: false }));
         },
       );
       if (gone()) return void packer?.close();
       if (packer) codecs.push(packer);
     }
-    const tagged = packer !== null; // for as long as the socket is there, whatever becomes of the packer
     const unpacks = voices && (await canUnpack());
     if (gone()) return;
     const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
@@ -370,7 +366,8 @@ export class Live implements Engine {
       // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
-      voices: voices ? (unpacks ? "opus" : true) : undefined, opus: tagged || undefined,
+      voices: voices ? (unpacks ? "opus" : true) : undefined,
+      opus: packer !== null || undefined, // (as it is now: one that failed before this is said never packed)
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
       if (typeof data === "string") {
@@ -427,11 +424,8 @@ export class Live implements Engine {
       // Muted, the room is sent nothing (it has been told, and waits for nothing); GPT-Live's server is sent the
       // silence a muted microphone gives, which is what it keeps time by.
       if (!started || socket.readyState !== 1 || (c.view.muted && !steady)) return;
-      if (!tagged) return socket.send(pcm);
-      const samples = new Uint8Array(1 + pcm.byteLength); // (begun with a 0: the samples)
-      samples.set(new Uint8Array(pcm), 1);
-      socket.send(samples);
-      packer?.pack(pcm);
+      if (packer) packer.pack(pcm);
+      else socket.send(pcm);
     });
   }
 

@@ -4,11 +4,13 @@ import asyncio
 import json
 from typing import Any, cast
 
+import numpy as np
 import pytest
 
 from duplex_voice import expert, server
 from duplex_voice.nova import session as session_module
 from duplex_voice.nova import wire
+from duplex_voice.nova.opus import Packer
 from duplex_voice.nova.rooms import Participant, Room
 from duplex_voice.nova.session import FRAME, Session
 
@@ -542,39 +544,41 @@ def test_a_muted_microphone_lets_go_of_the_model_is_waited_for_by_nothing_and_is
     asyncio.run(run())
 
 
-def test_a_packed_voice_is_passed_on_while_its_samples_are_and_kept_from_just_before(opened):
+def test_a_packed_microphone_is_unpacked_to_be_heard_and_passed_on_packed_to_those_who_take_it_so(opened):
     async def run():
-        room, (to_a, to_b) = Room("r"), (Socket(), Socket())
-        a, b = (Participant(cast(Any, socket), name) for socket, name in ((to_a, "A"), (to_b, "B")))
-        a.packs = a.tagged = b.voices = b.opus = True
-        for one in (a, b):
-            room.number(one)
-            room.members.append(one)
-        session = Session(room, {}, server.arguments(["--sonic"]), None)
-
-        async def said(n: int, loud: bool) -> None:  # as A's page sends a frame: its samples, then its packet
-            session.pass_on(a, bytes(960), loud)
-            session.packet(a, b"packet %d" % n)
+        session, _ = await begun()
+        a, (to_b, to_c) = session.room.members[0], (Socket(), Socket())
+        b, c = Participant(cast(Any, to_b), "B"), Participant(cast(Any, to_c), "C")
+        a.packs = b.voices = b.opus = c.voices = True  # A's page sends packets; B takes them, C takes samples
+        session.room.number(a)
+        for one in (b, c):
+            await session.admit(one)
+        packer = Packer()
+        tone = (9000 * np.sin(2 * np.pi * 440 * np.arange(50 * 480) / 24000)).astype("<i2").tobytes()
+        frames = [bytes(960)] * 10 + [tone[at : at + 960] for at in range(0, len(tone), 960)] + [bytes(960)] * 40
+        packets = [packet for frame in frames for packet in packer.pack(frame)]
+        sent = len(opened[-1].sent)
+        for packet in packets:
+            await session.unpack(a, packet)
             await asyncio.sleep(0)
-
-        for n in range(10):
-            await said(n, loud=False)
-        await said(10, loud=True)
-        for n in range(11, 50):
-            await said(n, loud=False)
         async with asyncio.timeout(2):
-            while b.outbox or b.waiting:
+            while any(one.outbox or one.waiting for one in (b, c)):
                 await asyncio.sleep(0)
-        # The four before it was loud, the loud one, 0.6 s after: packets only, B's page taking them.
-        assert to_b.got == [b"\x01\x01packet %d" % n for n in range(6, 41)]
-        to_b.got.clear()
-        session.unpacked(a)  # A's encoder failed: its samples from here on, and what it still sends as packets is let go
-        await said(50, loud=True)
-        async with asyncio.timeout(2):
-            while b.outbox or b.waiting:
-                await asyncio.sleep(0)
-        assert [data[:2] for data in to_b.got] == [b"\x01\0"] * 5  # the four kept, and this one
-        session.packet(a, b"x" * 2000)  # (and nothing is made of what no packet can be)
-        assert not a.packed
+        assert len(opened[-1].sent) - sent >= 50  # the model heard it: A has the microphone from when it was loud
+        got_b = [m for m in to_b.got if isinstance(m, bytes)]
+        got_c = [m for m in to_c.got if isinstance(m, bytes)]
+        # From just before the tone to 0.6 s after it, the same frames to both: to B as A's page packed them, to C as samples.
+        assert 80 <= len(got_b) <= 90 and len(got_c) == len(got_b)
+        assert {m[:2] for m in got_b} == {b"\x01\x01"} and {m[:2] for m in got_c} == {b"\x01\0"}
+        assert all(m[2:] in packets for m in got_b) and all(len(m) == 2 + 960 for m in got_c)
+        loudest = max(int(np.abs(np.frombuffer(m[2:], dtype="<i2")).max()) for m in got_c)
+        assert 8000 < loudest < 10000  # what was said, as it was said
+        before = len(got_b)
+        await session.unpack(a, b"\xff" * 2000)  # no packet: nothing is made of it
+        session.unpacked(a)  # A's encoder failed: samples from here on, to everyone who hears it
+        await session.hear(a, tone[:960])
+        await asyncio.sleep(0.01)
+        assert len([m for m in to_b.got if isinstance(m, bytes)]) > before and to_b.got[-1][:2] == b"\x01\0"
+        await settled(session)
 
     asyncio.run(run())
