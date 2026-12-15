@@ -176,7 +176,9 @@ class Room:
                 one.send(Heard(bytes([speaker.number]) + frame))
 
     def number(self, one: Participant) -> None:
-        """``one`` is given a number its voice is known by, that nobody in the room has (0 when 255 have one: nobody hears it)."""
+        """``one`` is given a number its voice is known by, that nobody in the room has.
+
+        0 when 255 have one: nobody hears it, until somebody goes and it is given theirs (``Session.leave``)."""
         taken = {other.number for other in self.members if other is not one}
         one.number = next((n for n in range(1, 256) if n not in taken), 0)
 

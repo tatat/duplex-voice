@@ -419,13 +419,25 @@ class Session:
             self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
         else:
             self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
+        if not p.number:
+            self.unheard(p, "部屋がいっぱいで、あなたの声はほかの人に届かない（誰かが出ると届く）")
         self.post(self.roster())
+
+    def unheard(self, p: Participant, text: str) -> None:
+        """Told to ``p`` alone, about its own voice and the others."""
+        telling = asyncio.ensure_future(self.room.send_json({"type": "activity", "text": text, "key": "", "done": False}, to=[p]))
+        telling.add_done_callback(lambda task: task.cancelled() or task.exception())
 
     async def leave(self, p: Participant) -> None:
         """A page has gone: its turns are closed, and the floor is let go if it had it."""
         if p not in self.members:
             return
         self.members.remove(p)
+        for one in self.members:  # its number is free: whoever came into a full room and got none has it, and is heard
+            if not one.number:
+                self.room.number(one)
+                if one.number:
+                    self.unheard(one, "あなたの声がほかの人に届くようになった")
         self.log.close_open(of=p.id)
         if self.floor["p"] is p:
             self.give(None)

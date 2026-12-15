@@ -442,3 +442,23 @@ def test_a_frame_that_is_no_samples_is_neither_heard_nor_passed_on(opened):
         assert not a.before and not a.lately and a.still == float("inf")
 
     asyncio.run(run())
+
+
+def test_one_who_comes_into_a_full_room_is_told_so_and_is_heard_once_somebody_goes(opened):
+    async def run():
+        session = Session(Room("r"), {}, server.arguments(["--sonic"]), None)
+        sockets = [Socket() for _ in range(257)]
+        pages = [Participant(cast(Any, socket), f"P{n}") for n, socket in enumerate(sockets)]
+        for page in pages:
+            await session.admit(page)
+        assert [page.number for page in pages[:255]] == list(range(1, 256)) and pages[255].number == pages[256].number == 0
+        await session.leave(pages[9])
+        assert (pages[255].number, pages[256].number) == (10, 0)  # in the order they came
+        for page in pages[255:]:
+            async with asyncio.timeout(2):
+                while page.outbox or page.waiting:
+                    await asyncio.sleep(0)
+        told = [[event["text"] for event in socket.got if event.get("type") == "activity" and "あなたの声" in event["text"]] for socket in sockets[255:]]
+        assert [len(texts) for texts in told] == [2, 1] and "届くようになった" in told[0][1]
+
+    asyncio.run(run())
