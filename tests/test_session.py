@@ -397,15 +397,48 @@ def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_q
             room.number(one)
             room.members.append(one)
         session = Session(room, {}, server.arguments(["--sonic"]), None)
+
+        async def written() -> None:
+            async with asyncio.timeout(2):
+                while b.outbox or b.waiting:
+                    await asyncio.sleep(0)
+
         quiet = [bytes([n]) * 960 for n in range(1, 60)]  # each its own, to be told apart: 20 ms
         for frame in [*quiet[:10], b"loud" * 240, *quiet[10:50]]:  # 0.2 s of quiet, a sound, 0.8 s of quiet
             session.pass_on(a, frame, loud=frame.startswith(b"loud"))
             await asyncio.sleep(0)  # as they come, B's page is written them
-        await a.written(0.05)
-        await b.written(0.05)
+        await written()
         said = [bytes(data[1:]) for data in to_b.got]
         # The four frames before it, the loud one, and 0.6 s after (30 frames); all A's.
         assert said == [*quiet[6:10], b"loud" * 240, *quiet[10:40]] and {data[0] for data in to_b.got} == {a.number}
         assert to_a.got == []
+        # Loud again just after it stopped being passed on: only what was not, before it (the last 0.2 s of quiet).
+        to_b.got.clear()
+        session.pass_on(a, b"LOUD" * 240, loud=True)
+        await written()
+        assert [bytes(data[1:]) for data in to_b.got] == [*quiet[46:50], b"LOUD" * 240]
+        to_b.got.clear()
+        session.pass_on(a, quiet[50], loud=False)
+        for frame in quiet[51:53]:  # (30 frames of quiet, to where it stops; and one more)
+            for _ in range(15):
+                session.pass_on(a, frame, loud=False)
+                await asyncio.sleep(0)
+        await written()
+        to_b.got.clear()
+        session.pass_on(a, b"LOUD" * 240, loud=True)
+        await written()
+        assert [bytes(data[1:]) for data in to_b.got] == [quiet[52], b"LOUD" * 240]  # the one frame that was not
+
+    asyncio.run(run())
+
+
+def test_a_frame_that_is_no_samples_is_neither_heard_nor_passed_on(opened):
+    async def run():
+        session, _ = await begun()
+        a = session.room.members[0]
+        session.members.append(a)
+        for data in (b"", bytes(959)):
+            await session.hear(a, data)
+        assert not a.before and not a.lately and a.still == float("inf")
 
     asyncio.run(run())

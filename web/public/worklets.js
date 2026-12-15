@@ -96,10 +96,12 @@ class Player extends AudioWorkletProcessor {
 class Voices extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.from = new Map(); // whose (a number) -> {queue: [samples], at, waiting, playing}
+    this.from = new Map(); // whose (a number) -> {queue: [samples], at, waiting, playing, stale}
     this.port.onmessage = ({ data }) => {
+      if (!data.samples.length) return;
       let one = this.from.get(data.from);
-      if (!one) this.from.set(data.from, (one = { queue: [], at: 0, waiting: 0, playing: false }));
+      if (!one) this.from.set(data.from, (one = { queue: [], at: 0, waiting: 0, playing: false, stale: 0 }));
+      one.stale = 0;
       one.queue.push(data.samples);
       one.waiting += data.samples.length;
       if (one.waiting > LATE) {
@@ -115,6 +117,12 @@ class Voices extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const out = outputs[0][0];
     for (const one of this.from.values()) {
+      // Too little to begin with, and no more of it coming: the end of something, which would otherwise be heard at
+      // the beginning of whatever is said next under that number (by then, maybe somebody else's).
+      if (!one.playing && one.waiting && (one.stale += out.length) > LATE) {
+        one.queue = [];
+        one.at = one.waiting = 0;
+      }
       for (let i = 0; one.playing && i < out.length; i++) {
         const head = one.queue[0];
         if (!head) {

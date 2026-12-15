@@ -75,6 +75,25 @@ test("somebody's voice is begun once 80 ms of it is there, and waited for again 
   expect(heard(play(480), 0.5)).toBe(0); // as at its beginning
 });
 
+test("the end of something, too little to begin with, is not heard at the beginning of what is said next", () => {
+  const { tell, play } = made("voices");
+  for (let i = 0; i < 3; i++) tell(voice(1, 480, 0.1)); // 60 ms, and no more
+  play(12000); // half a second
+  for (let i = 0; i < 4; i++) tell(voice(1, 480, 0.9));
+  const out = play(4800);
+  expect(heard(out, 0.1)).toBe(0);
+  expect(heard(out, 0.9)).toBe(1920);
+});
+
+test("nothing is made of a frame with no samples in it", () => {
+  const { tell, play } = made("voices");
+  for (let i = 0; i < 50; i++) tell(voice(1, 0, 0));
+  tell(voice(1, 1920, 0.5));
+  const out = play(2400);
+  expect(heard(out, 0.5)).toBe(1920);
+  expect(out.some(Number.isNaN)).toBe(false);
+});
+
 test("two voices at once are both heard", () => {
   const { tell, play } = made("voices");
   tell(voice(1, 1920, 0.25));

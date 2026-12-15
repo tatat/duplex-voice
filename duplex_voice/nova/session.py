@@ -749,12 +749,14 @@ class Session:
             if p.still > TRAIL * 48000:
                 for frame in p.before:  # none of these was passed on
                     self.room.pass_on(p, frame)
+                p.before.clear()
             p.still = 0
         else:
             p.still += len(data)
         if p.still <= TRAIL * 48000:
             self.room.pass_on(p, data)
-        p.before.append(data)
+        else:
+            p.before.append(data)  # kept for when its voice is next loud: what was passed on is not passed on again
 
     async def hear(self, p: Participant, data: bytes) -> None:
         """A frame of ``p``'s microphone: its ears hear all of it; the model, only whoever has the floor.
@@ -763,6 +765,8 @@ class Session:
         Otherwise, alone in the room, one has it all the time; with several, whoever speaks up when nobody has it,
         until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page.
         """
+        if not data or len(data) % 2:
+            return  # not 16-bit samples: nothing a page's microphone sends, and nothing to hear or to pass on
         self.mark("a microphone's first frame")
         if self.room.inbox.qsize() > 50:
             self.mark("more than a second of the microphones waiting")

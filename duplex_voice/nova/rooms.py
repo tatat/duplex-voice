@@ -55,7 +55,7 @@ class Participant:
         # model's), and the number its own is known to the others by (0: not passed on).
         self.voices, self.number = False, 0
         self.behind = 0  # how much of the others' voices is waiting to be written to it
-        self.before: deque[bytes] = deque(maxlen=BEFORE)  # its microphone, just now
+        self.before: deque[bytes] = deque(maxlen=BEFORE)  # its microphone just now, while it is not being passed on
         # How much of its microphone (in bytes) since its voice was last loud, for those who hear it (``quiet`` is the model's).
         self.still: float = float("inf")
 
