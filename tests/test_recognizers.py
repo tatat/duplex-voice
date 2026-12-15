@@ -153,6 +153,32 @@ def test_a_stream_that_ends_by_itself_is_followed_by_another_only_when_there_is_
     asyncio.run(scene())
 
 
+def test_paused_the_stream_is_ended_with_what_it_was_given_and_nobody_is_told_until_there_is_audio_again(service):
+    async def scene() -> None:
+        ears, results, told = listening()
+        ears.feed(FRAME)
+        await until(lambda: service.streams and service.streams[0].taken == 1)
+        service.streams[0].say(0.0, 0.05, "こんにち", True)
+        await until(lambda: len(results) == 1)
+        ears.feed(FRAME)
+        ears.pause()  # a microphone muted: what there is, and then no more
+        await until(lambda: service.streams[0].ended)
+        assert service.streams[0].taken == 2
+        await until(lambda: len(results) == 2)
+        assert results[1] == (0.0, 0.05, "こんにち", False)  # what it had half made out stands
+        await asyncio.sleep(0.1)
+        assert told == [] and service.asked == 1  # not lost, and none begun for nothing
+        ears.pause()  # again, with no stream open: nothing to end, and none is opened to be ended
+        await asyncio.sleep(0.05)
+        assert service.asked == 1
+        ears.feed(FRAME)  # unmuted
+        await until(lambda: len(service.streams) == 2 and service.streams[1].taken == 1)
+        assert told == []
+        await ears.close()
+
+    asyncio.run(scene())
+
+
 def test_with_no_stream_only_the_last_of_the_audio_is_kept_and_it_is_said_once(service):
     async def scene() -> None:
         service.down = True

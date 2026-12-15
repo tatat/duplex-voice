@@ -1,6 +1,6 @@
 """Several pages in one Nova Sonic room, saying what they are told to, and what each of them got back.
 
-    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] SCRIPT
+    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] [--voices | --opus] SCRIPT
     python scripts/room_client.py --runtime ARN --aws-profile PROFILE SCRIPT      # the app on AgentCore Runtime
 
 With --runtime the pages go straight to the Runtime that takes SigV4 (``terraform output -raw runtime_arn``),
@@ -12,10 +12,13 @@ SCRIPT is a JSON list of steps, each one of:
     {"say": "名前", "text": "…"}             it says this (VOICEVOX makes the voice), and the step is over when it has
     {"quiet": 3.5}                           seconds in which nobody says anything
     {"wait": 20}                             until the voice has been quiet for 2 s (or this many seconds have gone)
+    {"mute": "名前"} / {"unmute": "名前"}    the page mutes its microphone (tells the room, and sends none), or sends it again
     {"leave": "名前"}                        the page says goodbye
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
-with its name, and at the end how many seconds of voice each was sent.
+with its name, and at the end how many seconds of voice each was sent. With --voices the pages ask for each
+other's voices too, and how much of whose each got is said as well; with --opus they do as a browser that
+can: their own microphones go as Opus packets, and the others' voices are taken so (counted, not unpacked).
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import numpy as np
 from yarl import URL
 
 from duplex_voice import remote
+from duplex_voice.nova.opus import Packer
 
 RATE, FRAME = 24_000, 480  # 20 ms frames, as the page's worklet sends them
 VOICES = [8, 2, 13, 14]  # VOICEVOX speakers for the pages: not the room's own voice
@@ -41,7 +45,11 @@ class Page:
     def __init__(self, name: str, voice: int) -> None:
         self.name, self.voice = name, voice
         self.speech = np.zeros(0, dtype=np.int16)  # what is still to be said
+        self.muted = False
+        self.packer: Packer | None = None  # with --opus: its microphone goes packed
         self.voice_bytes = 0
+        self.others: dict[int, list[float]] = {}  # whose voice (the number the room knows it by) -> [seconds, bytes, packets] of it
+        self.last_other: dict[int, float] = {}  # and when it last came
         self.last_voice = 0.0
         self.ws: Any = None  # its socket, once it has come in
         self.tasks: list[asyncio.Task] = []
@@ -64,16 +72,28 @@ async def main() -> None:
     parser.add_argument("--engine", default="http://127.0.0.1:50021")
     parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
     parser.add_argument("--gate", action="store_true", help="begin as a meeting")
+    parser.add_argument("--voices", action="store_true", help="the pages hear each other's voices, as well as the model's")
+    parser.add_argument(
+        "--opus", action="store_true", help="--voices, and Opus as a browser does it: the pages' microphones go packed, and the others' voices are taken so"
+    )
     parser.add_argument("--runtime", metavar="ARN", help="the app on AgentCore Runtime (AWS_IAM), instead of --url")
     parser.add_argument("--aws-profile")
     parser.add_argument("--aws-region", default="ap-northeast-1")
     args = parser.parse_args()
+    args.voices = args.voices or args.opus
     steps = json.loads(Path(args.script).read_text(encoding="utf-8"))  # noqa: ASYNC240 - before anything is going on
     began = time.monotonic()
     pages: dict[str, Page] = {}
 
     def log(name: str, text: str) -> None:
         print(f"{time.monotonic() - began:7.2f}  {name:>6}  {text}", flush=True)
+
+    def got(page: Page) -> str:
+        others = "".join(
+            f", {seconds:.1f} s of {whose}'s" + (f" ({packets} packets, {size * 8 / seconds / 1000:.0f} kbps)" if packets else "")
+            for whose, (seconds, size, packets) in sorted(page.others.items())
+        )
+        return f"got {page.voice_bytes / 48000:.1f} s of voice{others}"
 
     async def connect(http: aiohttp.ClientSession):
         if not args.runtime:
@@ -98,7 +118,18 @@ async def main() -> None:
         async def receive(page: Page) -> None:
             async for message in page.ws:
                 if message.type == aiohttp.WSMsgType.BINARY:
-                    page.voice_bytes += len(message.data)
+                    whose = message.data[0] if args.voices else 0  # then every frame says first whose it is: 0, the model's
+                    if whose:
+                        if time.monotonic() - page.last_other.get(whose, 0.0) > 1.0:
+                            log(page.name, f"hears {whose}")  # after a while of not hearing it
+                        page.last_other[whose] = time.monotonic()
+                        got = page.others.setdefault(whose, [0.0, 0, 0])
+                        packed = message.data[1] == 1  # then how it is sent: samples, or an Opus packet of 20 ms
+                        got[0] += 0.02 if packed else (len(message.data) - 2) / 48000
+                        got[1] += len(message.data) - 2
+                        got[2] += packed
+                        continue
+                    page.voice_bytes += len(message.data) - (1 if args.voices else 0)
                     page.last_voice = time.monotonic()
                     continue
                 event = json.loads(message.data)
@@ -113,7 +144,7 @@ async def main() -> None:
                 elif kind == "session.output_transcript.delta":
                     log(page.name, f"said            {event['delta']}")
                 elif kind == "room.members":
-                    log(page.name, f"members {event['members']}  floor {event['floor']}  many {event['many']}")
+                    log(page.name, f"members {event['members']}  floor {event['floor']}  muted {event.get('muted')}  many {event['many']}")
                 elif kind == "room.history":
                     log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
                 elif kind == "character.state":
@@ -129,7 +160,9 @@ async def main() -> None:
                 page.speech = page.speech[FRAME:]
                 if len(frame) < FRAME:
                     frame = np.concatenate([frame, np.zeros(FRAME - len(frame), dtype=np.int16)])
-                await page.ws.send_bytes(frame.tobytes())
+                if not page.muted:
+                    for sound in page.packer.pack(frame.tobytes()) if page.packer else [frame.tobytes()]:
+                        await page.ws.send_bytes(sound)
                 tick += FRAME / RATE
                 await asyncio.sleep(max(0.0, tick - time.monotonic()))
 
@@ -137,7 +170,12 @@ async def main() -> None:
             if "join" in step:
                 page = pages[step["join"]] = Page(step["join"], VOICES[len(pages) % len(VOICES)])
                 page.ws = await connect(http)
-                await page.ws.send_json({"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate})
+                start = {"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate}
+                if args.voices:
+                    start["voices"] = "opus" if args.opus else True
+                if args.opus:
+                    start["opus"], page.packer = True, Packer()
+                await page.ws.send_json(start)
                 page.tasks = [asyncio.ensure_future(receive(page)), asyncio.ensure_future(microphone(page))]
                 await asyncio.wait_for(page.started.wait(), 120)  # a Runtime may have to start first
             elif "say" in step:
@@ -158,6 +196,11 @@ async def main() -> None:
                     if last > waiting and time.monotonic() - last > 2.0:
                         break
                     await asyncio.sleep(0.2)
+            elif "mute" in step or "unmute" in step:
+                page = pages[step.get("mute") or step["unmute"]]
+                page.muted = "mute" in step
+                await page.ws.send_json({"type": "session.mute", "on": page.muted})
+                log(page.name, "mutes" if page.muted else "unmutes")
             elif "leave" in step:
                 page = pages.pop(step["leave"])
                 await page.ws.send_json({"type": "session.close"})
@@ -165,10 +208,10 @@ async def main() -> None:
                 await page.ws.close()
                 for task in page.tasks:
                     task.cancel()
-                log(page.name, f"left; got {page.voice_bytes / 48000:.1f} s of voice")
+                log(page.name, f"left; {got(page)}")
         await asyncio.sleep(1)
         for page in pages.values():
-            log(page.name, f"got {page.voice_bytes / 48000:.1f} s of voice")
+            log(page.name, got(page))
             await page.ws.send_json({"type": "session.close"})
         await asyncio.sleep(2)
         for page in pages.values():

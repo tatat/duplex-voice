@@ -79,6 +79,7 @@ class TranscribeSession:
         self._chunks = 0  # made so far
         self._offset = 0.0  # what the stream now open calls 0, in seconds of all the audio given
         self._closed = False
+        self._paused = False  # no more audio for now (pause): the stream open is ended, and none opened until there is some
         self._fed = 0.0  # seconds of audio given to the stream
         self._finals: list[tuple[float, str]] = []  # (end time, text)
         self._partial: tuple[float, float, str] | None = None  # (start, end, text)
@@ -87,7 +88,14 @@ class TranscribeSession:
         self._given = 0.0  # up to where the stream had been given when an utterance was last answered for
         self._task = asyncio.create_task(self._run())
 
+    def pause(self) -> None:
+        """No more audio comes for a while (a microphone muted): the stream is told so once it has taken what there is,
+        and ends with what it made of it. Nothing is lost by that, and nobody is told: the next audio opens another."""
+        self._paused = True
+        self._audio.set()
+
     def feed(self, pcm: np.ndarray) -> None:
+        self._paused = False
         g = int(np.gcd(self.RATE, self.sample_rate))
         self._pending = np.concatenate([self._pending, resample_poly(pcm, self.RATE // g, self.sample_rate // g)])
         self._fed += len(pcm) / self.sample_rate
@@ -137,6 +145,9 @@ class TranscribeSession:
             await self._audio.wait()
             if self._closed:
                 return
+            if self._paused and not self._outbox:
+                self._audio.clear()  # woken to be paused, with nothing to say: until there is audio again
+                continue
             began = time.monotonic()
 
             def opened() -> None:
@@ -154,6 +165,9 @@ class TranscribeSession:
                 why = f"{type(error).__name__}: {error}"
             if self._closed:
                 return
+            if self._paused:  # ended because it was told to: not lost
+                self._settle()
+                continue
             print(f"Amazon Transcribe: {why}", flush=True)
             self._settle()
             if not lost and self.on_lost:
@@ -219,7 +233,7 @@ class TranscribeSession:
         while True:
             await self._audio.wait()
             if not self._outbox:
-                if self._closed:
+                if self._closed or self._paused:
                     await stream.input_stream.end_stream()
                     return
                 self._audio.clear()

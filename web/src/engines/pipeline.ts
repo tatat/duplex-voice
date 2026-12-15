@@ -1,7 +1,7 @@
 // The first pipeline (conversation.py): the server recognizes what the microphone hears, has Claude answer, and
 // sends the answer back as a voice, a phrase at a time. The page plays it, and says what it has played.
 
-import { openMicrophone, openSound, type PlayerEvent, type Sound } from "../audio";
+import { mute, openMicrophone, openSound, type PlayerEvent, type Sound } from "../audio";
 import type { Conversation } from "../conversation";
 import type { PipelineMessage, PipelineState, Unit } from "../protocol";
 import type { Engine } from "./engine";
@@ -29,6 +29,7 @@ export class Pipeline implements Engine {
     const { c } = this;
     const microphone = (this.microphone = await openMicrophone(c.mic, c.micGone));
     if (this.dropped) return this.release();
+    mute(microphone, c.view.muted); // as chosen while it was being opened
     void c.listMics();
     const sound = (this.sound = await openSound(microphone));
     if (this.dropped) return this.release();
@@ -148,6 +149,10 @@ export class Pipeline implements Engine {
     this.microphone = this.sound = null;
     this.playing = false;
     this.units.clear();
+  }
+
+  setMuted(on: boolean): void {
+    mute(this.microphone, on);
   }
 
   stop(): void {

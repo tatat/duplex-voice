@@ -4,11 +4,13 @@ import asyncio
 import json
 from typing import Any, cast
 
+import numpy as np
 import pytest
 
 from duplex_voice import expert, server
 from duplex_voice.nova import session as session_module
 from duplex_voice.nova import wire
+from duplex_voice.nova.opus import Packer
 from duplex_voice.nova.rooms import Participant, Room
 from duplex_voice.nova.session import FRAME, Session
 
@@ -324,7 +326,11 @@ class Ears:
     def __init__(self, *_, **__):
         self.on_result = None
 
-    def feed(self, pcm) -> None: ...
+    def feed(self, pcm) -> None:
+        self.paused = False
+
+    def pause(self) -> None:
+        self.paused = True
 
     async def close(self) -> None: ...
 
@@ -347,6 +353,42 @@ def test_whoever_comes_in_is_told_whether_the_room_is_a_meeting(opened, monkeypa
         await asyncio.sleep(0.01)
         for socket in (first, late):
             assert {"type": "room.gate", "on": False} in socket.got
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_room_is_made_a_meeting_the_first_time_a_second_page_comes_in_and_not_again(opened, monkeypatch):
+    async def run():
+        monkeypatch.setattr(session_module, "TranscribeSession", Ears)
+        session, first = await begun("--sonic-transcribe", "--sonic-gate", "ずんだもん", "--sonic-gate-start", "off")
+        assert session.room.gate is False
+        second = Socket()
+        await session.admit(Participant(cast(Any, second), "B"))
+        await asyncio.gather(*session.working)
+        await asyncio.sleep(0.01)  # until the pages have been written what they were told
+        assert session.room.gate is True
+        for socket in (first, second):
+            assert {"type": "room.gate", "on": True} in socket.got
+        await session.regate(False)  # somebody switches it back: it stays as they left it, whoever comes in
+        await asyncio.sleep(0.01)
+        before = len(second.got)
+        await session.admit(Participant(cast(Any, Socket()), "C"))
+        await asyncio.gather(*session.working)
+        assert session.room.gate is False
+        await asyncio.sleep(0.01)
+        told = [m["text"] for m in second.got[before:] if isinstance(m, dict) and m.get("type") == "activity"]
+        assert told == ["C が入った（声と人物は、この部屋を始めた人の設定のまま）"]  # and not that the model is there, as the first page is told
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_room_that_cannot_be_a_meeting_stays_as_it_is_when_a_second_page_comes_in(opened):
+    async def run():
+        session, _ = await begun()  # no names to be called by
+        await session.admit(Participant(cast(Any, Socket()), "B"))
+        assert session.room.gate is None and not session.working
         await settled(session)
 
     asyncio.run(run())
@@ -383,6 +425,160 @@ def test_a_microphone_frame_to_a_stream_just_ended_ends_the_stream_and_not_the_r
         await session.hear(session.members[0], MIC)
         now = cast(Link, session.current)
         assert now is opened[-1] and "audioInput" in now.sent[-1] and not session.ended[0].done()
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_quiet_a_while(opened):
+    async def run():
+        room, (to_a, to_b) = Room("r"), (Socket(), Socket())
+        a, b = (Participant(cast(Any, socket), name) for socket, name in ((to_a, "A"), (to_b, "B")))
+        b.voices = True
+        for one in (a, b):
+            room.number(one)
+            room.members.append(one)
+        session = Session(room, {}, server.arguments(["--sonic"]), None)
+
+        async def written() -> None:
+            async with asyncio.timeout(2):
+                while b.outbox or b.waiting:
+                    await asyncio.sleep(0)
+
+        quiet = [bytes([n]) * 960 for n in range(1, 60)]  # each its own, to be told apart: 20 ms
+        for frame in [*quiet[:10], b"loud" * 240, *quiet[10:50]]:  # 0.2 s of quiet, a sound, 0.8 s of quiet
+            session.pass_on(a, frame, loud=frame.startswith(b"loud"))
+            await asyncio.sleep(0)  # as they come, B's page is written them
+        await written()
+        said = [bytes(data[2:]) for data in to_b.got]
+        # The four frames before it, the loud one, and 0.6 s after (30 frames); all A's.
+        assert said == [*quiet[6:10], b"loud" * 240, *quiet[10:40]] and {data[0] for data in to_b.got} == {a.number}
+        assert to_a.got == []
+        # Loud again just after it stopped being passed on: only what was not, before it (the last 0.2 s of quiet).
+        to_b.got.clear()
+        session.pass_on(a, b"LOUD" * 240, loud=True)
+        await written()
+        assert [bytes(data[2:]) for data in to_b.got] == [*quiet[46:50], b"LOUD" * 240]
+        to_b.got.clear()
+        session.pass_on(a, quiet[50], loud=False)
+        for frame in quiet[51:53]:  # (30 frames of quiet, to where it stops; and one more)
+            for _ in range(15):
+                session.pass_on(a, frame, loud=False)
+                await asyncio.sleep(0)
+        await written()
+        to_b.got.clear()
+        session.pass_on(a, b"LOUD" * 240, loud=True)
+        await written()
+        assert [bytes(data[2:]) for data in to_b.got] == [quiet[52], b"LOUD" * 240]  # the one frame that was not
+
+    asyncio.run(run())
+
+
+def test_a_frame_that_is_no_samples_is_neither_heard_nor_passed_on(opened):
+    async def run():
+        session, _ = await begun()
+        a = session.room.members[0]
+        session.members.append(a)
+        for data in (b"", bytes(959)):
+            await session.hear(a, data)
+        assert not a.before and not a.lately and a.still == float("inf")
+
+    asyncio.run(run())
+
+
+def test_one_who_comes_into_a_full_room_is_told_so_and_is_heard_once_somebody_goes(opened):
+    async def run():
+        session = Session(Room("r"), {}, server.arguments(["--sonic"]), None)
+        sockets = [Socket() for _ in range(257)]
+        pages = [Participant(cast(Any, socket), f"P{n}") for n, socket in enumerate(sockets)]
+        for page in pages:
+            await session.admit(page)
+        assert [page.number for page in pages[:255]] == list(range(1, 256)) and pages[255].number == pages[256].number == 0
+        await session.leave(pages[9])
+        assert (pages[255].number, pages[256].number) == (10, 0)  # in the order they came
+        for page in pages[255:]:
+            async with asyncio.timeout(2):
+                while page.outbox or page.waiting:
+                    await asyncio.sleep(0)
+        told = [[event["text"] for event in socket.got if event.get("type") == "activity" and "あなたの声" in event["text"]] for socket in sockets[255:]]
+        assert [len(texts) for texts in told] == [2, 1] and "届くようになった" in told[0][1]
+
+    asyncio.run(run())
+
+
+def test_a_muted_microphone_lets_go_of_the_model_is_waited_for_by_nothing_and_is_told_to_everyone(opened, monkeypatch):
+    async def run():
+        monkeypatch.setattr(session_module, "TranscribeSession", Ears)
+        session, _ = await begun("--sonic-transcribe")
+        a, to_b = session.room.members[0], Socket()
+        b = Participant(cast(Any, to_b), "B")
+        a.ears = cast(Any, Ears())
+        session.room.number(a)  # (as it would have been given, had it come in by the door)
+        b.voices = True
+        await session.admit(b)
+        loud = b"\x00\x20" * 480
+        await session.hear(a, loud)
+        assert session.floor["p"] is a and session.pacer() is a
+        session.mute(a, True)
+        assert session.floor["p"] is None and session.pacer() is b and cast(Any, a.ears).paused
+        sent = len(opened[-1].sent)
+        await session.hear(a, loud)  # sent before its page knew: neither heard nor passed on
+        await asyncio.sleep(0.01)
+        assert session.floor["p"] is None and len(opened[-1].sent) == sent
+        assert sum(isinstance(m, bytes) for m in to_b.got) == 1  # A's one frame before it was muted, and no more
+        await session.hear(b, bytes(960))  # B's microphone keeps the stream going now
+        assert len(opened[-1].sent) == sent + 1
+        session.mute(b, True)  # nobody's microphone comes: the stream is kept going from here
+        ticking = asyncio.ensure_future(session.tick())
+        await asyncio.sleep(0.2)
+        ticking.cancel()
+        assert 5 <= len(opened[-1].sent) - sent - 1 <= 12
+        await asyncio.sleep(0.01)
+        rosters = [m for m in to_b.got if isinstance(m, dict) and m.get("type") == "room.members"]
+        assert rosters[-1]["muted"] == ["A", "B"]
+        session.mute(a, False)
+        await session.hear(a, loud)
+        assert session.floor["p"] is a and session.pacer() is a
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_packed_microphone_is_unpacked_to_be_heard_and_passed_on_packed_to_those_who_take_it_so(opened):
+    async def run():
+        session, _ = await begun()
+        a, (to_b, to_c) = session.room.members[0], (Socket(), Socket())
+        b, c = Participant(cast(Any, to_b), "B"), Participant(cast(Any, to_c), "C")
+        a.packs = b.voices = b.opus = c.voices = True  # A's page sends packets; B takes them, C takes samples
+        session.room.number(a)
+        for one in (b, c):
+            await session.admit(one)
+        packer = Packer()
+        tone = (9000 * np.sin(2 * np.pi * 440 * np.arange(50 * 480) / 24000)).astype("<i2").tobytes()
+        frames = [bytes(960)] * 10 + [tone[at : at + 960] for at in range(0, len(tone), 960)] + [bytes(960)] * 40
+        packets = [packet for frame in frames for packet in packer.pack(frame)]
+        sent = len(opened[-1].sent)
+        for packet in packets:
+            await session.unpack(a, packet)
+            await asyncio.sleep(0)
+        async with asyncio.timeout(2):
+            while any(one.outbox or one.waiting for one in (b, c)):
+                await asyncio.sleep(0)
+        assert len(opened[-1].sent) - sent >= 50  # the model heard it: A has the microphone from when it was loud
+        got_b = [m for m in to_b.got if isinstance(m, bytes)]
+        got_c = [m for m in to_c.got if isinstance(m, bytes)]
+        # From just before the tone to 0.6 s after it, the same frames to both: to B as A's page packed them, to C as samples.
+        assert 80 <= len(got_b) <= 90 and len(got_c) == len(got_b)
+        assert {m[:2] for m in got_b} == {b"\x01\x01"} and {m[:2] for m in got_c} == {b"\x01\0"}
+        assert all(m[2:] in packets for m in got_b) and all(len(m) == 2 + 960 for m in got_c)
+        loudest = max(int(np.abs(np.frombuffer(m[2:], dtype="<i2")).max()) for m in got_c)
+        assert 8000 < loudest < 10000  # what was said, as it was said
+        before = len(got_b)
+        await session.unpack(a, b"\xff" * 2000)  # no packet: nothing is made of it
+        session.unpacked(a)  # A's encoder failed: samples from here on, to everyone who hears it
+        await session.hear(a, tone[:960])
+        await asyncio.sleep(0.01)
+        assert len([m for m in to_b.got if isinstance(m, bytes)]) > before and to_b.got[-1][:2] == b"\x01\0"
         await settled(session)
 
     asyncio.run(run())

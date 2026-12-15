@@ -142,3 +142,89 @@ def test_voice_that_was_cut_in_on_is_not_written_to_a_page_it_still_waits_for():
         assert to_a.got == [{"said": "こんにちは"}, {"type": "clear"}] and a.waiting == 0
 
     asyncio.run(run())
+
+
+def test_a_voice_is_passed_on_to_the_others_who_ask_and_each_frame_says_whose():
+    async def run():
+        room, (a, b, c), (to_a, to_b, to_c) = room_of("A", "B", "C")
+        a.voices = b.voices = True
+        for one in (a, b, c):
+            room.number(one)
+        assert [a.number, b.number, c.number] == [1, 2, 3]
+        room.pass_on(a, b"said")
+        room.pass_on(c, b"too")
+        await room.send_bytes(b"voice")
+        await written(a, b, c)
+        assert to_a.got == [b"\x03\0too", b"\0voice"]  # not its own (whose it is, that it is samples, and the samples)
+        assert to_b.got == [b"\x01\0said", b"\x03\0too", b"\0voice"]
+        assert to_c.got == [b"voice"]  # it did not ask: the model's voice, as it always was
+
+    asyncio.run(run())
+
+
+def test_a_number_let_go_of_is_the_next_ones():
+    room, (a, b), _ = room_of("A", "B")
+    room.number(a)
+    room.number(b)
+    room.members.remove(a)
+    c = Participant(cast(Any, Socket()), "C")
+    room.number(c)
+    assert (b.number, c.number) == (2, 1)
+
+
+def test_a_voice_is_not_kept_for_a_page_that_is_behind_or_still_coming_in():
+    async def run():
+        room, (a, b, c), (_, to_b, to_c) = room_of("A", "B", "C")
+        for one in (a, b, c):
+            one.voices = True
+            room.number(one)
+        c.held = []
+        to_b.through.clear()
+        frame = bytes(960)  # 20 ms: 25 of them are half a second
+        for _ in range(40):
+            room.pass_on(a, frame)
+        assert b.behind == rooms.BEHIND and c.held == []
+        to_b.through.set()
+        await written(b)
+        assert len(to_b.got) == 25 and b.behind == 0 and to_c.got == []
+        room.pass_on(a, frame)  # caught up with: it hears again
+        await written(b)
+        assert len(to_b.got) == 26
+
+    asyncio.run(run())
+
+
+def test_cut_in_on_the_models_voice_is_dropped_and_the_others_are_not():
+    async def run():
+        room, (a, b), (_, to_b) = room_of("A", "B")
+        b.voices = True
+        room.number(a)
+        to_b.through.clear()
+        await room.send_bytes(bytes(100))
+        room.pass_on(a, b"said")
+        await room.send_bytes(bytes(100))
+        await room.send_json({"type": "clear"})
+        to_b.through.set()
+        await written(b)
+        assert to_b.got == [b"\x01\0said", {"type": "clear"}] and b.waiting == 0 and b.behind == 0
+
+    asyncio.run(run())
+
+
+def test_a_voice_goes_packed_to_those_who_take_it_so_from_a_page_that_packs_it_and_as_samples_to_the_rest():
+    async def run():
+        room, (a, b, c, d), (to_a, to_b, to_c, to_d) = room_of("A", "B", "C", "D")
+        for one in (a, b, c, d):
+            room.number(one)
+        a.packs = True  # A's page sends each frame twice: B takes the packet, C the samples, D neither
+        b.voices = b.opus = c.voices = True
+        a.voices = a.opus = True
+        room.pass_on(a, b"samples")
+        room.pass_on(a, b"packet", rooms.OPUS)
+        room.pass_on(c, b"samples of C")  # C's page packs nothing: everyone who hears it gets its samples
+        await written(a, b, c, d)
+        assert to_b.got == [b"\x01\x01packet", b"\x03\0samples of C"]
+        assert to_c.got == [b"\x01\0samples"]
+        assert to_a.got == [b"\x03\0samples of C"] and to_d.got == []
+
+    asyncio.run(run())

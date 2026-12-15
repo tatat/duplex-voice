@@ -3,10 +3,11 @@
 // when the voice model hands a question over, answers it with Claude Opus; with GPT-Live the page passes the
 // answer back to be said, with Nova Sonic the server does.
 
-import { openMicrophone, openSound, toFloat } from "../audio";
+import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
 import type { CharacterMove, LiveEvent, LiveStart, Transcript } from "../protocol";
+import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
 import type { Engine } from "./engine";
 
 /** A turn as the transcripts tell it, and its line in the log. */
@@ -45,6 +46,8 @@ interface Session {
   audio?: HTMLAudioElement;
   frame?: ReturnType<typeof setInterval>;
   stats?: ReturnType<typeof setInterval>;
+  /** What packs this page's voice for the others in a room, and unpacks theirs. */
+  codecs?: { close(): void }[];
   /** What ends the session if something does not come in time: its beginning, or a lost connection's return. */
   deadline?: ReturnType<typeof setTimeout>;
 }
@@ -238,7 +241,7 @@ export class Live implements Engine {
 
   private event(event: LiveEvent): void {
     const { c } = this;
-    if (event.type === "room.members") c.members(event.members, event.floor, this.me);
+    if (event.type === "room.members") c.members(event, this.me);
     else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
     else if (event.type === "room.summary") {
@@ -297,6 +300,7 @@ export class Live implements Engine {
     const { settings } = c.view;
     const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    mute(microphone, c.view.muted); // as chosen while it was being opened
     // Held from here on, so that whatever ends the conversation, or goes wrong on the way into it, lets go of it.
     const session: Session = (this.live = { microphone, events: NONE });
     const gone = () => this.live !== session;
@@ -309,6 +313,30 @@ export class Live implements Engine {
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
     // phrase at once, and says when what is waiting should be thrown away.
     c.scene.follow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike
+    // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
+    // Sound goes packed (Opus) where the browser can: this page's microphone to the room, which unpacks it for the
+    // model and passes it on as it is; and the others' voices to this page. (Found out before the socket is there:
+    // once it is, nothing is waited for until it is listened to.)
+    const inRoom = !steady && this.setup.inRoom;
+    const voices = inRoom && settings.voices;
+    const codecs: { close(): void }[] = (session.codecs = []);
+    let packer: Packer | null = null;
+    if (inRoom) {
+      packer = await openPacker(
+        (packet) => {
+          if (started && socket.readyState === 1 && !c.view.muted && packer) socket.send(packet);
+        },
+        () => {
+          packer = null; // samples from here on, and the room is told so before the first of them
+          if (socket.readyState === 1) socket.send(JSON.stringify({ type: "session.packs", on: false }));
+        },
+      );
+      if (gone()) return void packer?.close();
+      if (packer) codecs.push(packer);
+    }
+    const unpacks = voices && (await canUnpack());
+    if (gone()) return;
+    const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
     const socket = direct && !steady
       ? await directSocket(direct, c.room)
       : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${c.room}`}`);
@@ -338,6 +366,8 @@ export class Live implements Engine {
       // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
       room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
+      voices: voices ? (unpacks ? "opus" : true) : undefined,
+      opus: packer !== null || undefined, // (as it is now: one that failed before this is said never packed)
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
       if (typeof data === "string") {
@@ -347,6 +377,7 @@ export class Live implements Engine {
           if (event.gate != null) c.gateNow(event.gate); // the room's, which one who came in later did not choose
           started = true;
           clearTimeout(session.deadline);
+          if (c.view.muted) this.setMuted(true); // muted while the session was being begun: it is told now
           c.setState("idle");
         } else if (event.type === "clear") {
           running = false;
@@ -355,7 +386,18 @@ export class Live implements Engine {
         }
         return this.event(event);
       }
-      const { samples, peak } = toFloat(new Int16Array(data));
+      const from = voices ? new Uint8Array(data, 0, 1)[0] ?? 0 : 0;
+      if (from) {
+        // Somebody in the room: heard as it comes, whatever the model is saying.
+        if (new Uint8Array(data, 1, 1)[0] === 0) return sound.hear(from, toFloat(new Int16Array(data.slice(2))).samples);
+        let unpacker = unpackers.get(from);
+        if (!unpacker) {
+          unpackers.set(from, (unpacker = new Unpacker((samples) => sound.hear(from, samples))));
+          codecs.push(unpacker);
+        }
+        return unpacker.unpack(data.slice(2));
+      }
+      const { samples, peak } = toFloat(new Int16Array(voices ? data.slice(1) : data));
       if (!running) {
         running = true;
         pushed = AHEAD * 24000;
@@ -379,7 +421,11 @@ export class Live implements Engine {
     };
     sound.onFrame(({ pcm, peak }) => {
       c.onLevel(peak);
-      if (started && socket.readyState === 1) socket.send(pcm);
+      // Muted, the room is sent nothing (it has been told, and waits for nothing); GPT-Live's server is sent the
+      // silence a muted microphone gives, which is what it keeps time by.
+      if (!started || socket.readyState !== 1 || (c.view.muted && !steady)) return;
+      if (packer) packer.pack(pcm);
+      else socket.send(pcm);
     });
   }
 
@@ -389,6 +435,7 @@ export class Live implements Engine {
     const { settings } = c.view;
     const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
+    mute(microphone, c.view.muted);
     // Held from here on, each thing as it is got, so that whatever goes wrong on the way lets go of what there is.
     const session: Session = (this.live = { microphone, events: NONE });
     void c.listMics();
@@ -455,6 +502,11 @@ export class Live implements Engine {
     c.setState("idle");
   }
 
+  setMuted(on: boolean): void {
+    mute(this.live?.microphone, on);
+    if (!this.steady && this.live?.events.readyState === "open") this.live.events.send(JSON.stringify({ type: "session.mute", on }));
+  }
+
   setGate(on: boolean): void {
     if (this.live?.events.readyState === "open") this.live.events.send(JSON.stringify({ type: "session.gate", on }));
   }
@@ -481,6 +533,7 @@ export class Live implements Engine {
     clearInterval(ended.stats);
     clearTimeout(ended.deadline);
     void ended.meter?.close();
+    ended.codecs?.forEach((codec) => codec.close());
     ended.microphone.getTracks().forEach((track) => track.stop());
     ended.events.onclose = null;
     ended.events.close();

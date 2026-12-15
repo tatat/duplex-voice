@@ -19,6 +19,8 @@ export interface Speakers {
 export interface Present {
   members: string[];
   floor: string | null;
+  /** Whose microphones are muted. */
+  muted?: string[];
   /** Whether the conversation going on in the room is a meeting; absent where none is, or it cannot be one. */
   gate?: boolean;
 }
@@ -112,4 +114,11 @@ export interface LiveStart {
   gate?: boolean;
   room?: string;
   name?: string;
+  /** In a room: the others' voices are sent too, and every frame of sound then says first whose it is (0: the
+   *  model's), and one of somebody's, next, how it is sent (0: 16-bit samples, 1: an Opus packet). "opus": packets
+   *  are taken, from those whose pages make them. */
+  voices?: boolean | "opus";
+  /** In a room: this page sends its microphone as Opus packets, one for each frame, and not as samples (until it
+   *  says it cannot any more: `session.packs`, `on: false`). */
+  opus?: boolean;
 }

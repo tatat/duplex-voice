@@ -23,7 +23,8 @@ from ..stretch import Stretch
 from . import prompts, speech, transcript, wire
 from .asides import Asides, is_loud
 from .memory import Memory
-from .rooms import ROOMS, Participant, Room
+from .opus import Unpacker
+from .rooms import OPUS, ROOMS, Participant, Room
 from .watcher import unasked
 
 DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
@@ -38,6 +39,7 @@ GRACE = 20.0  # seconds a room is kept after its last page went away without say
 CARRIED = 20.0  # seconds an answer brought to a new stream waits for that stream to ask for it
 LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
+TRAIL = 0.6  # seconds of quiet after which one's microphone is no longer passed on to the others: its voice, and not its silence
 
 
 class Session:
@@ -58,7 +60,8 @@ class Session:
             self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or voice.PERSONA
             self.clips_of = self.voice
         # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
-        # room: the page says so when the conversation starts, and may say otherwise at any time during it.
+        # room: the page says so when the conversation starts, and may say otherwise at any time during it. (The
+        # first time a second page comes in it is made one, where it was not: see ``admit``.)
         self.callable_by = (
             [transcript.plain(name) for name in (self.args.sonic_gate or "").split(",") if transcript.plain(name)] if self.args.sonic_transcribe else []
         )
@@ -148,7 +151,7 @@ class Session:
 
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
 
-        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.renew(), self.avatar.live())]
+        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.renew(), self.avatar.live(), self.tick())]
         if self.tts:
             tasks.append(asyncio.ensure_future(self.read()))
         if self.callable_by:
@@ -246,6 +249,7 @@ class Session:
             "room": self.room.key,
             "members": [p.name for p in self.members],
             "floor": self.floor["p"].name if self.floor["p"] else None,
+            "muted": [p.name for p in self.members if p.muted],
             "many": self.room.many,
         }
 
@@ -391,9 +395,11 @@ class Session:
         # What is told to everyone from here on waits for this page until it has been given the talk so far (as it
         # stands at this moment): otherwise a turn being said just now would reach it twice, as it is said and in the past.
         p.held = []
+        self.room.number(p)
         self.members.append(p)
         self.people[p.id] = p
-        if len(self.members) > 1 and not self.room.many:
+        first = len(self.members) > 1 and not self.room.many
+        if first:
             self.room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
         # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
         cut = max(0, len(self.turns) - RECENT)
@@ -417,13 +423,30 @@ class Session:
             self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
         else:
             self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
+        if first and self.callable_by and not self.names:
+            # The first time there are several: they have each other to talk to, and the model would answer everything
+            # they say. Once: whoever switches it back means it, and it is theirs from then on.
+            self.tell("何人かになったので、会議モードにする（スイッチでいつでも戻せる）")
+            self.spawn(self.regate(True))
+        if not p.number:
+            self.unheard(p, "部屋がいっぱいで、あなたの声はほかの人に届かない（誰かが出ると届く）")
         self.post(self.roster())
+
+    def unheard(self, p: Participant, text: str) -> None:
+        """Told to ``p`` alone, about its own voice and the others."""
+        telling = asyncio.ensure_future(self.room.send_json({"type": "activity", "text": text, "key": "", "done": False}, to=[p]))
+        telling.add_done_callback(lambda task: task.cancelled() or task.exception())
 
     async def leave(self, p: Participant) -> None:
         """A page has gone: its turns are closed, and the floor is let go if it had it."""
         if p not in self.members:
             return
         self.members.remove(p)
+        for one in self.members:  # its number is free: whoever came into a full room and got none has it, and is heard
+            if not one.number:
+                self.room.number(one)
+                if one.number:
+                    self.unheard(one, "あなたの声がほかの人に届くようになった")
         self.log.close_open(of=p.id)
         if self.floor["p"] is p:
             self.give(None)
@@ -728,7 +751,10 @@ class Session:
             if p not in self.members:
                 continue
             if message.type == aiohttp.WSMsgType.BINARY:
-                await self.hear(p, message.data)
+                if p.packs:
+                    await self.unpack(p, message.data)
+                else:
+                    await self.hear(p, message.data)
             elif message.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
                 if event.get("type") == "session.close":
@@ -738,20 +764,108 @@ class Session:
                     p.leave()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":
                     self.spawn(self.regate(bool(event.get("on"))))
+                if event.get("type") == "session.mute":
+                    self.mute(p, event.get("on") is True)
+                if event.get("type") == "session.packs" and event.get("on") is False:
+                    self.unpacked(p)
+
+    def unpacked(self, p: Participant) -> None:
+        """``p``'s page packs its microphone no more (its encoder failed): what it sends from here on is samples, as
+        from a page that never did."""
+        p.packs, p.unpacker = False, None
+        p.packed.clear()
+
+    def mute(self, p: Participant, on: bool) -> None:
+        """``p``'s microphone is muted, or is not any more: muted, its page sends none of it, and nothing here waits for any.
+
+        What its frames did besides being heard is done without them: the model is let go of at once (its quiet
+        cannot be counted), its ears are told there is no more for now (a second of silence first, for them to finish
+        what they have), and the stream is kept going by somebody else's microphone, or by ``tick``."""
+        if p.muted == on:
+            return
+        p.muted = on
+        if on:
+            if self.floor["p"] is p:
+                self.give(None)
+            p.before.clear()
+            p.packed.clear()
+            p.lately.clear()
+            p.still = float("inf")
+            if p.ears:
+                p.ears.feed(np.zeros(24000, dtype=np.float32))
+                p.ears.pause()
+        print(f"room {self.room.key}: {p.name} {'muted' if on else 'unmuted'}", flush=True)
+        self.post(self.roster())
+
+    def pacer(self) -> Participant | None:
+        """Whose microphone keeps the stream going while the model is listening to nobody: the first that sends one."""
+        return next((p for p in self.members if not p.muted), None)
+
+    async def tick(self) -> None:
+        """With pages in the room and no microphone coming from any (all muted), the stream is kept going from here: silence, at a microphone's pace."""
+        at = time.monotonic()
+        while True:
+            at = max(at + 0.02, time.monotonic() - 0.1)  # held up for longer than that, what was missed is not made up for
+            await asyncio.sleep(max(0.0, at - time.monotonic()))
+            if self.members and self.pacer() is None and not self.gate["opening"]:
+                await self.feed(wire.SILENCE)
+
+    def pass_on(self, p: Participant, data: bytes, loud: bool) -> None:
+        """A frame of ``p``'s microphone, for the others in the room to hear, whoever the model is listening to.
+
+        While ``p`` is speaking: from just before its voice is loud, until it has been quiet for TRAIL."""
+        if loud:
+            if p.still > TRAIL * 48000:
+                for frame in p.before:  # none of these was passed on
+                    self.room.pass_on(p, frame)
+                for packet in p.packed:
+                    self.room.pass_on(p, packet, OPUS)
+                p.before.clear()
+                p.packed.clear()
+            p.still = 0
+        else:
+            p.still += len(data)
+        if p.still <= TRAIL * 48000:
+            self.room.pass_on(p, data)
+        else:
+            p.before.append(data)  # kept for when its voice is next loud: what was passed on is not passed on again
+
+    async def unpack(self, p: Participant, packet: bytes) -> None:
+        """A frame of ``p``'s microphone as its page packed it (Opus): unpacked, it is heard as any frame is; and the
+        packet itself is passed on, while the samples are, to those who take packets (``pass_on``)."""
+        if p.muted:
+            return
+        p.unpacker = p.unpacker or Unpacker()
+        samples = p.unpacker.unpack(packet)
+        if samples is None:
+            return  # no packet: nothing to hear, and nothing to pass on
+        await self.hear(p, samples)
+        if not p.muted and p.packs:
+            if p.still <= TRAIL * 48000:
+                self.room.pass_on(p, packet, OPUS)
+            else:
+                p.packed.append(packet)
 
     async def hear(self, p: Participant, data: bytes) -> None:
         """A frame of ``p``'s microphone: its ears hear all of it; the model, only whoever has the floor.
 
-        The model hears one microphone. In a meeting, the floor is given to whoever names it (see ``call``).
+        The others in the room hear it too, where they ask to (``pass_on``). The model hears one microphone. In a meeting, the floor is given to whoever names it (see ``call``).
         Otherwise, alone in the room, one has it all the time; with several, whoever speaks up when nobody has it,
-        until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page.
+        until RELEASE of quiet. Frames of nobody's keep the stream alive as silence, at the pace of the first page
+        that sends any (``pacer``).
         """
+        if not data or len(data) % 2:
+            return  # not 16-bit samples: nothing a page's microphone sends, and nothing to hear or to pass on
+        if p.muted:
+            return  # sent before its page knew, or by a page that does not do as it says
         self.mark("a microphone's first frame")
         if self.room.inbox.qsize() > 50:
             self.mark("more than a second of the microphones waiting")
         if p.ears:  # all of it, asides too
             p.ears.feed(np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768)
-        pacer = self.members[0] is p
+        loud = is_loud(data)
+        self.pass_on(p, data, loud)
+        pacer = self.pacer() is p
         if self.names:
             p.tape.append((p.at(), data))
             if not self.gate["open"] or self.floor["p"] is not p:
@@ -759,7 +873,6 @@ class Session:
                     await self.feed(wire.SILENCE)  # nothing of the meeting
                 return
         else:
-            loud = is_loud(data)
             if self.floor["p"] is None and (len(self.members) == 1 or loud):
                 self.give(p)
                 for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough

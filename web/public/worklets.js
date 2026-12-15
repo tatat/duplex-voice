@@ -2,6 +2,8 @@
 
 const FRAME = 480; // 20 ms to the server at a time
 const FADE = 1200; // 50 ms: pausing, resuming and clearing never click
+const READY = 1920; // 80 ms of somebody's voice waiting before it is begun: what comes a little late leaves no gap
+const LATE = 9600; // 400 ms of it waiting is a voice heard late: all but the last READY is dropped
 
 class Mic extends AudioWorkletProcessor {
   constructor() {
@@ -89,5 +91,56 @@ class Player extends AudioWorkletProcessor {
   }
 }
 
+// The others in a room, each as it comes and all at once: a conversation, where what is late is worth less than
+// what is said now (the model's voice, above, is played to its end however late).
+class Voices extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.from = new Map(); // whose (a number) -> {queue: [samples], at, waiting, playing, stale}
+    this.port.onmessage = ({ data }) => {
+      if (!data.samples.length) return;
+      let one = this.from.get(data.from);
+      if (!one) this.from.set(data.from, (one = { queue: [], at: 0, waiting: 0, playing: false, stale: 0 }));
+      one.stale = 0;
+      one.queue.push(data.samples);
+      one.waiting += data.samples.length;
+      if (one.waiting > LATE) {
+        while (one.queue.length > 1 && one.waiting - (one.queue[0].length - one.at) >= READY) {
+          one.waiting -= one.queue.shift().length - one.at;
+          one.at = 0;
+        }
+      }
+      if (one.waiting >= READY) one.playing = true;
+    };
+  }
+
+  process(inputs, outputs) {
+    const out = outputs[0][0];
+    for (const one of this.from.values()) {
+      // Too little to begin with, and no more of it coming: the end of something, which would otherwise be heard at
+      // the beginning of whatever is said next under that number (by then, maybe somebody else's).
+      if (!one.playing && one.waiting && (one.stale += out.length) > LATE) {
+        one.queue = [];
+        one.at = one.waiting = 0;
+      }
+      for (let i = 0; one.playing && i < out.length; i++) {
+        const head = one.queue[0];
+        if (!head) {
+          one.playing = false; // it ran out: more is waited for before it goes on, as at its beginning
+          break;
+        }
+        out[i] += head[one.at++];
+        one.waiting--;
+        if (one.at >= head.length) {
+          one.queue.shift();
+          one.at = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+
 registerProcessor("mic", Mic);
+registerProcessor("voices", Voices);
 registerProcessor("player", Player);

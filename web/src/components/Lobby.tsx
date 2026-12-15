@@ -14,7 +14,7 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
         <div id="room-part" className="part" hidden={!setup?.inRoom}>
           <div className="section-title">部屋</div>
           <div className="room-head"><code className="room-id">{c.room}</code><CopyLink room={c.room} /></div>
-          <People id="lobby-people" members={view.members} floor={view.floor} me={view.me} />
+          <People id="lobby-people" members={view.members} floor={view.floor} me={view.me} mutes={view.mutes} />
           <div className="empty-note">リンクを送った人は、同じ会話に入れます。</div>
         </div>
 
@@ -49,6 +49,10 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
             <input type="checkbox" id="gate" checked={settings.gate} disabled={view.held} onChange={(event) => c.choose({ gate: event.target.checked })} />
             <span>会議モード<small><span className="gate-name">{setup?.gate ? `「${setup.gate}」` : ""}</span>と呼ばれたときだけ答える</small>
               <small id="gate-held" hidden={!view.held}>この部屋は会話中で、いまは{settings.gate ? "会議モード" : "1 対 1"}です。入ってから切り替えられます。</small></span>
+          </label>
+          <label className="check" id="voices-row" hidden={!setup?.inRoom}>
+            <input type="checkbox" id="voices" checked={settings.voices} onChange={(event) => c.choose({ voices: event.target.checked })} />
+            <span>ほかの人の声を聞く<small>離れた場所から入る人の声が、ここで聞こえる。同じ場所に集まっているなら切る</small></span>
           </label>
           <details className="more"><summary>人物設定</summary>
             <textarea id="persona" rows={4} placeholder="空にすると、既定の人物になります。" value={settings.persona} onChange={(event) => c.choose({ persona: event.target.value })} />

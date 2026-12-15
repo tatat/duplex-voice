@@ -13,15 +13,26 @@ from typing import Any
 from aiohttp import web
 
 from ..recognizers import TranscribeSession
+from .opus import Unpacker
 
 TAPE = 15.0  # seconds of the microphone kept, to be played to the model from where an utterance that names it began
 # What may wait to be written to one page, in bytes: some three minutes of the voice. An answer read out arrives in
 # seconds and is played for a minute, so much may wait for a page that is keeping up; more than this, and it is not.
 WAITING = 8 * 1024 * 1024
+# What of the others' voices may wait to be written to one page, in frames (20 ms each): half a second. They are heard
+# as they are said or not at all: to a page that is behind by more than this, what is said meanwhile is not sent.
+BEHIND = 25
+BEFORE = 4  # frames of a microphone from just before its voice was loud, passed on with it: a first sound is not cut off
+SAMPLES, OPUS = 0, 1  # how a frame of somebody's voice is sent: as 16-bit samples, or as the Opus packet its page made of it
+
+
+class Heard(bytes):
+    """A frame of somebody's microphone on its way to another page: whose it is (a byte), how it is sent (a byte:
+    SAMPLES or OPUS), and the frame."""
 
 
 class Participant:
-    """One page in a room: its microphone, its own ears, and a share of the voice.
+    """One page in a room: its microphone, its own ears, and a share of the voice; and, where it asks, the others' voices.
 
     What the room tells it is written by a task of its own, in the order it was told (``send``): the room never waits
     for a page's socket, so one that is slow holds up nobody else. One that does not keep up at all is cut off
@@ -43,11 +54,28 @@ class Participant:
         self.tape: deque[tuple[float, bytes]] = deque(maxlen=int(TAPE * 50))  # (its ears' time, a frame of its microphone)
         self.lately: deque[bytes] = deque(maxlen=15)  # its microphone's last 0.3 s
         self.quiet = 0.0  # seconds since its voice was last loud
+        self.muted = False  # it sends no microphone for now, and says so: nothing is waited for from it
+        # The others' voices: whether this page hears them (then every frame it is sent says first whose it is: 0, the
+        # model's), and the number its own is known to the others by (0: not passed on).
+        self.voices, self.number = False, 0
+        # Opus: whether this page takes the others' voices so (it can unpack them), and whether it sends its own
+        # microphone so (then it is unpacked here, for the model and its ears: ``unpacker``, once there is a packet).
+        self.opus = self.packs = False
+        self.unpacker: Unpacker | None = None
+        self.behind = 0  # how many frames of the others' voices are waiting to be written to it
+        self.before: deque[bytes] = deque(maxlen=BEFORE)  # its microphone just now, while it is not being passed on
+        self.packed: deque[bytes] = deque(maxlen=BEFORE)  # and the same as its page packed it, where it did
+        # How much of its microphone (in bytes) since its voice was last loud, for those who hear it (``quiet`` is the model's).
+        self.still: float = float("inf")
 
     def send(self, data: str | bytes) -> None:
         """To be written to the page, after what is already waiting."""
         if self.leaving or self.lost or self.ws.closed:
             return
+        if isinstance(data, Heard):
+            if self.behind >= BEHIND:
+                return  # it would be heard late
+            self.behind += 1
         self.waiting += len(data)
         if self.waiting > WAITING:
             self.lose()
@@ -55,9 +83,9 @@ class Participant:
             self._put(data)
 
     def forget_voice(self) -> None:
-        """The voice not yet written is not to be played after all: it is not written."""
-        kept = [data for data in self.outbox if not isinstance(data, bytes)]
-        self.waiting -= sum(len(data) for data in self.outbox if isinstance(data, bytes))
+        """The model's voice not yet written is not to be played after all: it is not written. (The others' voices are.)"""
+        kept = [data for data in self.outbox if not isinstance(data, bytes) or isinstance(data, Heard)]
+        self.waiting -= sum(len(data) for data in self.outbox if isinstance(data, bytes) and not isinstance(data, Heard))
         self.outbox = deque(kept)
 
     def leave(self) -> None:
@@ -94,6 +122,8 @@ class Participant:
                         return
                     await (self.ws.send_bytes(data) if isinstance(data, bytes) else self.ws.send_str(data))
                     self.waiting -= len(data)
+                    if isinstance(data, Heard):
+                        self.behind -= 1
         except Exception:  # noqa: BLE001 - gone meanwhile: its socket's end is heard elsewhere
             self.outbox.clear()
 
@@ -136,11 +166,32 @@ class Room:
                 one.send(text)
 
     async def send_bytes(self, data: bytes) -> None:
+        """The model's voice, to everyone."""
         for one in list(self.members):
+            mine = b"\0" + data if one.voices else data
             if one.held is not None:
-                one.held.append(data)
+                one.held.append(mine)
             else:
-                one.send(data)
+                one.send(mine)
+
+    def pass_on(self, speaker: Participant, frame: bytes, how: int = SAMPLES) -> None:
+        """A frame of ``speaker``'s microphone, to the other pages that hear the others: as samples, or (``how``) as
+        its page packed it. Each page gets one of the two: the packet if it takes them and the speaker's page makes
+        them, the samples otherwise.
+
+        Not to one that is still coming in: what it would be kept would be heard late."""
+        if not speaker.number:
+            return
+        for one in self.members:
+            if one is not speaker and one.voices and one.held is None and how == (OPUS if one.opus and speaker.packs else SAMPLES):
+                one.send(Heard(bytes([speaker.number, how]) + frame))
+
+    def number(self, one: Participant) -> None:
+        """``one`` is given a number its voice is known by, that nobody in the room has.
+
+        0 when 255 have one: nobody hears it, until somebody goes and it is given theirs (``Session.leave``)."""
+        taken = {other.number for other in self.members if other is not one}
+        one.number = next((n for n in range(1, 256) if n not in taken), 0)
 
     async def release(self, one: Participant) -> None:
         """``one`` has been given the talk so far: what was held for it meanwhile, in order, and from here on everything as it comes."""
@@ -153,12 +204,13 @@ ROOMS: dict[str, Room] = {}
 
 
 def room_now(key: str) -> dict:
-    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None}``, and
+    """Who is in a room, for a page that has not come in yet: ``{"members": [names], "floor": name or None, "muted": [names]}``, and
     ``"gate"``, whether it is a meeting, where a conversation is going on that says so."""
     room = ROOMS.get(key)
     if room is None or room.task is None or room.task.done():
-        return {"members": [], "floor": None}
-    return {"members": [p.name for p in room.members], "floor": room.floor, **({} if room.gate is None else {"gate": room.gate})}
+        return {"members": [], "floor": None, "muted": []}
+    present = {"members": [p.name for p in room.members], "floor": room.floor, "muted": [p.name for p in room.members if p.muted]}
+    return {**present, **({} if room.gate is None else {"gate": room.gate})}
 
 
 def room_key(asked: str | None) -> str:

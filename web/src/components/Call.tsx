@@ -42,7 +42,7 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
     <div id="call" className="screen">
       <div className="stage">
         <div id="peoplebar" className="peoplebar" hidden={!view.setup?.inRoom}>
-          <People id="people" members={view.members} floor={view.floor} me={view.me} />
+          <People id="people" members={view.members} floor={view.floor} me={view.me} mutes={view.mutes} />
           <span className="hint">● いま聞かれている人</span>
         </div>
         <Room c={c} />
