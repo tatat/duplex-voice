@@ -354,16 +354,20 @@ class Body:
         if event.get("expression"):
             self.expression, self.expression_until = event["expression"], time.monotonic() + 4
         act = event.get("do")
-        if act and not (WHERE[act] == self.place and act == self.act):  # else what it is doing already: left as it is
-            place = WHERE[act]
-            self.last_talk = time.monotonic()
-            if place == self.place:
-                # Where it is, or is on its way to: something else to do there, and its own to be at from now on, as
-                # if it had set out for it (think: once the answer is said, it stays). The walk goes on as it was.
-                self.act, self.mode = act, "talk" if place == "front" else "away"
-                self.note(f"{DOING[act]}ことにした", True)
-            else:
+        if act:
+            place, mode = WHERE[act], "talk" if WHERE[act] == "front" else "away"
+            if place != self.place:
+                self.last_talk = time.monotonic()
                 self.note(self._going(act), True)
-                await self._go(place, act, "talk" if place == "front" else "away")
+                await self._go(place, act, mode)
                 return
+            # Where it is, or is on its way to. Something else to do there: its own to be at from now on, as if it
+            # had set out for it (think: once the answer is said, it stays), and the walk goes on as it was. What it
+            # is doing already is left as it is; but if that was a whim of its own life, it is now what it said it
+            # would do, and it stays at it as long.
+            if act != self.act:
+                self.note(f"{DOING[act]}ことにした", True)
+                self.act, self.mode, self.last_talk = act, mode, time.monotonic()
+            elif self.mode == "life":
+                self.mode, self.last_talk = mode, time.monotonic()
         await self._tell()

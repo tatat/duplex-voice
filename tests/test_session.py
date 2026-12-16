@@ -690,6 +690,12 @@ def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_w
         await body.move({"do": "read"})  # on its way to where that is done too: the walk goes on as it was
         assert (body.place, body.act, body.began) == ("sofa", "read", began)
         await body.move({"do": "write"})
+        body.mode = "life"  # at the desk writing, as its own life might have it
+        await body.move({"do": "write"})  # and it says that it will: no longer a whim, to be left for another
+        assert (body.act, body.mode) == ("write", "away")
+        body.last_talk = 1.0
+        await body.move({"do": "write"})  # said again: nothing new, and no longer to stay for it
+        assert body.last_talk == 1.0
         assert noted == [
             ("裏の係の答えを待つあいだ、机で調べものをすることにした", False),
             ("お茶を淹れるため、キッチンへ向かった", True),
