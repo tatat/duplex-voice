@@ -383,13 +383,13 @@ class Session:
         self.state["told"] = now
         return {"様子": "\n".join([*lines, f"いま　{self.avatar.now()}"])}
 
-    async def moved(self, event: dict, own: bool = False) -> None:
-        """The creature in the pages' room is to move, by the voice's words or by the voice itself (``own``): said when, after the last words heard."""
+    async def moved(self, event: dict) -> None:
+        """The creature in the pages' room is to move, by the voice's words or by the voice itself: said when, after the last words heard."""
         print(
             f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}",
             flush=True,
         )
-        await self.avatar.move(event, own)
+        await self.avatar.move(event)
 
     async def directed(self, event: dict) -> None:
         """What Haiku would have the creature do on the voice's words: but for what the voice has named itself,
@@ -1059,7 +1059,7 @@ class Session:
             await self.hush()  # words, though not loud enough to have been taken for an interruption
         turn = self.note("user", text, who)
         self.state["turn"] = turn["id"]
-        await self.avatar.heard()
+        self.avatar.heard()
         self.state["speaking"] = False
         print(f"user       <- {text}", flush=True)
         await self.room.send_json(
@@ -1077,7 +1077,7 @@ class Session:
         if self.director:
             self.director.said(self.turns, self.state["turn"])
         self.watch_said()
-        await self.avatar.said(text)
+        self.avatar.said(text)
         self.gate["answered"] = True
         self.state["until"] = max(self.state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
         wait = self.now() - self.state["heard"]
@@ -1117,7 +1117,7 @@ class Session:
             for key, named in (("do", "moved"), ("expression", "faced")):
                 if key in event:
                     self.state[named] = self.state["turn"]  # of this, in this turn, Haiku has no say (directed)
-            await self.moved(event, own=True)
+            await self.moved(event)
         else:
             print(f"  (do_action with nothing to do: {body.get('content')})", flush=True)
         await link.send(*wire.tool_result(body["toolUseId"], self.seen(), "tool-" + uuid.uuid4().hex[:8]))

@@ -246,7 +246,7 @@ class Conversation:
             self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona)
             self.started = True
             await self._send(type="state", state="idle")
-            # The creature: put where a conversation finds it, and left to its own life until it is talked to.
+            # The creature: put where a conversation finds it, and left to its own life, which goes on while it talks.
             self.body = character.Body(self._tell)
             await self._tell(self.body.state())
             self._spawn(self.body.live())
@@ -259,7 +259,7 @@ class Conversation:
             if unit in self.units and unit not in self.heard:
                 self.heard.append(unit)
                 if self.body:
-                    await self.body.said(self.units[unit])  # as it begins to be heard
+                    self.body.said(self.units[unit])  # as it begins to be heard
             if message.get("done"):
                 self.pending.discard(unit)
 
@@ -420,7 +420,7 @@ class Conversation:
                     return
                 await self._send(type="user", text=draft.text, final=False)
                 if self.body:
-                    await self.body.heard()
+                    self.body.heard()
                 if (
                     state == "open"
                     and self.backchannel
@@ -587,7 +587,7 @@ class Conversation:
                 self._spawn(self._keep(self.options.record_dir, draft))
             await self._send(type="user", text=draft.text, final=True)
             if self.body:
-                await self.body.heard()
+                self.body.heard()
             await self._send(type="assistant_start")
             await self._send(type="state", state="thinking")
             first, filler = True, 0 if self.options.opener in ("clip", "any") else self.options.filler_ms / 1000

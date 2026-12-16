@@ -124,16 +124,18 @@ def test_a_turn_is_answered_a_phrase_at_a_time(written):
     asyncio.run(scenario())
 
 
-def test_the_creature_is_moved_from_here_as_the_conversation_goes(written):
+def test_the_creature_is_told_of_from_here_and_goes_on_with_what_it_is_doing_as_the_conversation_goes(written):
     async def scenario():
         made, socket = await begun(Recognizer())
         assert [(m["to"], m["act"], m["mode"]) for m in socket.creature()] == [(None, "read", "life")]  # where a conversation finds it
+        assert made.body and not made.body.last_talk
         await turn(made)
-        assert socket.creature()[-1]["act"] == "listen"  # spoken to: it turns to us
+        heard = made.body.last_talk
+        assert heard and not made.body.talk_until  # spoken to: when is kept, for how long it stays at what it went to do
         unit = next(m["id"] for m in socket.sent if "id" in m)
         await made._control({"type": "played", "id": unit, "done": False})
-        assert (socket.creature()[-1]["to"], socket.creature()[-1]["mode"]) == ("front", "talk")  # the reply is heard: to the front
         told = len(socket.creature())
+        assert told == 1 and made.body.talk_until > heard  # and answering: it is where it was, at what it was at
         await made._control({"type": "stop"})
         await asyncio.sleep(0)
         assert made.body is None and len(socket.creature()) == told and not made._tasks  # its life ends with the conversation

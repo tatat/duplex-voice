@@ -71,7 +71,7 @@ def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_mod
         assert [(s["to"], s["mode"]) for s in told] == [(None, "life")]
         assert await creature.given("not json") is None and await creature.given("[1]") is None and len(told) == 1
         await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "お茶ほしいな"}))
-        assert told[-1]["act"] == "listen"
+        assert len(told) == 1 and creature.body.last_talk  # spoken to, it goes on with what it is doing
         created = {"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}}
         await creature.given(json.dumps(created))
         assert (told[-1]["to"], told[-1]["mode"]) == ("desk", "think")
@@ -80,7 +80,7 @@ def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_mod
         over = await creature.given(json.dumps({"type": live.OVER, "delegation_id": "d1"}))
         assert over == {"type": live.OVER, "delegation_id": "d1"} and not creature.body.thinking
         await creature.given(json.dumps({"type": "session.output_transcript.delta", "delta": "お茶淹れてくるね。"}))
-        assert told[-1]["to"] == "front"
+        assert told[-1]["to"] == "desk" and creature.body.talk_until  # nor does speaking move it
         while creature.director.busy:
             await asyncio.sleep(0)
         assert [turn["role"] for turn in asked[0]] == ["user", "assistant"] and asked[0][-1]["text"] == "ちょっと待ってねお茶淹れてくるね。"
@@ -156,7 +156,7 @@ def test_a_session_passed_along_moves_the_creature_and_keeps_what_is_for_this_se
             "session.output_transcript.delta",
         ]
         states = [(e["to"], e["act"], e["mode"]) for e in told if e["type"] == "character.state"]
-        assert states == [(None, "read", "life"), (None, "listen", "talk"), ("desk", "research", "think"), ("front", "face", "talk")]
+        assert states == [(None, "read", "life"), ("desk", "research", "think")]
 
     asyncio.run(scenario())
 

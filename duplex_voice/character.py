@@ -79,8 +79,7 @@ SPEC_LOOK = {
 }
 # What it is doing, in the words the voice is told: the places' own, and what it does wherever it is.
 DOING = {act: label for place in PLACES.values() for act, label in place["acts"].items()} | {
-    "face": "相手と話している",
-    "listen": "相手の話を聞いている",
+    "face": "相手のすぐ前で向き合っている",
     "stand": "立っている",
 }
 
@@ -232,9 +231,9 @@ class Body:
 
     A walk is told as where it began, where it goes and how long ago it began: the pages work out the rest by the
     same rules (route, SPEED), so the creature is in the same place on all of them, and a page that comes in late is
-    told the same. What moves it: its own life when nobody talks; a person speaking (it turns to us), the voice
-    speaking (to the front), a question with opus (to the desk); and what the voice's words or the voice itself ask
-    for (``move``).
+    told the same. What moves it: its own life; a question with opus (to the desk); and what the voice's words or
+    the voice itself ask for (``move``). Being spoken to and speaking do not: it talks from wherever it is, whatever
+    it is doing, and comes to the front only when that is what it was asked to do.
     """
 
     def __init__(self, send, note=None) -> None:
@@ -245,8 +244,8 @@ class Body:
         self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
         self.place: str | None = None  # where it is going (or is): None, standing where it stopped
         self.began = time.monotonic()
-        # life: busy with itself; talk: in a conversation; think: at the desk while opus answers;
-        # away: gone to do what it said it would, and talking from there
+        # life: busy with itself, talking or not; think: at the desk while opus answers; away: gone to do what
+        # it said it would; talk: come to the front, to whoever it talks with
         self.act, self.mode = "read", "life"
         self.expression, self.expression_until = "neutral", 0.0
         self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
@@ -302,13 +301,15 @@ class Body:
         return self.place == place
 
     async def live(self) -> None:
-        """Its own life, while the room lasts: a place, something to do there, a while, and again; and back to
-        that once the talk has been quiet a while."""
+        """Its own life, while the room lasts, talk or no talk: a place, something to do there, a while, and again.
+        What it went to do because it said so, it stays at until the talk has been quiet a while, and then goes
+        back to this."""
         next_at = time.monotonic() + 4
         while True:
             await asyncio.sleep(0.5)
             now = time.monotonic()
-            if self.mode != "life" and not self.thinking and now - self.last_talk > QUIET and now > self.talk_until:
+            # Quiet since the last word heard, and since the voice's own words came to their end (talk_until).
+            if self.mode != "life" and not self.thinking and now - max(self.last_talk, self.talk_until) > QUIET:
                 self.note("話が途切れたので、自分のことに戻った", False)
                 await self._stop("stand", "life")
                 next_at = now + 1
@@ -323,27 +324,19 @@ class Body:
             next_at = now + 3 * walk + 5 + random.random() * 6
 
     # What goes on in the conversation.
-    async def heard(self) -> None:
-        """A person speaks: it stops what it is doing and turns to us, where it is."""
+    def heard(self) -> None:
+        """A person speaks. It goes on with what it is doing: it talks from wherever it is, whatever it is at."""
         self.last_talk = time.monotonic()
-        if self.mode in ("life", "away"):
-            self.note(f"話しかけられて、{self._leaving()}立ち止まった", False)
-            await self._stop("listen", "talk")
 
-    async def said(self, text: str) -> None:
-        """The voice speaks: to the front (unless a question is still with opus, or it has gone to do something)."""
+    def said(self, text: str) -> None:
+        """The voice speaks, for about as long as the words take. That moves it nowhere either."""
         now = time.monotonic()
         self.last_talk = now
         self.talk_until = max(self.talk_until, now) + len(text) * 0.13
-        if self.thinking or self.mode == "away":
-            return
-        if self.mode == "talk" and self._at("front"):
-            return
-        self.note("話すために、相手のすぐ前へ向かった", False)
-        await self._go("front", "face", "talk")
 
     async def asking(self, on: bool) -> None:
-        """A question is with opus: to the desk, until the answer is said."""
+        """A question is with opus: to the desk, where it stays through the answer, until something else is asked of
+        it or the talk has been quiet a while (live)."""
         if on == self.thinking:
             return
         self.thinking = on
@@ -352,31 +345,25 @@ class Body:
             self.note("裏の係の答えを待つあいだ、机で調べものをすることにした", False)
             await self._go("desk", "research", "think")
 
-    def _leaving(self) -> str:
-        """What it stops when it is spoken to, in words to go before "立ち止まった"."""
-        if self.place is not None and not self.arrived():
-            return f"{PLACES[self.place]['name']}へ向かうのをやめて"
-        return f"{DOING[self.act]}のをやめて" if self.act in WHERE and self.act != "face" else ""
-
     def _going(self, act: str) -> str:
         return "相手のすぐ前へ向かった" if act == "face" else f"{DOING[act]}ため、{PLACES[WHERE[act]]['name']}へ向かった"
 
-    async def move(self, event: dict, own: bool = False) -> None:
-        """What the voice's words, or the voice itself (``own``), ask for (``event``): something to do, which is
-        done at its place, and a face."""
+    async def move(self, event: dict) -> None:
+        """What the voice's words, or the voice itself, ask for (``event``): something to do, which is done at its
+        place, and a face. Written down the same whichever asked: either way it is what the voice meant to do."""
         if event.get("expression"):
             self.expression, self.expression_until = event["expression"], time.monotonic() + 4
         act = event.get("do")
         if act and not (WHERE[act] == self.place and act == self.act):  # else what it is doing already: left as it is
-            place, by = WHERE[act], "自分で決めて" if own else "言ったことに合わせて体が動き"
+            place = WHERE[act]
             self.last_talk = time.monotonic()
             if place == self.place:
                 # Where it is, or is on its way to: something else to do there, and its own to be at from now on, as
                 # if it had set out for it (think: once the answer is said, it stays). The walk goes on as it was.
                 self.act, self.mode = act, "talk" if place == "front" else "away"
-                self.note(f"{by}、{DOING[act]}ことにした", True)
+                self.note(f"{DOING[act]}ことにした", True)
             else:
-                self.note(f"{by}、{self._going(act)}", True)
+                self.note(self._going(act), True)
                 await self._go(place, act, "talk" if place == "front" else "away")
                 return
         await self._tell()
