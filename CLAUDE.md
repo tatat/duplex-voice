@@ -18,7 +18,6 @@
 
 - 1 機能につき 1 ブランチ、1 PR。その機能の修正、追加、関連する実験は同じブランチに入れる。
 - コミットの粒度は任意。確認なしでコミットしてよい。
-- PR を開くのは、サーバーとページを合わせて機能全体が動くことを確認してから。それまでは作らないか、下書きにする。
 - 未マージの PR に依存する変更は、スタックした PR にしてもよい。スタックにする場合は、GitHub CLI の拡張 `gh stack`（github/gh-stack）で登録する（`gh stack init 下のブランチ ... 上のブランチ`、`gh stack submit --auto`）。
 - 動作や設定を変えるコミット（コード、Dockerfile、Terraform、依存）の前に、毎回、依頼がなくても別ベンダーのモデルによるレビューを受ける。
   - Claude Code のプラグイン cross-model-review（[tatat/cross-model-review](https://github.com/tatat/cross-model-review)）のスキル `cross-model-review:review` を使う。未コミットの差分を Codex CLI（使えなければ GitHub Copilot CLI）に渡してレビューさせる。
