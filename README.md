@@ -79,6 +79,8 @@ uv sync
 
 http://127.0.0.1:8787 を開く。ページを変更しながら確認するときは、サーバーを起動したまま `cd web && npm run dev` で Vite から配信する（サーバーの URL は `DUPLEX_SERVER` で指定。既定は `http://127.0.0.1:8787`）。
 
+部屋の描画だけを確認するときは、`npm run dev` で配信される `/room.html` を開く。部屋を単体で表示し、会話が部屋に送る呼び出し（発話、Opus への問い合わせ中の動作、場所や動作の指示、サーバーが保持する位置）をボタンから実行する。サーバーは不要。ビルドの出力には含まれない。
+
 - AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える認証情報が必要。`--aws-profile`（未指定なら `AWS_PROFILE` か既定）のプロファイルを botocore が読み込む（`aws login`、SSO にも対応）。
 - Claude：既定は Anthropic の API（`ant auth login` か `ANTHROPIC_API_KEY`）。`--claude bedrock` で Bedrock 経由になる。
 - `--live` には OpenAI の API キーが必要（`OPENAI_API_KEY` か、macOS のキーチェーン項目 `duplex-voice-openai`）。
