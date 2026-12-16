@@ -1,4 +1,4 @@
-# A trial of docs/cognito.md, without Entra ID: people in a Cognito user pool, and a second Runtime that lets
+# docs/cognito.md: people in a Cognito user pool, and a second Runtime that lets
 # in whoever brings a token from it. The Runtime in main.tf (AWS_IAM) stays, for scripts that sign as the AWS
 # identity (scripts/room_client.py --runtime): one Runtime takes either signatures or tokens, not both.
 #
