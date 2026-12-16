@@ -204,7 +204,7 @@ uv run pytest                                 # テスト
   - `prompts.py` モデルに渡す文面
 - `tests/` 記録・要約・小さな部品のテスト
 - `duplex_voice/live.py` GPT-Live の中継
-- `duplex_voice/expert.py` 裏で考える係（Opus）。GPT-Live と Nova Sonic のどちらからも聞かれる。[Strands Agents](https://strandsagents.com/) のエージェントで、使えるツールは `tools()` が返す関数（`strands.tool`）。ツールを足すときは、関数を書いてその一覧に入れる
+- `duplex_voice/expert.py` 裏で考える係（Opus）。GPT-Live と Nova Sonic のどちらからも聞かれる。[Strands Agents](https://strandsagents.com/) のエージェントで、使えるツールは `tools()` が返す関数（`strands.tool`）。ツールを足すときは、関数を書いてその一覧に入れる。会話する係（Nova Sonic）は Strands に移していない（[docs/strands-sonic.md](docs/strands-sonic.md)）
 - `duplex_voice/voice.py` 声のモデルに共通の人物設定と話す速さ
 - `duplex_voice/tts.py` VOICEVOX（手元、または Lambda の URL）と Polly
 - `duplex_voice/recognizers.py` Whisper と Transcribe
