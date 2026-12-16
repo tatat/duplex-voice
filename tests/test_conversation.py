@@ -93,8 +93,13 @@ def written(monkeypatch):
         for delta in reply["deltas"]:
             yield delta
 
+    async def direct(turns):  # Haiku, asked what the creature should do on what is said: by default, nothing
+        reply.setdefault("directed", []).append(turns)
+        return reply.get("move")
+
     monkeypatch.setattr(conversation_module.llm, "fast", fast)
     monkeypatch.setattr(conversation_module.llm, "base_prompt", lambda persona: "")
+    monkeypatch.setattr(conversation_module.character, "direct", direct)
     return reply
 
 
@@ -126,19 +131,49 @@ def test_a_turn_is_answered_a_phrase_at_a_time(written):
 
 def test_the_creature_is_told_of_from_here_and_goes_on_with_what_it_is_doing_as_the_conversation_goes(written):
     async def scenario():
+        written["move"] = {"type": "character", "do": "tea"}
         made, socket = await begun(Recognizer())
         assert [(m["to"], m["act"], m["mode"]) for m in socket.creature()] == [(None, "read", "life")]  # where a conversation finds it
-        assert made.body and not made.body.last_talk
+        talk = made.talk
+        assert talk and not talk.body.last_talk
         await turn(made)
-        heard = made.body.last_talk
-        assert heard and not made.body.talk_until  # spoken to: when is kept, for how long it stays at what it went to do
+        heard = talk.body.last_talk
+        assert heard and not talk.body.talk_until  # spoken to: when is kept, for how long it stays at what it went to do
+        # The model is told where its body is, with what was said; what is kept of the conversation is the words alone.
+        assert written["told"][-1]["content"] == "今日はいい天気だね\n<system-reminder>あなたの体のいま：ソファにいる。していること：本を読む</system-reminder>"
+        assert made.history[-1] == {"role": "user", "content": "今日はいい天気だね"} and talk.turns[-1]["text"] == "今日はいい天気だね"
         unit = next(m["id"] for m in socket.sent if "id" in m)
+        assert len(socket.creature()) == 1  # nothing said yet, as far as the page has played
         await made._control({"type": "played", "id": unit, "done": False})
-        told = len(socket.creature())
-        assert told == 1 and made.body.talk_until > heard  # and answering: it is where it was, at what it was at
+        assert talk.body.talk_until > heard and talk.turns[-1] == {"role": "assistant", "text": "そうだね。"}  # as it begins to be heard
+        # Haiku reads what was said for something to go and do, and that is done, and kept with what was said.
+        async with asyncio.timeout(2):
+            while talk.director and talk.director.busy:
+                await asyncio.sleep(0)
+        told = socket.creature()
+        assert (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
+        assert [t["text"] for t in written["directed"][0]] == ["今日はいい天気だね", "そうだね。"]
+        assert talk.turns[-1]["events"] == ["お茶を淹れるため、キッチンへ向かった"]
+        # A piece of a phrase that comes without words (the rest of one being made) is nothing said: Haiku is not asked again.
+        made.units[99] = ""
+        await made._control({"type": "played", "id": 99, "done": False})
+        assert len(written["directed"]) == 1 and talk.director and not talk.director.busy
+        # While the deep model writes, the creature is at its desk: once the turn it writes for is taken as over.
+        guess = conversation_module.Draft(AUDIO)
+        async with made._desk(guess):
+            await asyncio.sleep(0)
+            assert socket.creature()[-1]["mode"] == "away" and not talk.waiting  # a guess: nobody is asked yet
+            guess.committed.set()
+            async with asyncio.timeout(2):
+                while socket.creature()[-1]["mode"] != "think":
+                    await asyncio.sleep(0)
+            assert socket.creature()[-1]["to"] == "desk" and talk.waiting == 1
+        assert not talk.waiting and not talk.body.thinking
+        count = len(socket.creature())
         await made._control({"type": "stop"})
         await asyncio.sleep(0)
-        assert made.body is None and len(socket.creature()) == told and not made._tasks  # its life ends with the conversation
+        assert made.talk is None and len(socket.creature()) == count and not made._tasks  # its life ends with the conversation
+        assert talk.life is None
 
     asyncio.run(scenario())
 
@@ -286,7 +321,7 @@ def test_an_answer_begun_before_more_of_the_last_reply_was_heard_is_written_agai
         written["gate"].set()
         await made._spawn(made._deliver(draft))
         assert written["asked"] == 3  # asked again, for the conversation as it was heard
-        assert written["told"][-2:] == [{"role": "assistant", "content": "そうだね。"}, {"role": "user", "content": "今日はいい天気だね"}]
+        assert written["told"][-2]["content"] == "そうだね。" and written["told"][-1]["content"].startswith("今日はいい天気だね\n<system-reminder>")
         assert [m["text"] for m in socket.sent if "id" in m][-1] == "いいね。"
 
     asyncio.run(scenario())

@@ -96,6 +96,7 @@ export type LiveEvent =
   | ({ type: "session.input_transcript.delta" } & Transcript)
   | ({ type: "session.output_transcript.delta" } & Transcript)
   | { type: "opus" }
+  | { type: "talk.started"; id: string } // GPT-Live: what the server calls its record of the conversation (live.py, TALKS)
   | { type: "session.delegation.created"; delegation: { id: string; target: string } }
   | { type: "session.closed"; usage?: { seconds?: number }; reason?: string }
   | { type: "error"; error?: { message?: string } }

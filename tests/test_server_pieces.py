@@ -68,6 +68,7 @@ def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_mod
         monkeypatch.setattr(character, "direct", direct)
         creature = live.Creature(send)
         await creature.start()
+        assert told.pop(0) == {"type": "talk.started", "id": creature.id} and live.TALKS[creature.id] is creature.talk
         assert [(s["to"], s["mode"]) for s in told] == [(None, "life")]
         assert await creature.given("not json") is None and await creature.given("[1]") is None and len(told) == 1
         await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "お茶ほしいな"}))
@@ -81,16 +82,24 @@ def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_mod
         assert over == {"type": live.OVER, "delegation_id": "d1"} and not creature.body.thinking
         await creature.given(json.dumps({"type": "session.output_transcript.delta", "delta": "お茶淹れてくるね。"}))
         assert told[-1]["to"] == "desk" and creature.body.talk_until  # nor does speaking move it
-        while creature.director.busy:
+        while creature.director and creature.director.busy:
             await asyncio.sleep(0)
         assert [turn["role"] for turn in asked[0]] == ["user", "assistant"] and asked[0][-1]["text"] == "ちょっと待ってねお茶淹れてくるね。"
         assert (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
         await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "あ" * (live.KEPT + 500)}))
         for k in range(live.ASKED + 3):
             await creature.given(json.dumps({"type": "session.delegation.created", "delegation": {"id": f"q{k}", "target": "client"}}))
-        assert len(creature.turns[-1]["text"]) == live.KEPT and len(creature.asked) <= live.ASKED  # whatever a page sends, so much is kept
+        for _ in range(3):  # a turn gone on with, as one too long at once
+            await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "い" * live.KEPT}))
+        last = creature.talk.turns[-1]
+        assert (
+            len(last["text"]) == len(last["sonic"]) == live.KEPT and last["text"][-1] == "い" and len(creature.asked) <= live.ASKED
+        )  # whatever a page sends, so much is kept
+        # What happened in the room is kept with what was said, for whoever is asked about the conversation.
+        assert "出来事: お茶を淹れるため、キッチンへ向かった" in creature.talk.script()[1]["text"]
+        life = creature.talk.life
         await creature.close()
-        assert creature.life is not None and creature.life.cancelled()
+        assert life is not None and life.cancelled() and creature.id not in live.TALKS
 
     asyncio.run(scenario())
 
@@ -148,9 +157,10 @@ def test_a_session_passed_along_moves_the_creature_and_keeps_what_is_for_this_se
             await page.close()
         assert [event["type"] for event in reached] == ["session.output_transcript.delta", "session.commentary.append"]  # not what was for this server
         kinds = [event["type"] for event in told]
-        assert kinds[:2] == ["session.started", "character.state"]  # the creature, once the session is there
+        assert kinds[:3] == ["session.started", "talk.started", "character.state"]  # this server's own, once the session is there
         assert [e["type"] for e in told if e["type"] != "character.state"] == [  # the session's events, as they came
             "session.started",
+            "talk.started",
             "session.input_transcript.delta",
             "session.delegation.created",
             "session.output_transcript.delta",
@@ -417,6 +427,48 @@ def test_opus_is_asked_no_further_for_a_page_that_has_left(monkeypatch, parts):
             response.close()  # as a page does that ends its call: the request is given up
             async with asyncio.timeout(2):
                 await closed.wait()
+
+    asyncio.run(scenario())
+
+
+def test_opus_is_asked_from_what_this_server_keeps_of_the_conversation_where_the_page_says_which(monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from duplex_voice import expert
+
+    async def scenario():
+        shown: list[list[dict]] = []
+
+        async def think(turns, question="", tell=None):
+            shown.append(turns)
+            yield "はい。"
+
+        async def send(state):
+            pass
+
+        monkeypatch.setattr(expert, "think", think)
+        creature = live.Creature(send)
+        await creature.start()
+        await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "いま何してるの？"}))
+        creature.talk.happened("お茶を淹れるため、キッチンへ向かった", True)
+        app = web.Application()
+        app.add_routes(live.routes())
+        async with TestClient(TestServer(app)) as client:
+            page = [{"role": "user", "text": "いま何してるの"}]
+            ahead = [*page, {"role": "assistant", "text": "うん"}, {"role": "user", "text": "富士山の高さは？"}]  # words not here yet
+            again = [*page, {"role": "assistant", "text": "うん"}, *page]  # the same words once more, not here yet either
+            for said in (
+                {"turns": page, "talk": creature.id},
+                {"turns": page, "talk": "nobody's"},
+                {"turns": page},
+                {"turns": ahead, "talk": creature.id},
+                {"turns": again, "talk": creature.id},
+            ):
+                assert await (await client.post("/api/live/delegate", json=said)).text() == '{"text": "はい。"}\n'
+        await creature.close()
+        # Its own record, with what happened in the room; and the page's, where it names none that is kept here, or
+        # has more of the conversation than has reached here.
+        assert shown == [[{"role": "user", "text": "いま何してるの？\n出来事: お茶を淹れるため、キッチンへ向かった"}], page, page, ahead, again]
 
     asyncio.run(scenario())
 

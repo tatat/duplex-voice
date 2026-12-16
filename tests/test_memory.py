@@ -6,9 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from duplex_voice import llm
-from duplex_voice.nova import memory as memory_module
-from duplex_voice.nova.memory import Memory
-from duplex_voice.nova.transcript import Transcript
+from duplex_voice import memory as memory_module
+from duplex_voice.memory import Memory
+from duplex_voice.transcript import Transcript
 
 
 class Haiku:
@@ -124,7 +124,7 @@ def test_those_who_come_in_together_are_given_one_summary(haiku):
         assert first == second == "ここまでの話" and len(fake.asked) == 1
         assert await memory.recalled(8) == "ここまでの話" and len(fake.asked) == 1  # and whoever comes next, while it still holds
         asked = fake.asked[0]
-        assert asked["system"] == memory_module.prompts.RECAP and "話した人: A：発言0" in asked["messages"][0]["content"]
+        assert asked["system"] == memory_module.RECAP and "話した人: A：発言0" in asked["messages"][0]["content"]
 
     asyncio.run(run())
 

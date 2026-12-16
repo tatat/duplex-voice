@@ -3,7 +3,7 @@ and the pages are told (Body): they draw it, and decide nothing.
 
 What it goes and does on its words is the fast model's to say: after each thing the voice says, Haiku reads the last
 few turns and names something to do, and a face, or nothing (Director). The voice models are given no
-tool for it, so that their timing stays their own (but for Nova Sonic, where asked: SPEC).
+tool for it, so that their timing stays their own (but for Nova Sonic, where asked: OWN).
 
 The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
 here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
@@ -59,24 +59,18 @@ SCHEMA: dict[str, object] = {
 }
 TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
-# For Nova Sonic, when it moves the creature itself (--sonic-body sonic, both): the same tool, as its own.
-SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
+# For a voice that moves the creature itself (Nova Sonic with --sonic-body sonic, both): the same tool, as its own.
+OWN = _description("自分の")
 # And one by which it finds out how things are around it (--sonic-body both), its body being moved by others too:
 # nothing can be written into its conversation without its answering aloud, but what a tool it called comes back
 # with, it knows. What comes back is what has happened since it was last told, as it was written down, and how
-# things are now (Session.seen).
+# things are now (Talk.seen).
 # It is told of the tool by this description alone, and in Japanese: so told, it calls it when it is asked about
 # itself; told in English, or told when to call it, it did not, or called it at every turn. The description says
 # what it is asked in the words it is asked in (where it is, what it is doing): one that spoke of "how things are
 # with the room" instead was called in one conversation of three.
 LOOK = "look_around"
-SPEC_LOOK = {
-    "toolSpec": {
-        "name": LOOK,
-        "description": "自分の体がいま部屋のどこにいて、何をしているか、少し前から部屋で何が起きたかを確かめる。",
-        "inputSchema": {"json": json.dumps({"type": "object", "properties": {}})},
-    }
-}
+LOOKING = "自分の体がいま部屋のどこにいて、何をしているか、少し前から部屋で何が起きたかを確かめる。"
 # What it is doing, in the words the voice is told: the places' own, and what it does wherever it is.
 DOING = {act: label for place in PLACES.values() for act, label in place["acts"].items()} | {
     "face": "相手のすぐ前で向き合っている",
