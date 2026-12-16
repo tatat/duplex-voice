@@ -379,7 +379,6 @@ export class Conversation {
     const doings = this.view.doings.map((doing) => (going.has(doing.id) ? { ...doing, took: going.get(doing.id)! } : doing));
     const last = [...this.doing.values()].at(-1);
     this.store.set({ doings, busy: last ? `・ ${doings.find((doing) => doing.id === last.id)?.text.slice(0, 40) ?? ""}` : "" });
-    void this.scene.thinking([...this.doing.keys()].some((key) => key.startsWith("ask-"))); // a question with opus: off to the desk
     if (this.doing.size && !this.tick) this.tick = setInterval(this.ticking, 100);
     else if (!this.doing.size && this.tick) {
       clearInterval(this.tick);

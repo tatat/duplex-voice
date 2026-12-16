@@ -1,9 +1,11 @@
 """GPT-Live: OpenAI's full-duplex voice model talks, Claude Opus thinks behind it (expert.py).
 
-The page connects its microphone and speaker to GPT-Live over WebRTC. This
-server only starts the session (the OpenAI key stays here) and answers what the
-voice model delegates: the page sends the transcript so far, Opus writes the
-facts, and the page hands them to the voice model to say.
+The page reaches GPT-Live through this server (a WebSocket, passed along) or by
+itself over WebRTC. This server starts the session (the OpenAI key stays here)
+and answers what the voice model delegates: the page sends the transcript so
+far, Opus writes the facts, and the page hands them to the voice model to say.
+It also moves the creature in the page's room (Creature), on what passes between
+the page and the model: over WebRTC, where that passes it by, the page tells it.
 
 The OpenAI key comes from ``OPENAI_API_KEY``, or from the macOS keychain item
 ``duplex-voice-openai``.
@@ -16,6 +18,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import time
 from collections.abc import Coroutine
 from typing import Any
@@ -72,11 +75,128 @@ def _config(model: str, asked: dict, pace: str = "normal") -> dict:
     }
 
 
+OVER = "delegation.over"  # from the page, for this server only: a question handed over is no longer being answered
+FROM_PAGE = {"session.commentary.append", OVER}  # what a page sends that the creature is moved by
+KEPT, ASKED = 2000, 16  # as much of a turn as is kept (characters), and as many questions as are held to be open
+_SENTENCE = re.compile(r"[。！？!?]")
+
+
+class Creature:
+    """The creature in the room of one conversation's page (character.py): where it is, decided here and told to the page.
+
+    ``event`` is given what passes between the page and the model, either way: what was heard and what is said turn
+    it to us and bring it to the front, a question handed over sends it to the desk until the answer begins to be
+    passed on, and Haiku reads each sentence said for something to go and do.
+    """
+
+    def __init__(self, send) -> None:
+        self.send = send
+        self.body = character.Body(send)
+        self.director = character.Director(self.body.move)
+        self.turns: list[dict] = []
+        self.asked: set[str] = set()  # the questions handed over and not yet answered
+        self.life: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        await self.send(self.body.state())
+        self.life = asyncio.ensure_future(self.body.live())
+
+    async def close(self) -> None:
+        if self.life:
+            self.life.cancel()
+            await asyncio.gather(self.life, return_exceptions=True)
+        await self.director.close()
+
+    def _note(self, role: str, text: str) -> None:
+        if self.turns and self.turns[-1]["role"] == role:
+            self.turns[-1]["text"] = (self.turns[-1]["text"] + text)[-KEPT:]
+        else:
+            self.turns.append({"role": role, "text": text[-KEPT:]})
+            del self.turns[:-6]  # as many as Haiku is shown
+
+    async def event(self, event: dict) -> None:
+        kind, delta = event.get("type"), event.get("delta")
+        if kind == "session.input_transcript.delta" and isinstance(delta, str):
+            self._note("user", delta)
+            await self.body.heard()
+        elif kind == "session.output_transcript.delta" and isinstance(delta, str):
+            self._note("assistant", delta)
+            await self.body.said(delta)
+            # Its words come a few characters at a time: Haiku is asked as a sentence ends.
+            if _SENTENCE.search(delta):
+                self.director.said(self.turns)
+        elif kind == "session.delegation.created":
+            delegation = event.get("delegation")
+            if isinstance(delegation, dict) and delegation.get("target") == "client" and isinstance(delegation.get("id"), str):
+                if len(self.asked) >= ASKED:  # more than a conversation has: the oldest are taken to be over
+                    self.asked.clear()
+                self.asked.add(delegation["id"])
+                await self.body.asking(True)
+        elif kind in ("session.commentary.append", OVER):
+            self.asked.discard(str(event.get("delegation_id")))
+            if not self.asked:
+                await self.body.asking(False)
+
+    async def given(self, text: str, of: set[str] | None = None) -> dict | None:
+        """``event``, on a message as it came (of the kinds ``of`` only, where it is given: a page is not taken at
+        its word for what the model says); what does not read as one is nobody's, and what goes wrong with it is not
+        the conversation's to end on. The message as read, or None."""
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        if of is not None and event.get("type") not in of:
+            return event
+        try:
+            await self.event(event)
+        except ConnectionError:
+            raise  # the page has gone
+        except Exception as error:  # noqa: BLE001 - the conversation goes on without it
+            print(f"  (the creature was not moved: {type(error).__name__}: {error})", flush=True)
+        return event
+
+
+def _in_turn(*sends):
+    """Each of ``sends``, and only one of them at a time: a page is written to by what comes down for it, by the
+    creature's own life and by what moves the creature, each a task of its own."""
+    writing = asyncio.Lock()
+
+    def one(send):
+        async def sent(data) -> None:
+            async with writing:
+                await send(data)
+
+        return sent
+
+    return [one(send) for send in sends]
+
+
+async def _creature(request: web.Request) -> web.WebSocketResponse:
+    """The creature of a conversation that goes over WebRTC, which this server does not see: the page passes on here
+    what it is sent and what it sends (the events ``Creature`` reads), and is told where the creature is."""
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    creature = Creature(*_in_turn(ws.send_json))
+    try:
+        await creature.start()
+        async for message in ws:
+            if message.type == aiohttp.WSMsgType.TEXT:
+                await creature.given(message.data)
+    except ConnectionError:
+        pass
+    finally:
+        await creature.close()
+    return ws
+
+
 async def _relay(request: web.Request) -> web.WebSocketResponse:
     """A session over WebSockets, passed along: lost packets are sent again, so nothing has to be patched over.
 
     Up: the page's microphone as binary PCM (16-bit, 24 kHz), and its commands as JSON.
-    Down: the voice as binary PCM, and every other event as the JSON it came as.
+    Down: the voice as binary PCM, and every other event as the JSON it came as; and where the creature is
+    (``character.state``), which is this server's own.
     """
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
@@ -106,6 +226,9 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
             await ws.send_json({"type": "error", "error": {"message": f"GPT-Live を始められません（{error.status}）"}})
             return ws
         await upstream.send_json({"type": "session.start", "session": session})
+        # The page is written to by what comes down and by the creature, which moves by itself too: one at a time.
+        send_json, send_str, send_bytes = _in_turn(ws.send_json, ws.send_str, ws.send_bytes)
+        creature = Creature(send_json)
 
         async def up() -> None:
             # The microphone may not come faster than it is spoken (1.2 times, bursts of 5 s):
@@ -120,7 +243,9 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
                     allowance -= seconds
                     await upstream.send_str('{"type":"session.input_audio.append","audio":"' + base64.b64encode(message.data).decode() + '"}')
                 elif message.type == aiohttp.WSMsgType.TEXT:
-                    await upstream.send_str(message.data)
+                    event = await creature.given(message.data, FROM_PAGE)
+                    if not (event and event.get("type") == OVER):
+                        await upstream.send_str(message.data)
 
         async def down() -> None:
             async for message in upstream:
@@ -129,12 +254,16 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
                 if '"session.output_audio.delta"' in message.data[:200] or message.data.startswith('{"delta"'):
                     event = json.loads(message.data)
                     if event.get("type") == "session.output_audio.delta":
-                        await ws.send_bytes(base64.b64decode(event["delta"]))
+                        await send_bytes(base64.b64decode(event["delta"]))
                         continue
                 elif '"session.started"' in message.data[:200]:
                     voice = session["audio"]["output"]["voice"]
                     print(f"live session {json.loads(message.data)['session']['id']}  {session['model']}  {voice}  websocket", flush=True)
-                await ws.send_str(message.data)
+                    await send_str(message.data)
+                    await creature.start()  # after the page has been told the session is there
+                    continue
+                await send_str(message.data)
+                await creature.given(message.data)
 
         tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(down())]
         try:
@@ -142,7 +271,9 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
         finally:
             for task in tasks:
                 task.cancel()
-            for ended in await asyncio.gather(*tasks, return_exceptions=True):
+            ends = await asyncio.gather(*tasks, return_exceptions=True)
+            await creature.close()  # before the page is written to again: nothing of the creature's is on its way then
+            for ended in ends:
                 if isinstance(ended, Exception) and not isinstance(ended, ConnectionError):  # not just one side gone
                     print(f"live session broke: {type(ended).__name__}: {ended}", flush=True)
                     if not ws.closed:
@@ -249,19 +380,6 @@ async def _delegate(request: web.Request) -> web.StreamResponse:
     return response
 
 
-async def _move(request: web.Request) -> web.Response:
-    """What the creature in the page's room is to do on what GPT-Live said last (character.py): an event, or null."""
-    turns = _turns(await _asked(request))
-    began = time.monotonic()
-    try:
-        moved = await _while_there(request, character.direct(turns))
-    except ConnectionError:
-        return web.json_response(None)  # to nobody
-    if moved:
-        print(f"  {time.monotonic() - began:5.2f} s  [move] {json.dumps({k: v for k, v in moved.items() if k != 'type'}, ensure_ascii=False)}", flush=True)
-    return web.json_response(moved)
-
-
 async def _log(request: web.Request) -> web.Response:
     """A line from the page: who said what, and how long the reply took."""
     print(str((await _asked(request)).get("line", ""))[:2000], flush=True)
@@ -272,7 +390,7 @@ def routes() -> list[web.RouteDef]:
     return [
         web.post("/api/live/session", _session),
         web.get("/ws/live", _relay),
+        web.get("/ws/live/creature", _creature),
         web.post("/api/live/delegate", _delegate),
         web.post("/api/live/log", _log),
-        web.post("/api/live/move", _move),
     ]

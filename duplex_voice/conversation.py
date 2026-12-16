@@ -20,6 +20,7 @@ Server -> browser
     binary: uint32 length, JSON {"id", "text", "model", "aside"}, PCM16 mono at 24 kHz
     {"type": "pause"} / {"type": "resume"} / {"type": "clear"}
     {"type": "timing", "wait": s, "asr": s, "commit_ms": ms, "model": str}
+    {"type": "character.state", ...}   where the creature in the page's room is (character.py, Body)
     {"type": "error", "message": str}
 """
 
@@ -36,7 +37,7 @@ from typing import Any
 
 import numpy as np
 
-from . import llm
+from . import character, llm
 from .text import BACKCHANNEL, NOISE, phrases, turn_state
 from .tts import SAMPLE_RATE
 from .vad import Endpointer
@@ -147,6 +148,7 @@ class Conversation:
         self._tasks: set[asyncio.Task] = set()
         self.started = False
         self.next_id = 0  # not begun again with a conversation: the page may still hold the last one's voice
+        self.body: character.Body | None = None  # the creature in the page's room, while a conversation goes on
         self._reset()
 
     def _reset(self) -> None:
@@ -172,6 +174,9 @@ class Conversation:
     async def _send(self, **message) -> None:
         async with self._lock:
             await self.ws.send_json(message)
+
+    async def _tell(self, state: dict) -> None:
+        await self._send(**state)
 
     async def _send_audio(self, text: str, pcm: np.ndarray, model: str = "", aside: bool = False) -> int:
         self.next_id += 1
@@ -241,13 +246,20 @@ class Conversation:
             self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona)
             self.started = True
             await self._send(type="state", state="idle")
+            # The creature: put where a conversation finds it, and left to its own life until it is talked to.
+            self.body = character.Body(self._tell)
+            await self._tell(self.body.state())
+            self._spawn(self.body.live())
         elif kind == "stop":
             await self._hush()
+            self.body = None
             await self._send(type="state", state="idle")
         elif kind == "played":
             unit = int(message["id"])
             if unit in self.units and unit not in self.heard:
                 self.heard.append(unit)
+                if self.body:
+                    await self.body.said(self.units[unit])  # as it begins to be heard
             if message.get("done"):
                 self.pending.discard(unit)
 
@@ -407,6 +419,8 @@ class Conversation:
                 if draft.kind != "speech":
                     return
                 await self._send(type="user", text=draft.text, final=False)
+                if self.body:
+                    await self.body.heard()
                 if (
                     state == "open"
                     and self.backchannel
@@ -572,6 +586,8 @@ class Conversation:
             if self.options.record_dir:
                 self._spawn(self._keep(self.options.record_dir, draft))
             await self._send(type="user", text=draft.text, final=True)
+            if self.body:
+                await self.body.heard()
             await self._send(type="assistant_start")
             await self._send(type="state", state="thinking")
             first, filler = True, 0 if self.options.opener in ("clip", "any") else self.options.filler_ms / 1000

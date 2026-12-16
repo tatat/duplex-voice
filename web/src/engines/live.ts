@@ -1,12 +1,13 @@
 // A model that listens and speaks by itself: GPT-Live (OpenAI, over WebRTC or a WebSocket through this server) or
 // Amazon Nova Sonic (a WebSocket to this server, or straight to the Runtime). The server starts the session and,
 // when the voice model hands a question over, answers it with Claude Opus; with GPT-Live the page passes the
-// answer back to be said, with Nova Sonic the server does.
+// answer back to be said, with Nova Sonic the server does. The server moves the creature in the room too: over
+// WebRTC, where the conversation does not go through it, the page passes on to it what it needs to know.
 
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
-import type { CharacterMove, LiveEvent, LiveStart, Transcript } from "../protocol";
+import type { LiveEvent, LiveStart, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
 import type { Engine } from "./engine";
 
@@ -34,6 +35,10 @@ interface Channel {
   onclose: unknown;
 }
 
+// What this server reads of a session, to move the creature by (live.py, Creature): passed on to it where the
+// session does not go through it.
+const TOLD = new Set(["session.input_transcript.delta", "session.output_transcript.delta", "session.delegation.created"]);
+
 // Before there is a way to the session.
 const NONE: Channel = { readyState: "closed", send() {}, close() {}, onclose: null };
 
@@ -43,6 +48,9 @@ interface Session {
   events: Channel;
   meter?: AudioContext;
   peer?: RTCPeerConnection;
+  /** Over WebRTC: the way to this server, which moves the creature (live.py, Creature), and what waits for it to open. */
+  creature?: WebSocket;
+  waiting?: string[];
   audio?: HTMLAudioElement;
   frame?: ReturnType<typeof setInterval>;
   stats?: ReturnType<typeof setInterval>;
@@ -70,8 +78,6 @@ export class Live implements Engine {
   private opus = false; // the next words come from what opus found
   private me: string | null = null; // what the room calls this page
   private earlier: number | null = null; // where the summary of what came before goes
-  private moveTimer: ReturnType<typeof setTimeout> | undefined;
-  private moving = false;
   // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
   // an engine is one conversation, and nothing of it is to reach the page once it is over, or the next one.
   private over = new AbortController();
@@ -135,31 +141,11 @@ export class Live implements Engine {
     turn.text += event.delta ?? "";
     if (event.end_ms != null) turn.end = event.end_ms;
     c.patchTurn(turn.key, { text: turn.text, models: turn.models, name: turn.name, ...(other == null ? {} : { other }) });
-    if (role === "assistant") {
-      c.scene.said(turn.key, turn.text, (turn.models ?? "").includes("opus"));
-      if (this.steady && /[。！？!?]/.test(event.delta ?? "")) this.moveSoon(); // Nova Sonic's server asks for itself
-    } else c.scene.heard(turn.key, turn.text, turn.name);
+    if (role === "assistant") c.scene.said(turn.key, turn.text, (turn.models ?? "").includes("opus"));
+    else c.scene.heard(turn.key, turn.text, turn.name);
     c.setState(role === "user" ? "hearing" : "speaking");
     clearTimeout(this.quiet);
     this.quiet = setTimeout(() => c.setState("idle"), 1200);
-  }
-
-  // What the creature in the room is to do on what GPT-Live has just said (character.py, by Haiku): asked as a
-  // sentence ends (its words come a few characters at a time: asked on every pause, the same turn was asked again and
-  // again), one question at a time.
-  private moveSoon(): void {
-    clearTimeout(this.moveTimer);
-    this.moveTimer = setTimeout(async () => {
-      if (this.moving) return this.moveSoon();
-      this.moving = true;
-      try {
-        const turns = this.turns.slice(-6).map(({ role, text }) => ({ role, text }));
-        const response = await fetch("api/live/move", { method: "POST", body: JSON.stringify({ turns }), signal: this.over.signal });
-        const moved: CharacterMove | null = response.ok ? await response.json() : null;
-        if (moved && !this.dropped) void this.c.scene.event(moved);
-      } catch {} // the conversation goes on without it, or is over
-      finally { this.moving = false; }
-    }, 300);
   }
 
   private async delegated(delegation: { id: string; target: string }): Promise<void> {
@@ -192,15 +178,22 @@ export class Live implements Engine {
           first = false;
           if (this.live?.events.readyState !== "open") return;
           this.opus = true;
-          this.live.events.send(JSON.stringify({
+          const answer = JSON.stringify({
             type: "session.commentary.append", event_id: crypto.randomUUID(), delegation_id: delegation.id, content: text,
-          }));
+          });
+          this.live.events.send(answer);
+          this.aside(answer);
         }
       }
     } finally {
       // However it ended, the question is no longer being asked: without this its clock, and the creature at the
       // desk, would go on for the rest of the conversation.
       if (first && !this.dropped) c.activity({ text: "Opus の答えは届かなかった", key: `ask-${delegation.id}`, done: true });
+      // The server is told too, in words of this page's own (the session knows none for it): the creature it sent
+      // to the desk would otherwise sit there.
+      const over = JSON.stringify({ type: "delegation.over", delegation_id: delegation.id });
+      if (this.live?.creature) this.aside(over);
+      else if (this.live?.events.readyState === "open") this.live.events.send(over);
     }
   }
 
@@ -239,8 +232,18 @@ export class Live implements Engine {
     }
   }
 
+  // To this server only, where the session does not go through it (WebRTC).
+  private aside(text: string): void {
+    const { creature, waiting } = this.live ?? {};
+    if (creature?.readyState === 1) creature.send(text);
+    // The session may be there first, and a question handed over before the way is open would never be known of:
+    // kept until it is (the latest only, should it never open).
+    else if (creature?.readyState === 0 && waiting) waiting.push(text) > 200 && waiting.shift();
+  }
+
   private event(event: LiveEvent): void {
     const { c } = this;
+    if (TOLD.has(event.type)) this.aside(JSON.stringify(event));
     if (event.type === "room.members") c.members(event, this.me);
     else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
@@ -312,7 +315,6 @@ export class Live implements Engine {
     if (gone()) return;
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
     // phrase at once, and says when what is waiting should be thrown away.
-    c.scene.follow(!steady); // in a Nova Sonic room the server moves the creature, for everyone alike
     // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
     // Sound goes packed (Opus) where the browser can: this page's microphone to the room, which unpacks it for the
     // model and passes it on as it is; and the others' voices to this page. (Found out before the socket is there:
@@ -451,6 +453,15 @@ export class Live implements Engine {
     };
     for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
     channel.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
+    // The creature's server, which this conversation passes by: told what is said (event), it says where the
+    // creature is. Without it the conversation goes on, and the creature stays where it was.
+    const creature = (session.creature = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/live/creature`));
+    creature.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
+    session.waiting = [];
+    creature.onopen = () => {
+      session.waiting?.forEach((text) => creature.send(text));
+      session.waiting = undefined;
+    };
     channel.onclose = () => this.live === session && this.drop();
     // The channel can stay open while nothing gets through any more (the network changed, or went): the connection
     // itself says so.
@@ -538,6 +549,8 @@ export class Live implements Engine {
     ended.events.onclose = null;
     ended.events.close();
     ended.peer?.close();
+    if (ended.creature) ended.creature.onmessage = null;
+    ended.creature?.close();
     if (ended.audio) ended.audio.srcObject = null;
   }
 
@@ -547,7 +560,6 @@ export class Live implements Engine {
     this.over.abort();
     clearTimeout(this.closing);
     clearTimeout(this.quiet);
-    clearTimeout(this.moveTimer);
     this.release();
     this.c.left(this);
   }

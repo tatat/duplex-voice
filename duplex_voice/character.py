@@ -1,10 +1,13 @@
-"""The creature in the page's room, moved by the fast model: after each thing the voice says, Haiku reads the last
-few turns and names a place, something to do there, and a face, or nothing (Director). The voice models are given no
-tool for it: their timing stays their own.
+"""The creature in the page's room. Where it is and what it does is decided here, whichever model does the talking,
+and the pages are told (Body): they draw it, and decide nothing.
 
-The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read here so that the tool
-offers exactly what the page can draw. A call becomes one event for the pages, ``{"type": "character", ...}``
-(web/src/room/scene.ts, event).
+What it goes and does on its words is the fast model's to say: after each thing the voice says, Haiku reads the last
+few turns and names a place, something to do there, and a face, or nothing (Director). The voice models are given no
+tool for it, so that their timing stays their own (but for Nova Sonic, where asked: SPEC).
+
+The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
+here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
+which moves the body (Body.move).
 """
 
 from __future__ import annotations
@@ -76,7 +79,7 @@ BODY_TOOL = BODY.replace(
 
 
 def event(given) -> dict | None:
-    """What the pages are told, from what the model asked for: only names the page knows, and None for nothing at all."""
+    """What the body is to do (Body.move), from what the model asked for: only names the page knows, and None for nothing at all."""
     if isinstance(given, str):
         try:
             given = json.loads(given or "{}")
@@ -126,7 +129,7 @@ async def direct(turns: list[dict]) -> dict | None:
 
 class Director:
     """Asks ``direct`` after each thing the voice says, one question at a time: what comes in meanwhile is asked next,
-    the latest only. ``send(event)`` tells the pages. ``await close()`` when the conversation is over: the question
+    the latest only. ``send(event)`` is given what it answers. ``await close()`` when the conversation is over: the question
     being asked is the conversation's, and is not left to go on after it."""
 
     def __init__(self, send) -> None:
@@ -181,7 +184,7 @@ QUIET = 15.0  # seconds of quiet after which it goes back to its own life
 
 
 def route(start: dict, place: str) -> list[dict]:
-    """The way from where it stands to a place: by the middle of the room, unless the place is close (as web/src/room/scene.ts)."""
+    """The way from where it stands to a place: by the middle of the room, unless the place is close (as web/src/room/scene.ts works it out too)."""
     target = PLACES[place]
     near = ((target["i"] - start["i"]) ** 2 + (target["j"] - start["j"]) ** 2) ** 0.5 < NEAR
     return [{"i": start["i"], "j": start["j"]}] + ([] if near else [HUB]) + [{"i": target["i"], "j": target["j"]}]
@@ -199,7 +202,8 @@ def along(points: list[dict], walked: float) -> tuple[dict, bool]:
 
 
 class Body:
-    """The creature as everyone in a room sees it: where it is and what it does, decided here and told to every page.
+    """The creature as a conversation's pages see it (everyone in a room, the same): where it is and what it does,
+    decided here and told to every page.
 
     A walk is told as where it began, where it goes and how long ago it began: the pages work out the rest by the
     same rules (route, SPEED), so the creature is in the same place on all of them, and a page that comes in late is
@@ -214,7 +218,9 @@ class Body:
         self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
         self.place: str | None = None  # where it is going (or is): None, standing where it stopped
         self.began = time.monotonic()
-        self.act, self.mode = "read", "life"  # life, talk, think, away: as web/src/room/scene.ts
+        # life: busy with itself; talk: in a conversation; think: at the desk while opus answers;
+        # away: gone to do what it said it would, and talking from there
+        self.act, self.mode = "read", "life"
         self.expression, self.expression_until = "neutral", 0.0
         self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
 

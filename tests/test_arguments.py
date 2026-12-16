@@ -80,10 +80,10 @@ def test_an_engine_is_started_where_the_address_says(capsys):
 @pytest.mark.parametrize(
     ("argv", "there", "not_there"),
     [
-        ([], {"/ws"}, {"/ws/sonic", "/ws/live", "/api/live/delegate", "/api/live/move", "/invocations"}),
+        ([], {"/ws"}, {"/ws/sonic", "/ws/live", "/api/live/delegate", "/invocations"}),
         (["--live"], {"/ws/live", "/api/live/delegate", "/api/live/session"}, {"/ws", "/ws/sonic", "/invocations"}),
-        (["--sonic"], {"/ws/sonic"}, {"/ws", "/ws/live", "/api/live/delegate", "/api/live/move", "/invocations", "/ping"}),
-        (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, {"/ws/live", "/api/live/delegate", "/api/live/move"}),
+        (["--sonic"], {"/ws/sonic"}, {"/ws", "/ws/live", "/api/live/delegate", "/invocations", "/ping"}),
+        (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, {"/ws/live", "/api/live/delegate"}),
     ],
 )
 def test_only_the_engine_chosen_has_its_doors(argv, there, not_there):
