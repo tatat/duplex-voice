@@ -1,6 +1,6 @@
-# Nova Sonic を Strands に移せるか（2026-12-16 の検証）
+# Nova Sonic は Strands に移していない
 
-裏で考える係（Opus）は Strands のエージェントになった（[expert.py](../duplex_voice/expert.py)）。会話する係（Nova Sonic）も Strands の `BidiAgent` に移せるかを試した。
+裏で考える係（Opus）は Strands のエージェントになった（[expert.py](../duplex_voice/expert.py)）。会話する係（Nova Sonic）は、Strands の `BidiAgent` に移せるかを試したうえで、手書きのままにしてある。
 
 **結論：動くが、いまは移さない。** Strands の双方向機能が古い AWS の SDK にしか対応しておらず、つなぎ直しの時機も自分で決め直す必要がある。得るものが小さい。Strands が新しい SDK に対応したら、もう一度見る。
 
