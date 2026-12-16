@@ -1,6 +1,7 @@
 """Around the server: what a page may send it, the creature's moves, a room's session, the probe."""
 
 import asyncio
+import json
 from typing import Any, cast
 
 import pytest
@@ -45,6 +46,114 @@ def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
         while director.busy:
             await asyncio.sleep(0)
         assert asked == ["first", "second", "third"] and [event["do"] for event in told] == ["second", "third"]
+
+    asyncio.run(scenario())
+
+
+def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_model(monkeypatch):
+    async def scenario():
+        told: list[dict] = []
+        asked: list[list[dict]] = []
+
+        async def send(state):
+            told.append(state)
+
+        async def direct(turns):
+            asked.append(turns)
+            return {"type": "character", "go": "kitchen", "do": "tea"}
+
+        monkeypatch.setattr(character, "direct", direct)
+        creature = live.Creature(send)
+        await creature.start()
+        assert [(s["to"], s["mode"]) for s in told] == [(None, "life")]
+        assert await creature.given("not json") is None and await creature.given("[1]") is None and len(told) == 1
+        await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "お茶ほしいな"}))
+        assert told[-1]["act"] == "listen"
+        created = {"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}}
+        await creature.given(json.dumps(created))
+        assert (told[-1]["to"], told[-1]["mode"]) == ("desk", "think")
+        await creature.given(json.dumps({"type": "session.output_transcript.delta", "delta": "ちょっと待ってね"}))
+        assert told[-1]["to"] == "desk" and not asked  # words to wait by are said from the desk; no sentence has ended
+        over = await creature.given(json.dumps({"type": live.OVER, "delegation_id": "d1"}))
+        assert over == {"type": live.OVER, "delegation_id": "d1"} and not creature.body.thinking
+        await creature.given(json.dumps({"type": "session.output_transcript.delta", "delta": "お茶淹れてくるね。"}))
+        assert told[-1]["to"] == "front"
+        while creature.director.busy:
+            await asyncio.sleep(0)
+        assert [turn["role"] for turn in asked[0]] == ["user", "assistant"] and asked[0][-1]["text"] == "ちょっと待ってねお茶淹れてくるね。"
+        assert (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
+        await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "あ" * (live.KEPT + 500)}))
+        for k in range(live.ASKED + 3):
+            await creature.given(json.dumps({"type": "session.delegation.created", "delegation": {"id": f"q{k}", "target": "client"}}))
+        assert len(creature.turns[-1]["text"]) == live.KEPT and len(creature.asked) <= live.ASKED  # whatever a page sends, so much is kept
+        await creature.close()
+        assert creature.life is not None and creature.life.cancelled()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_a_session_passed_along_moves_the_creature_and_keeps_what_is_for_this_server(monkeypatch):
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def scenario():
+        reached: list[dict] = []  # what the model's side was sent, after the session was asked for
+
+        async def model(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.receive_json()  # session.start
+            await ws.send_json({"type": "session.started", "session": {"id": "s1"}})
+            await ws.send_json({"type": "session.input_transcript.delta", "delta": "富士山の高さは？"})
+            await ws.send_json({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}})
+            async for message in ws:
+                reached.append(json.loads(message.data))
+                if reached[-1]["type"] == "session.commentary.append":
+                    await ws.send_json({"type": "session.output_transcript.delta", "delta": "3776メートルだよ"})
+                    await ws.send_json({"type": "session.closed"})
+            return ws
+
+        async def nothing(turns):
+            return None
+
+        async def key() -> str:
+            return "key"
+
+        there = web.Application()
+        there.add_routes([web.get("/sessions", model)])
+        here = web.Application()
+        here["args"] = SimpleNamespace(live_model="gpt-live", pace="normal")
+        here.add_routes(live.routes())
+        monkeypatch.setattr(character, "direct", nothing)
+        monkeypatch.setattr(live, "api_key", key)
+        async with TestServer(there) as upstream, TestClient(TestServer(here)) as client:
+            monkeypatch.setattr(live, "SESSIONS", str(upstream.make_url("/sessions")))
+            page = await client.ws_connect("/ws/live")
+            await page.send_json({"type": "start"})
+            told: list[dict] = []
+            while (event := await page.receive_json())["type"] != "session.closed":
+                told.append(event)
+                if event["type"] == "session.started":
+                    # Not taken at its word for what the model says: passed on, and the creature stays where it is.
+                    await page.send_json({"type": "session.output_transcript.delta", "delta": "お茶淹れてくるね。"})
+                if event["type"] == "character.state" and event["mode"] == "think":
+                    # The page's own word for the server, and then the answer for the model.
+                    await page.send_json({"type": live.OVER, "delegation_id": "d1"})
+                    await page.send_json({"type": "session.commentary.append", "delegation_id": "d1", "content": "3776 m"})
+            await page.close()
+        assert [event["type"] for event in reached] == ["session.output_transcript.delta", "session.commentary.append"]  # not what was for this server
+        kinds = [event["type"] for event in told]
+        assert kinds[:2] == ["session.started", "character.state"]  # the creature, once the session is there
+        assert [e["type"] for e in told if e["type"] != "character.state"] == [  # the session's events, as they came
+            "session.started",
+            "session.input_transcript.delta",
+            "session.delegation.created",
+            "session.output_transcript.delta",
+        ]
+        states = [(e["to"], e["act"], e["mode"]) for e in told if e["type"] == "character.state"]
+        assert states == [(None, "read", "life"), (None, "listen", "talk"), ("desk", "research", "think"), ("front", "face", "talk")]
 
     asyncio.run(scenario())
 

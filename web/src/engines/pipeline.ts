@@ -96,6 +96,8 @@ export class Pipeline implements Engine {
         this.units.clear();
         c.scene.hush();
       }
+    } else if (message.type === "character.state") {
+      void c.scene.state(message);
     } else if (message.type === "error") {
       c.error(message.message);
       this.serverState = "idle";

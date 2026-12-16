@@ -1,17 +1,16 @@
 // The room by itself (room.html): the scene on the page, and a button for each of the calls a conversation makes
-// to it (scene.ts), so that how it moves can be looked at with no server, no microphone and no model.
+// to it (scene.ts), so that how it is drawn can be looked at with no server, no microphone and no model. Where the
+// creature is, is the server's to say (character.py, Body): here it is said by hand, as the server would.
 // Served by `npm run dev` only: the build takes index.html and what that asks for, which this is not.
 
 import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import plan from "../../../duplex_voice/room.json";
-import type { CharacterState } from "../protocol";
 import { RoomScene } from "./scene";
 import "../style.css";
 
 const PLACES: Record<string, { name: string; i: number; j: number; acts: Record<string, string> }> = plan.places;
 const EXPRESSIONS: Record<string, string> = plan.expressions;
-const MODES: CharacterState["mode"][] = ["life", "talk", "think", "away"];
 // What the scene draws apart from what is done at a place: on the way, arrived, turned to us.
 const POSES = ["stand", "face", "listen", "walk"];
 const ACTS = [...new Set(Object.values(PLACES).flatMap((place) => Object.keys(place.acts)))];
@@ -53,7 +52,6 @@ function Pick({ label, value, set, options, none }: { label: string; value: stri
 
 const places: [string, string][] = Object.entries(PLACES).map(([key, place]) => [key, place.name]);
 const expressions: [string, string][] = Object.entries(EXPRESSIONS);
-const acts = (place: string): [string, string][] => Object.entries(PLACES[place]?.acts ?? {});
 
 // The voice's words: all at once, or a phrase at a time as the server sends them (the whole so far, each time).
 function Said() {
@@ -92,25 +90,8 @@ function Heard() {
   );
 }
 
-// What a model asks of it by name, where the page decides the rest (GPT-Live, the first pipeline).
-function Move() {
-  const [go, setGo] = useState("kitchen");
-  const [act, setAct] = useState("");
-  const [expression, setExpression] = useState("");
-  return (
-    <fieldset>
-      <legend><code>event</code>：場所、動作、表情の指示</legend>
-      <Pick label="go" value={go} set={(value) => { setGo(value); setAct(""); }} options={places} none="なし" />
-      <Pick label="do" value={act} set={setAct} options={go ? acts(go) : ACTS.map((key) => [key, key])} none="なし" />
-      <Pick label="expression" value={expression} set={setExpression} options={expressions} none="なし" />
-      <button onClick={() => void scene.event({ go: go || undefined, do: act || undefined, expression: expression || undefined })}>event</button>
-    </fieldset>
-  );
-}
-
-// Where the creature is, as a Nova Sonic room's server would say it: the page only draws that.
-function State({ following, follow, sent }: { following: boolean; follow: (on: boolean) => void; sent: (mode: CharacterState["mode"]) => void }) {
-  const [mode, setMode] = useState<CharacterState["mode"]>("away");
+// Where the creature is, as the server would say it.
+function State() {
   const [from, setFrom] = useState("sofa");
   const [to, setTo] = useState("kitchen");
   const [act, setAct] = useState("tea");
@@ -118,17 +99,15 @@ function State({ following, follow, sent }: { following: boolean; follow: (on: b
   const [expression, setExpression] = useState("");
   const send = () => {
     const at = PLACES[from]!;
+    // (The mode is the server's own account of why it is there: nothing is drawn by it.)
     void scene.state({
-      type: "character.state", mode, from: { i: at.i, j: at.j }, to: to || null, elapsed, act,
+      type: "character.state", mode: "life", from: { i: at.i, j: at.j }, to: to || null, elapsed, act,
       ...(expression ? { expression, expression_left: 4 } : {}),
     });
-    sent(mode);
   };
   return (
     <fieldset>
-      <legend><code>follow</code> / <code>state</code>：サーバーが保持する位置（Nova Sonic の部屋）</legend>
-      <label><input type="checkbox" checked={following} onChange={(event) => follow(event.target.checked)} />follow</label>
-      <Pick label="mode" value={mode} set={(value) => setMode(value as CharacterState["mode"])} options={MODES.map((key) => [key, key])} />
+      <legend><code>state</code>：サーバーが保持する位置</legend>
       <Pick label="from" value={from} set={setFrom} options={places} />
       <Pick label="to" value={to} set={setTo} options={places} none="なし（from にいる）" />
       <Pick label="act" value={act} set={setAct} options={[...ACTS, ...POSES].map((key) => [key, key])} />
@@ -139,27 +118,11 @@ function State({ following, follow, sent }: { following: boolean; follow: (on: b
   );
 }
 
-// The switches show what the scene holds: it passes over `thinking` while it is stopped or following, takes the
-// mode of a `state` as whether a question is with opus, and ends the following at a start or a stop (scene.ts).
 function Bench() {
-  const [running, setRunning] = useState(true); // begun as the room is put on the page (Room)
-  const [following, setFollowing] = useState(false);
-  const [thinking, setThinking] = useState(false);
   const run = (on: boolean) => {
     drop();
     if (on) scene.start();
     else scene.stop();
-    setRunning(on);
-    setFollowing(false);
-    if (on) setThinking(false);
-  };
-  const follow = (on: boolean) => {
-    scene.follow(on);
-    setFollowing(on);
-  };
-  const think = (on: boolean) => {
-    void scene.thinking(on);
-    setThinking(on);
   };
   return (
     <div className="apart">
@@ -170,14 +133,9 @@ function Bench() {
           <button onClick={() => run(true)}>start</button>
           <button onClick={() => run(false)}>stop</button>
         </fieldset>
+        <State />
         <Said />
         <Heard />
-        <fieldset>
-          <legend><code>thinking</code>：Opus への問い合わせ中</legend>
-          <label><input type="checkbox" checked={thinking} disabled={!running || following} onChange={(event) => think(event.target.checked)} />thinking</label>
-        </fieldset>
-        <Move />
-        <State following={following} follow={follow} sent={(mode) => running && setThinking(mode === "think")} />
       </div>
     </div>
   );

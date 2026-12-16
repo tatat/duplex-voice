@@ -33,7 +33,12 @@ class Socket:
         self.sent.append(json.loads(frame[4 : 4 + length]))
 
     def kinds(self) -> list[str]:
-        return [f"state {m['state']}" if m.get("type") == "state" else m.get("type", "voice") for m in self.sent]
+        """The conversation as the page is told it (where the creature is, which goes on beside it, apart: ``creature``)."""
+        told = [m for m in self.sent if m.get("type") != "character.state"]
+        return [f"state {m['state']}" if m.get("type") == "state" else m.get("type", "voice") for m in told]
+
+    def creature(self) -> list[dict]:
+        return [m for m in self.sent if m.get("type") == "character.state"]
 
 
 class Recognizer:
@@ -115,6 +120,23 @@ def test_a_turn_is_answered_a_phrase_at_a_time(written):
         assert [m["text"] for m in socket.sent if "id" in m] == ["そうだね。", "散歩に行こう。"]
         assert socket.kinds()[-1] == "assistant_end"  # the page is told the reply is all there
         assert socket.kinds()[:2] == ["state idle", "user"]
+
+    asyncio.run(scenario())
+
+
+def test_the_creature_is_moved_from_here_as_the_conversation_goes(written):
+    async def scenario():
+        made, socket = await begun(Recognizer())
+        assert [(m["to"], m["act"], m["mode"]) for m in socket.creature()] == [(None, "read", "life")]  # where a conversation finds it
+        await turn(made)
+        assert socket.creature()[-1]["act"] == "listen"  # spoken to: it turns to us
+        unit = next(m["id"] for m in socket.sent if "id" in m)
+        await made._control({"type": "played", "id": unit, "done": False})
+        assert (socket.creature()[-1]["to"], socket.creature()[-1]["mode"]) == ("front", "talk")  # the reply is heard: to the front
+        told = len(socket.creature())
+        await made._control({"type": "stop"})
+        await asyncio.sleep(0)
+        assert made.body is None and len(socket.creature()) == told and not made._tasks  # its life ends with the conversation
 
     asyncio.run(scenario())
 

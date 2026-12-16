@@ -37,6 +37,7 @@ export type PipelineMessage =
   | { type: "assistant_end" }
   | { type: "timing"; wait: number; asr: number }
   | { type: "pause" | "resume" | "clear" }
+  | CharacterState
   | { type: "error"; message: string };
 
 /** The head of a frame of the voice: what the samples after it say, and which model wrote it. */
@@ -68,9 +69,10 @@ export interface ActivityEvent {
   done?: boolean;
 }
 
-/** Where the creature is, as the server has it (character.py, Body.state). */
+/** Where the creature is, as the server has it (character.py, Body.state): told by every engine's server. */
 export interface CharacterState {
   type: "character.state";
+  /** Why it is there, as the server keeps it: not drawn. */
   mode: "life" | "talk" | "think" | "away";
   from: { i: number; j: number };
   to?: string | null;
@@ -78,13 +80,6 @@ export interface CharacterState {
   act: string;
   expression?: string;
   expression_left?: number;
-}
-
-/** What the creature is asked to do, by name (character.py, event). */
-export interface CharacterMove {
-  go?: string;
-  do?: string;
-  expression?: string;
 }
 
 export type LiveEvent =
