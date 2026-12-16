@@ -59,8 +59,24 @@ SCHEMA: dict[str, object] = {
 }
 TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
-# For Nova Sonic, when it moves the creature itself (--sonic-body sonic): the same tool, as its own.
+# For Nova Sonic, when it moves the creature itself (--sonic-body sonic, both): the same tool, as its own.
 SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
+# And one by which it finds out where its body is (--sonic-body both), which others move too: nothing can be written
+# into its conversation without its answering aloud, but what a tool it called comes back with, it knows.
+# It is told of the tool by this description alone, and in Japanese: so told, it calls it when it is asked about
+# itself; told in English, or told when to call it, it did not, or called it at every turn.
+LOOK = "check_self"
+SPEC_LOOK = {
+    "toolSpec": {
+        "name": LOOK,
+        "description": "自分の体がいま部屋のどこにいて、何をしているかを確かめる。",
+        "inputSchema": {"json": json.dumps({"type": "object", "properties": {}})},
+    }
+}
+# What it is doing where no place's own activity says so, in the words the voice is told.
+DOING = {"face": "相手と話している", "listen": "相手の話を聞いている", "stand": "立っている"} | {
+    act: label for place in PLACES.values() for act, label in place["acts"].items()
+}
 
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
 BODY = (
@@ -134,19 +150,20 @@ class Director:
 
     def __init__(self, send) -> None:
         self.send, self.busy = send, False
-        self.next: list[dict] | None = None  # what was said meanwhile, to be looked at next
+        self.next: tuple[list[dict], int | None] | None = None  # what was said meanwhile, to be looked at next
+        self.of: int | None = None  # which turn what is being sent was asked about, as whoever asked numbers them
         self.asking: asyncio.Task | None = None
         self.closed = False
 
-    def said(self, turns: list[dict]) -> None:
+    def said(self, turns: list[dict], of: int | None = None) -> None:
         if self.closed:
             return
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
         if self.busy:
-            self.next = recent
+            self.next = (recent, of)
             return
         self.busy = True
-        self.asking = asyncio.ensure_future(self._run(recent))
+        self.asking = asyncio.ensure_future(self._run((recent, of)))
 
     async def close(self) -> None:
         """Nothing is asked, and nothing told, from here on."""
@@ -155,9 +172,10 @@ class Director:
             self.asking.cancel()
             await asyncio.gather(self.asking, return_exceptions=True)
 
-    async def _run(self, recent: list[dict] | None) -> None:
+    async def _run(self, asked: tuple[list[dict], int | None] | None) -> None:
         try:
-            while recent:
+            while asked:
+                recent, of = asked
                 began = time.monotonic()
                 try:
                     moved = await direct(recent)
@@ -170,10 +188,11 @@ class Director:
                         flush=True,
                     )
                     try:
+                        self.of = of
                         await self.send(moved)
                     except Exception as error:  # noqa: BLE001 - nor does what was said meanwhile wait behind it
                         print(f"  (the creature's move was not told: {error})", flush=True)
-                recent, self.next = self.next, None
+                asked, self.next = self.next, None
         finally:
             self.busy = False
 
@@ -223,6 +242,7 @@ class Body:
         self.act, self.mode = "read", "life"
         self.expression, self.expression_until = "neutral", 0.0
         self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
+        self.before: dict | None = None  # what it was doing when the conversation took it from that
 
     # Where it is now, and the state as the pages are told it.
     def _here(self) -> tuple[dict, bool]:
@@ -245,6 +265,32 @@ class Body:
             "expression": self.expression if now < self.expression_until else "neutral",
             "expression_left": round(max(0.0, self.expression_until - now), 2),
         }
+
+    def _doing(self) -> dict:
+        """Where it is and what it does there, in words."""
+        if self.place is not None:
+            place = PLACES[self.place]
+            doing = DOING[self.act]
+            if self.arrived():
+                return {"いる場所": place["name"], "していること": doing}
+            return {"向かっている場所": place["name"], "着いたらすること": doing}
+        # Standing where it stopped: at a place, if it had got to one.
+        here = self.start
+        at = next((p["name"] for p in PLACES.values() if abs(p["i"] - here["i"]) + abs(p["j"] - here["j"]) < 0.05), "部屋の中ほど")
+        return {"いる場所": at, "していること": DOING[self.act]}
+
+    def told(self) -> dict:
+        """Where it is and what it does, in words: for the voice, when it asks (``LOOK``). Asked in a
+        conversation, it has turned to whoever spoke: what it was doing until then is told with it."""
+        now = self._doing()
+        if self.mode in ("talk", "think") and self.before:
+            now["話しかけられるまで"] = self.before
+        return now
+
+    def _left(self) -> None:
+        """Called from its own life, or from what it went to do, into the conversation: what that was is kept (``told``)."""
+        if self.mode in ("life", "away"):
+            self.before = self._doing()
 
     async def _tell(self) -> None:
         await self.send(self.state())
@@ -270,6 +316,7 @@ class Body:
             await asyncio.sleep(0.5)
             now = time.monotonic()
             if self.mode != "life" and not self.thinking and now - self.last_talk > QUIET and now > self.talk_until:
+                self.before = None
                 await self._stop("stand", "life")
                 next_at = now + 1
             if self.mode != "life" or now < next_at or not self.arrived():
@@ -286,6 +333,7 @@ class Body:
         """A person speaks: it stops what it is doing and turns to us, where it is."""
         self.last_talk = time.monotonic()
         if self.mode in ("life", "away"):
+            self._left()
             await self._stop("listen", "talk")
 
     async def said(self, text: str) -> None:
@@ -297,6 +345,7 @@ class Body:
             return
         if self.mode == "talk" and self._at("front"):
             return
+        self._left()
         await self._go("front", "face", "talk")
 
     async def asking(self, on: bool) -> None:
@@ -306,10 +355,13 @@ class Body:
         self.thinking = on
         self.last_talk = time.monotonic()
         if on:
+            self._left()
             await self._go("desk", "research", "think")
 
-    async def move(self, event: dict) -> None:
-        """What the voice's words, or the voice itself, ask for (``event``)."""
+    async def move(self, event: dict) -> bool:
+        """What the voice's words, or the voice itself, ask for (``event``). False when none of it could be done:
+        nothing asked for, or only something to do that is not done where it is."""
+        done = bool(event.get("expression") or event.get("go"))
         if event.get("expression"):
             self.expression, self.expression_until = event["expression"], time.monotonic() + 4
         place = event.get("go")
@@ -319,8 +371,11 @@ class Body:
             acts = list(PLACES[place]["acts"])
             act = event["do"] if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
             self.last_talk = time.monotonic()
+            if place == "front":
+                self._left()
             await self._go(place, act, "talk" if place == "front" else "away")
         else:
             if event.get("do") and self.place and self.arrived() and event["do"] in PLACES[self.place]["acts"]:
-                self.act = event["do"]
+                self.act, done = event["do"], True
             await self._tell()
+        return done

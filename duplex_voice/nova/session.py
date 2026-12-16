@@ -82,8 +82,9 @@ class Session:
         self.memory = Memory(self.log, lambda: self.room.many, self.tell, digest_over, keep)
 
         self.avatar = character.Body(self.room.send_json)  # where the creature is, the same on every page in the room
-        # Who moves it: Haiku on what the voice says (Director), or the voice itself through its tool (--sonic-body sonic).
-        self.director = character.Director(self.moved) if self.args.sonic_body == "haiku" else None
+        # Who moves it: Haiku on what the voice says (Director), the voice itself through its tool (--sonic-body
+        # sonic), or both: the voice where it does, and Haiku in the turns where it does not.
+        self.director = character.Director(self.directed) if self.args.sonic_body in ("haiku", "both") else None
 
         # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
         self.faster = Stretch(self.args.speed) if self.args.speed and self.args.speed > 1.01 and not self.tts else None
@@ -97,6 +98,8 @@ class Session:
             "hearing": False,
             "asking": 0,
             "asks": 0,
+            "turn": 0,  # the last turn of a user's that the model itself heard (the ears alone may hear others)
+            "moved": None,  # the one of those in which the voice last moved the creature itself
         }
         self.lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
@@ -295,8 +298,10 @@ class Session:
                     {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]},
                 )
             )
-        if self.args.sonic_body == "sonic":
+        if self.args.sonic_body in ("sonic", "both"):
             tools.append(character.SPEC)
+        if self.args.sonic_body == "both":
+            tools.append(character.SPEC_LOOK)  # moved by others too, it can find out where it is
         await self._begin(
             link,
             {
@@ -318,7 +323,7 @@ class Session:
                 "system",
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=self.persona, pace=voice.PACES[self.args.pace])
-                + (character.BODY_TOOL if self.args.sonic_body == "sonic" else character.BODY)
+                + (character.BODY if self.args.sonic_body == "haiku" else character.BODY_TOOL)
                 + (prompts.MEETING.format(name=self.names[0]) if self.names else "")
                 + (prompts.ROOM if self.room.many else "")
                 + (transcript.script(history) if how == "script" and history else "")
@@ -344,13 +349,22 @@ class Session:
         """What a new stream is told word for word: the turns after the notes."""
         return self.history_of(self.turns[self.memory.upto :])
 
-    async def moved(self, event: dict) -> None:
-        """The creature in the pages' room is to move: said when, after the last words heard."""
+    async def moved(self, event: dict) -> bool:
+        """The creature in the pages' room is to move: said when, after the last words heard. Whether any of it could be done."""
         print(
             f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}",
             flush=True,
         )
-        await self.avatar.move(event)
+        return await self.avatar.move(event)
+
+    async def directed(self, event: dict) -> None:
+        """What Haiku would have the creature do on the voice's words: not if the voice has moved it itself in the
+        turn those words were said in, or since (Haiku's answer may come a turn late)."""
+        of = self.director.of if self.director else None
+        if self.state["moved"] is not None and of is not None and self.state["moved"] >= of:
+            print(f"  (the voice has moved itself: not {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)})", flush=True)
+            return
+        await self.moved(event)
 
     async def send(self, *events: dict) -> None:
         """To the stream that is the conversation's now."""
@@ -1007,6 +1021,7 @@ class Session:
         if self.over and time.monotonic() < self.state["until"] and len(transcript.plain(text)) > 5:
             await self.hush()  # words, though not loud enough to have been taken for an interruption
         turn = self.note("user", text, who)
+        self.state["turn"] = turn["id"]
         await self.avatar.heard()
         self.state["speaking"] = False
         print(f"user       <- {text}", flush=True)
@@ -1022,8 +1037,8 @@ class Session:
             said.setdefault("asked", []).append({key: self.state["opus"][key] for key in ("question", "answer")})
             # which turn of the user's it was asked for, and which is the last now that its answer is told
             self.watching["told"] = (self.state["opus"]["after"], (self.log.last_user() or {"id": 0})["id"])
-        if self.director:
-            self.director.said(self.turns)
+        if self.director and self.state["moved"] != self.state["turn"]:
+            self.director.said(self.turns, self.state["turn"])
         self.watch_said()
         await self.avatar.said(text)
         self.gate["answered"] = True
@@ -1048,6 +1063,11 @@ class Session:
         name = body.get("toolName")
         if name == character.NAME:
             await self.move_self(link, body)
+        elif name == character.LOOK:
+            # Where its body is, which Haiku and its own life move too: told at once, as words it then knows.
+            found = self.avatar.told()
+            print(f"  [check_self] {json.dumps(found, ensure_ascii=False)}", flush=True)
+            await link.send(*wire.tool_result(body["toolUseId"], found, "tool-" + uuid.uuid4().hex[:8]))
         elif name == prompts.LEAVE:
             await self.step_back(link, body)
         else:
@@ -1056,8 +1076,10 @@ class Session:
     async def move_self(self, link: wire.Link, body: dict) -> None:
         """The voice moves itself: done at once, and told so at once, so that it need not wait to go on."""
         event = character.event(body.get("content"))
-        if event:
-            await self.moved(event)
+        if event and await self.moved(event):
+            self.state["moved"] = self.state["turn"]  # in this turn Haiku has no say (directed)
+        elif event:
+            print(f"  (move_self with nothing that can be done here: {body.get('content')})", flush=True)
         else:
             print(f"  (move_self with nothing to do: {body.get('content')})", flush=True)
         await link.send(*wire.tool_result(body["toolUseId"], {"ok": True}, "tool-" + uuid.uuid4().hex[:8]))

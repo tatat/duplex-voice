@@ -582,3 +582,88 @@ def test_a_packed_microphone_is_unpacked_to_be_heard_and_passed_on_packed_to_tho
         await settled(session)
 
     asyncio.run(run())
+
+
+def test_a_voice_that_moves_the_creature_with_haiku_is_told_where_it_is_and_has_the_turn_it_moved_in(opened, monkeypatch):
+    async def go():
+        answers: list[asyncio.Future] = []
+
+        async def direct(turns):
+            answers.append(asyncio.get_running_loop().create_future())
+            return await answers[-1]
+
+        async def answered(event):
+            async with asyncio.timeout(2):
+                while not answers or answers[-1].done():  # until Haiku has been asked
+                    await asyncio.sleep(0)
+                answers[-1].set_result({"type": "character.event", **event})
+                while director.busy:
+                    await asyncio.sleep(0)
+
+        monkeypatch.setattr(session_module.character, "direct", direct)
+        session, _ = await begun("--sonic-body", "both")
+        link, body, director = opened[0], session.avatar, cast(Any, session.director)
+        offered = next(event["promptStart"] for event in link.sent if "promptStart" in event)["toolConfiguration"]["tools"]
+        assert {"move_self", "check_self"} <= {tool["toolSpec"]["name"] for tool in offered}
+
+        # Reading on the sofa, and spoken to: asked where it is, it says so, and what it was at.
+        await session.user_said("いまどこにいる？", session.room.members[0])
+        await session.tool_used(cast(Any, link), {"toolName": "check_self", "toolUseId": "t1", "content": "{}"})
+        before = {"いる場所": "ソファ", "していること": "本を読む"}
+        assert results(link)[-1] == {"いる場所": "ソファ", "していること": "相手の話を聞いている", "話しかけられるまで": before}
+
+        # It says something, of which Haiku is asked, and then goes to make tea itself: what Haiku answers is not done,
+        # not even when it answers a turn late; nor is Haiku asked of what else is said in that turn.
+        await session.about_to_say("のどが渇いたのだ")
+        await session.tool_used(cast(Any, link), {"toolName": "move_self", "toolUseId": "t2", "content": '{"go": "kitchen", "do": "tea"}'})
+        session.note("user", "（ほかの人どうしの話）", session.room.members[0])  # heard by the ears alone: no turn of the model's
+        await session.about_to_say("お茶を淹れてくるのだ")
+        await asyncio.sleep(0)
+        assert len(answers) == 1 and director.next is None
+        assert body.told() == {"向かっている場所": "キッチン", "着いたらすること": "お茶を淹れる"}
+        await session.user_said("外はどう？", session.room.members[0])
+        await answered({"go": "window"})
+        assert body.place is None and body.mode == "talk"  # stopped on its way, to listen: not sent to the window
+
+        # In this turn it does not move itself: Haiku is asked, and what it says is done.
+        await session.about_to_say("見てみるのだ")
+        await answered({"go": "window"})
+        assert len(answers) == 2 and body.place == "window"
+
+        # Something to do that is not done where it is, is no move of its own: the turn is still Haiku's.
+        await session.user_said("お茶にしない？", session.room.members[0])
+        await session.tool_used(cast(Any, link), {"toolName": "move_self", "toolUseId": "t3", "content": '{"do": "tea"}'})
+        await session.about_to_say("いいのだ")
+        await answered({"go": "kitchen", "do": "tea"})
+        assert len(answers) == 3 and body.place == "kitchen"
+
+    asyncio.run(go())
+
+
+def test_what_the_creature_was_at_is_kept_from_whichever_way_it_was_called_into_the_conversation():
+    async def go():
+        async def send(state):
+            pass
+
+        body = session_module.character.Body(send)
+        read = {"いる場所": "ソファ", "していること": "本を読む"}
+        await body.heard()
+        await body.asking(True)  # at the desk, the question with opus: what it was at before is still told
+        assert body.told() == {"向かっている場所": "机", "着いたらすること": "調べものをする", "話しかけられるまで": read}
+        body.thinking = False
+        assert await body.move({"go": "kitchen", "do": "tea"})
+        assert "話しかけられるまで" not in body.told()
+        assert await body.move({"go": "front"})  # back to whoever it talks with: it was on its way to make tea
+        assert body.told()["話しかけられるまで"] == {"向かっている場所": "キッチン", "着いたらすること": "お茶を淹れる"}
+        assert not await body.move({"do": "tea"}) and not await body.move({})
+
+    asyncio.run(go())
+
+
+def test_a_voice_whose_creature_haiku_alone_moves_has_no_tool_for_it(opened):
+    async def go():
+        await begun()
+        offered = next(event["promptStart"] for event in opened[0].sent if "promptStart" in event)["toolConfiguration"]["tools"]
+        assert not {"move_self", "check_self"} & {tool["toolSpec"]["name"] for tool in offered}
+
+    asyncio.run(go())
