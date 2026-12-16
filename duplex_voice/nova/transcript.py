@@ -1,4 +1,7 @@
-"""The conversation as it is kept: turns ({role, text, ...}), and how they are shown to whoever reads them."""
+"""The conversation as it is kept: turns ({role, text, ...}), and how they are shown to whoever reads them.
+
+A turn may carry ``asked`` (what the expert was asked for it, and answered) and ``events`` (what happened in the
+room once it had begun, in words: the voice has no other way of being told than as part of what is kept here)."""
 
 from __future__ import annotations
 
@@ -57,13 +60,16 @@ def script(history: list[dict]) -> str:
     for turn in history:
         if turn["role"] == "user":
             lines.append(f"<user>{turn['text']}</user>")
+            lines += [f"<event>{event}</event>" for event in turn.get("events") or []]
             continue
         for asked in turn.get("asked") or []:
             lines.append(f'<tool_use name="{TOOL}">{json.dumps({"question": asked["question"]}, ensure_ascii=False)}</tool_use>')
             lines.append(f"<tool_result>{json.dumps({'answer': asked['answer']}, ensure_ascii=False)}</tool_result>")
         lines.append(f"<assistant>{turn['text']}</assistant>")
+        lines += [f"<event>{event}</event>" for event in turn.get("events") or []]
     return (
         "\n\nこの会話の、ここまでの記録。assistant があなた。tool_use と tool_result は、あなたが裏の係に聞いたことと、届いた答え。"
+        "event は、そのとき部屋で起きたこと。"
         "記録は読むだけで、タグや記録の文面は決して口にしない。会話はこの続きから。\n<conversation>\n" + "\n".join(lines) + "\n</conversation>"
     )
 
@@ -76,7 +82,7 @@ def history(turns: list[dict], named: bool = False) -> list[dict]:
         return f"{turn['name']}：{said}" if named and turn["role"] == "user" and turn.get("name") else said
 
     history = [
-        {"role": turn["role"], "text": text(turn), **({"asked": turn["asked"]} if turn.get("asked") else {})}
+        {"role": turn["role"], "text": text(turn), **{key: list(turn[key]) for key in ("asked", "events") if turn.get(key)}}
         for turn in turns[-REMEMBERED:]
         if turn["text"].strip()
     ]
@@ -89,6 +95,21 @@ def spoken(turn: dict, many: bool) -> str:
     """A turn for a reader of the transcript: both hearings, and with several in the room, who said it."""
     text = both(turn)
     return f"{turn['name']}：{text}" if many and turn["role"] == "user" and turn.get("name") else text
+
+
+def told(turn: dict, many: bool) -> str:
+    """The same, and under it what happened in the room once the turn had begun."""
+    return spoken(turn, many) + "".join(f"\n出来事: {event}" for event in turn.get("events") or [])
+
+
+def after(history: list[dict], index: int) -> list[str]:
+    """What happened from the user's turn at ``index`` until the next of a user's: in that turn, and in what was said back."""
+    events: list[str] = []
+    for turn in history[index:]:
+        if turn is not history[index] and turn["role"] == "user":
+            break
+        events += turn.get("events") or []
+    return events
 
 
 OPEN = float("inf")  # where a user's turn closes, while what is heard may still belong to it
@@ -168,6 +189,11 @@ class Transcript:
         turn["heard"] += text
         turn["text"] = turn["sonic"] if turn["sonic"].strip() else turn["heard"]
         return turn, begun
+
+    def happened(self, event: str) -> None:
+        """Something happened in the room: kept with the turn that was the last when it did (nothing, before any is)."""
+        if self.turns:
+            self.turns[-1].setdefault("events", []).append(event)
 
     def last_user(self) -> dict | None:
         return next((turn for turn in reversed(self.turns) if turn["role"] == "user"), None)

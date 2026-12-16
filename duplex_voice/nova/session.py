@@ -37,6 +37,9 @@ FRAME = 24000  # bytes of the voice in one message to the page: half a second
 
 GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
 CARRIED = 20.0  # seconds an answer brought to a new stream waits for that stream to ask for it
+# What has happened to the creature, as the voice is told it: so many lines at most, none older than so many seconds.
+JOURNAL = 8
+FRESH = 180.0
 LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
 TRAIL = 0.6  # seconds of quiet after which one's microphone is no longer passed on to the others: its voice, and not its silence
@@ -81,9 +84,12 @@ class Session:
         digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
         self.memory = Memory(self.log, lambda: self.room.many, self.tell, digest_over, keep)
 
-        self.avatar = character.Body(self.room.send_json)  # where the creature is, the same on every page in the room
+        # Where the creature is, the same on every page in the room; and what has happened to it lately, for the
+        # voice to be told when it looks around (seen).
+        self.avatar = character.Body(self.room.send_json, self.happened)
+        self.journal: deque[tuple[float, str]] = deque(maxlen=JOURNAL)
         # Who moves it: Haiku on what the voice says (Director), the voice itself through its tool (--sonic-body
-        # sonic), or both: the voice where it does, and Haiku in the turns where it does not.
+        # sonic), or both: what the voice names in a turn is the voice's, and Haiku adds what it left unnamed.
         self.director = character.Director(self.directed) if self.args.sonic_body in ("haiku", "both") else None
 
         # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
@@ -99,7 +105,10 @@ class Session:
             "asking": 0,
             "asks": 0,
             "turn": 0,  # the last turn of a user's that the model itself heard (the ears alone may hear others)
-            "moved": None,  # the one of those in which the voice last moved the creature itself
+            # the one of those in which the voice last named, through its tool, something for the creature to do; a face for it
+            "moved": None,
+            "faced": None,
+            "told": 0.0,  # when the voice was last told what had happened to the creature (seen)
         }
         self.lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
@@ -282,6 +291,9 @@ class Session:
             said = turn["text"]
             if how == "reminder" and turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
                 said += "\n<system-reminder>この発言には ask_expert を呼んで、届いた答えを伝えた。</system-reminder>"
+            if how == "reminder" and turn["role"] == "user" and (events := transcript.after(history, index)):
+                # Put with the user's words, as the note above is: a note in its own would be its to say again.
+                said += f"\n<system-reminder>この発言のあとに部屋で起きたこと：{'。'.join(events)}。</system-reminder>"
             past += wire.text(f"past-{index}", "USER" if turn["role"] == "user" else "ASSISTANT", said)
         tools = [
             wire.tool(
@@ -349,20 +361,45 @@ class Session:
         """What a new stream is told word for word: the turns after the notes."""
         return self.history_of(self.turns[self.memory.upto :])
 
-    async def moved(self, event: dict) -> bool:
-        """The creature in the pages' room is to move: said when, after the last words heard. Whether any of it could be done."""
+    def happened(self, line: str, kept: bool) -> None:
+        """Something has happened to the creature (Body's ``note``): for the voice when it looks around, and, what it
+        did on the conversation's account, kept with what was said."""
+        self.journal.append((time.monotonic(), line))
+        if kept:
+            self.log.happened(line)
+
+    def seen(self) -> dict:
+        """What a tool's result tells the voice of its body and the room: what has happened since it was last told,
+        as it was written down, and how things are now."""
+        now = time.monotonic()
+
+        def ago(at: float) -> str:
+            seconds = int(now - at)
+            return f"{seconds // 60} 分前" if seconds >= 60 else f"{max(seconds, 1)} 秒前"
+
+        # Since this stream was last told: one that took another's place knows what was said and done on the
+        # conversation's account (connect), and of the rest nothing, so it is told the last of it over again.
+        lines = [f"{ago(at)}　{line}" for at, line in self.journal if at > max(self.state["told"], now - FRESH)]
+        self.state["told"] = now
+        return {"様子": "\n".join([*lines, f"いま　{self.avatar.now()}"])}
+
+    async def moved(self, event: dict, own: bool = False) -> None:
+        """The creature in the pages' room is to move, by the voice's words or by the voice itself (``own``): said when, after the last words heard."""
         print(
             f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [moved] {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)}",
             flush=True,
         )
-        return await self.avatar.move(event)
+        await self.avatar.move(event, own)
 
     async def directed(self, event: dict) -> None:
-        """What Haiku would have the creature do on the voice's words: not if the voice has moved it itself in the
-        turn those words were said in, or since (Haiku's answer may come a turn late)."""
+        """What Haiku would have the creature do on the voice's words: but for what the voice has named itself,
+        something to do or a face, in the turn those words were said in or since (Haiku's answer may come a turn late)."""
         of = self.director.of if self.director else None
-        if self.state["moved"] is not None and of is not None and self.state["moved"] >= of:
-            print(f"  (the voice has moved itself: not {json.dumps({k: v for k, v in event.items() if k != 'type'}, ensure_ascii=False)})", flush=True)
+        for key, named in (("do", self.state["moved"]), ("expression", self.state["faced"])):
+            if key in event and named is not None and of is not None and named >= of:
+                print(f"  (the voice has named its own: not {key} {event[key]})", flush=True)
+                event = {k: v for k, v in event.items() if k != key}
+        if len(event) < 2:  # nothing but its type
             return
         await self.moved(event)
 
@@ -577,7 +614,7 @@ class Session:
         while any(p.ear["reach"] < p.ear["ended"] - 0.5 for p in listening) and time.monotonic() < patience:
             await asyncio.sleep(0.02)
         copy = self.log.with_partials({p.id: p.ear["partial"] for p in listening if p.ear["partial"]})
-        return [{"role": turn["role"], "text": self.spoken(turn)} for turn in copy]
+        return [{"role": turn["role"], "text": transcript.told(turn, self.room.many)} for turn in copy]
 
     async def catch_up(self, p: Participant, upto: int) -> None:
         """Tell a page that has come in what was said before what it was shown."""
@@ -1037,7 +1074,7 @@ class Session:
             said.setdefault("asked", []).append({key: self.state["opus"][key] for key in ("question", "answer")})
             # which turn of the user's it was asked for, and which is the last now that its answer is told
             self.watching["told"] = (self.state["opus"]["after"], (self.log.last_user() or {"id": 0})["id"])
-        if self.director and self.state["moved"] != self.state["turn"]:
+        if self.director:
             self.director.said(self.turns, self.state["turn"])
         self.watch_said()
         await self.avatar.said(text)
@@ -1062,27 +1099,28 @@ class Session:
         """A tool called: to move, to step back, or (any other) to ask the expert, which takes its time beside the stream."""
         name = body.get("toolName")
         if name == character.NAME:
-            await self.move_self(link, body)
+            await self.do_action(link, body)
         elif name == character.LOOK:
-            # Where its body is, which Haiku and its own life move too: told at once, as words it then knows.
-            found = self.avatar.told()
-            print(f"  [check_self] {json.dumps(found, ensure_ascii=False)}", flush=True)
+            # How things are with its body, which Haiku and its own life move too: told at once, as words it then knows.
+            found = self.seen()
+            print("  [look_around] " + found["様子"].replace("\n", " / "), flush=True)
             await link.send(*wire.tool_result(body["toolUseId"], found, "tool-" + uuid.uuid4().hex[:8]))
         elif name == prompts.LEAVE:
             await self.step_back(link, body)
         else:
             self.spawn(self.expert(body, link))
 
-    async def move_self(self, link: wire.Link, body: dict) -> None:
-        """The voice moves itself: done at once, and told so at once, so that it need not wait to go on."""
+    async def do_action(self, link: wire.Link, body: dict) -> None:
+        """The voice moves itself: done at once, and told so at once (with what else has happened to it), so that it need not wait to go on."""
         event = character.event(body.get("content"))
-        if event and await self.moved(event):
-            self.state["moved"] = self.state["turn"]  # in this turn Haiku has no say (directed)
-        elif event:
-            print(f"  (move_self with nothing that can be done here: {body.get('content')})", flush=True)
+        if event:
+            for key, named in (("do", "moved"), ("expression", "faced")):
+                if key in event:
+                    self.state[named] = self.state["turn"]  # of this, in this turn, Haiku has no say (directed)
+            await self.moved(event, own=True)
         else:
-            print(f"  (move_self with nothing to do: {body.get('content')})", flush=True)
-        await link.send(*wire.tool_result(body["toolUseId"], {"ok": True}, "tool-" + uuid.uuid4().hex[:8]))
+            print(f"  (do_action with nothing to do: {body.get('content')})", flush=True)
+        await link.send(*wire.tool_result(body["toolUseId"], self.seen(), "tool-" + uuid.uuid4().hex[:8]))
 
     async def step_back(self, link: wire.Link, body: dict) -> None:
         """The model takes the exchange to be over, or the words not to be for it: it hears no more until it is named again."""
@@ -1153,6 +1191,7 @@ class Session:
             self.aside(fresh.close())  # never the conversation's: nobody else would close it
             raise
         self.current = fresh
+        self.state["told"] = 0.0  # of what has happened to the creature, this one has been told nothing through a tool (seen)
         self.state["hearing"] = False
         unsaid, self.state["opus"] = self.state["opus"], False
         self.pumps[id(fresh)] = asyncio.ensure_future(self.pump(fresh))
@@ -1209,6 +1248,7 @@ class Session:
                     raise
                 if link is not old:
                     self.current = link
+                    self.state["told"] = 0.0
                     self.pumps[id(link)] = asyncio.ensure_future(self.pump(link))
                     self.aside(self.retire(old))
                 link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to

@@ -12,10 +12,13 @@ from duplex_voice import character, live, probe, remote, server
 
 
 def test_only_moves_the_page_knows_are_passed_on():
-    place = next(iter(character.PLACES))
-    assert character.event({"go": place}) == {"type": "character", "go": place}
+    act = character.ACTS[0]
+    assert character.event({"do": act, "go": "kitchen"}) == {"type": "character", "do": act}
+    assert character.WHERE["tea"] == "kitchen" and character.WHERE["face"] == "front"  # what is done says where
+    assert character.event({"do": act, "expression": "neutral"}) == {"type": "character", "do": act}  # no face named
+    assert character.event({"expression": "neutral"}) is None
     given: Any
-    for given in ({"go": []}, {"go": {"a": 1}}, {"do": 3, "expression": None}, {"go": "nowhere"}, [], "not json", '["a"]'):
+    for given in ({"do": []}, {"do": {"a": 1}}, {"do": 3, "expression": None}, {"do": "nothing"}, {"go": "kitchen"}, [], "not json", '["a"]'):
         assert character.event(given) is None
 
 
@@ -60,7 +63,7 @@ def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_mod
 
         async def direct(turns):
             asked.append(turns)
-            return {"type": "character", "go": "kitchen", "do": "tea"}
+            return {"type": "character", "do": "tea"}
 
         monkeypatch.setattr(character, "direct", direct)
         creature = live.Creature(send)

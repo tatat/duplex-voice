@@ -2,12 +2,13 @@
 and the pages are told (Body): they draw it, and decide nothing.
 
 What it goes and does on its words is the fast model's to say: after each thing the voice says, Haiku reads the last
-few turns and names a place, something to do there, and a face, or nothing (Director). The voice models are given no
+few turns and names something to do, and a face, or nothing (Director). The voice models are given no
 tool for it, so that their timing stays their own (but for Nova Sonic, where asked: SPEC).
 
 The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
 here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
-which moves the body (Body.move).
+which moves the body (Body.move). What happens to the body is also written down, a line at a time, for whoever
+is given ``note``: the voice is told it when it looks around, and what it did on its words is kept with the conversation.
 """
 
 from __future__ import annotations
@@ -26,23 +27,23 @@ from . import llm
 PLAN = json.loads((Path(__file__).parent / "room.json").read_text())
 PLACES: dict = PLAN["places"]
 EXPRESSIONS: dict = PLAN["expressions"]
-ACTS = sorted({act for place in PLACES.values() for act in place["acts"]})
+# Everything it can do, and where: each thing is done at one place, so that naming it says where to go as well.
+WHERE: dict[str, str] = {act: key for key, place in PLACES.items() for act in place["acts"]}
+assert len(WHERE) == sum(len(place["acts"]) for place in PLACES.values()), "an act at two places"
+ACTS = sorted(WHERE)
 
-NAME = "move_self"
+NAME = "do_action"
 
 
-def _where() -> str:
-    lines = []
-    for key, place in PLACES.items():
-        acts = "、".join(f"{act}（{label}）" for act, label in place["acts"].items())
-        lines.append(f"{key}: {place['name']}" + (f"。できること: {acts}" if acts else ""))
-    return "\n".join(lines)
+def _doable() -> str:
+    return "\n".join(f"{act}: {label}（{place['name']}）" for place in PLACES.values() for act, label in place["acts"].items())
 
 
 def _description(whose: str) -> str:
     return (
-        f"部屋の中にいる{whose}体を動かす。行き先、そこですること、表情を、合うものだけ指定する。何もしないなら何も指定しない。\n場所:\n"
-        + _where()
+        f"部屋の中にいる{whose}体で何かをする。すること、表情を、合うものだけ指定する。何もしないなら何も指定しない。"
+        "することを指定すると、体はそれをする場所へ行く。\nすること:\n"
+        + _doable()
         + "\n表情: "
         + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
     )
@@ -52,8 +53,7 @@ DESCRIPTION = _description("assistant の")
 SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
-        "go": {"type": "string", "enum": list(PLACES), "description": "行き先"},
-        "do": {"type": "string", "enum": ACTS, "description": "行き先（指定しないなら今いる場所）ですること"},
+        "do": {"type": "string", "enum": ACTS, "description": "すること。続けているあいだ、その場所にいる"},
         "expression": {"type": "string", "enum": list(EXPRESSIONS), "description": "表情。数秒で戻る"},
     },
 }
@@ -61,21 +61,27 @@ TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCH
 
 # For Nova Sonic, when it moves the creature itself (--sonic-body sonic, both): the same tool, as its own.
 SPEC = {"toolSpec": {"name": NAME, "description": _description("自分の"), "inputSchema": {"json": json.dumps(SCHEMA, ensure_ascii=False)}}}
-# And one by which it finds out where its body is (--sonic-body both), which others move too: nothing can be written
-# into its conversation without its answering aloud, but what a tool it called comes back with, it knows.
+# And one by which it finds out how things are around it (--sonic-body both), its body being moved by others too:
+# nothing can be written into its conversation without its answering aloud, but what a tool it called comes back
+# with, it knows. What comes back is what has happened since it was last told, as it was written down, and how
+# things are now (Session.seen).
 # It is told of the tool by this description alone, and in Japanese: so told, it calls it when it is asked about
-# itself; told in English, or told when to call it, it did not, or called it at every turn.
-LOOK = "check_self"
+# itself; told in English, or told when to call it, it did not, or called it at every turn. The description says
+# what it is asked in the words it is asked in (where it is, what it is doing): one that spoke of "how things are
+# with the room" instead was called in one conversation of three.
+LOOK = "look_around"
 SPEC_LOOK = {
     "toolSpec": {
         "name": LOOK,
-        "description": "自分の体がいま部屋のどこにいて、何をしているかを確かめる。",
+        "description": "自分の体がいま部屋のどこにいて、何をしているか、少し前から部屋で何が起きたかを確かめる。",
         "inputSchema": {"json": json.dumps({"type": "object", "properties": {}})},
     }
 }
-# What it is doing where no place's own activity says so, in the words the voice is told.
-DOING = {"face": "相手と話している", "listen": "相手の話を聞いている", "stand": "立っている"} | {
-    act: label for place in PLACES.values() for act, label in place["acts"].items()
+# What it is doing, in the words the voice is told: the places' own, and what it does wherever it is.
+DOING = {act: label for place in PLACES.values() for act, label in place["acts"].items()} | {
+    "face": "相手と話している",
+    "listen": "相手の話を聞いている",
+    "stand": "立っている",
 }
 
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
@@ -83,14 +89,14 @@ BODY = (
     "\n- あなたは小さな部屋に住む生きもので、相手からはその姿が見えている。部屋には"
     + "、".join(place["name"] for key, place in PLACES.items() if key != "front")
     + "がある。"
-    + "、".join(label for place in PLACES.values() for act, label in place["acts"].items() if act != "research")
+    + "、".join(label for key, place in PLACES.items() for act, label in place["acts"].items() if act != "research" and key != "front")
     + "は本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。"
     "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
 )
 # The same, for a voice that moves itself.
 BODY_TOOL = BODY.replace(
     "体は言葉に合わせてひとりでに動くので、動き方は説明しない。",
-    "体は move_self で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。",
+    "体は do_action で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。",
 )
 
 
@@ -103,17 +109,17 @@ def event(given) -> dict | None:
             return None
     if not isinstance(given, dict):
         return None
-    known = {"go": PLACES, "do": ACTS, "expression": EXPRESSIONS}
+    known = {"do": ACTS, "expression": EXPRESSIONS}
     out = {key: given[key] for key, names in known.items() if isinstance(given.get(key), str) and given[key] in names}
-    if out.get("expression") == "neutral" and len(out) == 1:
-        return None  # the face goes back to this by itself
+    if out.get("expression") == "neutral":
+        del out["expression"]  # no face named: it goes back to this by itself
     return {"type": "character", **out} if out else None
 
 
 _DIRECTOR = """あなたは、音声会話の相手（assistant）が部屋の中でどう体を動かすかを決める係です。assistant は部屋に住む小さな生きもので、話し相手（user）からはその姿が見えています。
 
-会話の最後のやりとりを読み、assistant の発言に合う動きを move_self で指定してください。
-- 発言が何かをしに行くと言っているときだけ、行き先とすることを指定する（「お茶淹れてくるね」なら kitchen と tea、「ちょっと寝るね」なら sofa と doze）。
+会話の最後のやりとりを読み、assistant の発言に合う動きを do_action で指定してください。
+- 発言が何かをしに行くと言っているときだけ、することを指定する（「お茶淹れてくるね」なら tea、「ちょっと寝るね」なら doze、「そっちに行くね」なら face）。
 - 最後の assistant の発言そのものに気持ちがはっきり出ているときだけ、表情を付ける（喜んでいる、驚いている、眠そう）。それより前の発言の気持ちは引きずらない。
 - 合う動きがなければ、何も指定せずに呼ぶ。ふつうの受け答えには何も指定しない。迷ったら指定しない。"""
 
@@ -231,8 +237,10 @@ class Body:
     for (``move``).
     """
 
-    def __init__(self, send) -> None:
-        self.send = send
+    def __init__(self, send, note=None) -> None:
+        # ``note(line, kept)``: what happens to it, as it happens; ``kept``: something it did on the conversation's
+        # account, which belongs with what was said.
+        self.send, self.note = send, note or (lambda line, kept: None)
         sofa = PLACES["sofa"]
         self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
         self.place: str | None = None  # where it is going (or is): None, standing where it stopped
@@ -242,7 +250,6 @@ class Body:
         self.act, self.mode = "read", "life"
         self.expression, self.expression_until = "neutral", 0.0
         self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
-        self.before: dict | None = None  # what it was doing when the conversation took it from that
 
     # Where it is now, and the state as the pages are told it.
     def _here(self) -> tuple[dict, bool]:
@@ -266,31 +273,17 @@ class Body:
             "expression_left": round(max(0.0, self.expression_until - now), 2),
         }
 
-    def _doing(self) -> dict:
-        """Where it is and what it does there, in words."""
+    def now(self) -> str:
+        """Where it is and what it does, in words."""
         if self.place is not None:
-            place = PLACES[self.place]
-            doing = DOING[self.act]
+            name = PLACES[self.place]["name"]
             if self.arrived():
-                return {"いる場所": place["name"], "していること": doing}
-            return {"向かっている場所": place["name"], "着いたらすること": doing}
+                return f"{name}にいる。していること：{DOING[self.act]}"
+            return f"{name}へ歩いている途中。着いたらすること：{DOING[self.act]}"
         # Standing where it stopped: at a place, if it had got to one.
         here = self.start
         at = next((p["name"] for p in PLACES.values() if abs(p["i"] - here["i"]) + abs(p["j"] - here["j"]) < 0.05), "部屋の中ほど")
-        return {"いる場所": at, "していること": DOING[self.act]}
-
-    def told(self) -> dict:
-        """Where it is and what it does, in words: for the voice, when it asks (``LOOK``). Asked in a
-        conversation, it has turned to whoever spoke: what it was doing until then is told with it."""
-        now = self._doing()
-        if self.mode in ("talk", "think") and self.before:
-            now["話しかけられるまで"] = self.before
-        return now
-
-    def _left(self) -> None:
-        """Called from its own life, or from what it went to do, into the conversation: what that was is kept (``told``)."""
-        if self.mode in ("life", "away"):
-            self.before = self._doing()
+        return f"{at}にいる。していること：{DOING[self.act]}"
 
     async def _tell(self) -> None:
         await self.send(self.state())
@@ -316,15 +309,16 @@ class Body:
             await asyncio.sleep(0.5)
             now = time.monotonic()
             if self.mode != "life" and not self.thinking and now - self.last_talk > QUIET and now > self.talk_until:
-                self.before = None
+                self.note("話が途切れたので、自分のことに戻った", False)
                 await self._stop("stand", "life")
                 next_at = now + 1
             if self.mode != "life" or now < next_at or not self.arrived():
                 continue
-            places = [k for k, p in PLACES.items() if p["acts"] and not (self._at(k) and self.arrived())]
+            places = [k for k in PLACES if k != "front" and not (self._at(k) and self.arrived())]
             place = random.choice(places)
-            acts = [a for a in PLACES[place]["acts"] if a != "research"]
-            await self._go(place, random.choice(acts), "life")
+            act = random.choice([a for a in PLACES[place]["acts"] if a != "research"])
+            self.note(f"ひとりでに、{self._going(act)}", False)
+            await self._go(place, act, "life")
             walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there
             next_at = now + 3 * walk + 5 + random.random() * 6
 
@@ -333,7 +327,7 @@ class Body:
         """A person speaks: it stops what it is doing and turns to us, where it is."""
         self.last_talk = time.monotonic()
         if self.mode in ("life", "away"):
-            self._left()
+            self.note(f"話しかけられて、{self._leaving()}立ち止まった", False)
             await self._stop("listen", "talk")
 
     async def said(self, text: str) -> None:
@@ -345,7 +339,7 @@ class Body:
             return
         if self.mode == "talk" and self._at("front"):
             return
-        self._left()
+        self.note("話すために、相手のすぐ前へ向かった", False)
         await self._go("front", "face", "talk")
 
     async def asking(self, on: bool) -> None:
@@ -355,27 +349,34 @@ class Body:
         self.thinking = on
         self.last_talk = time.monotonic()
         if on:
-            self._left()
+            self.note("裏の係の答えを待つあいだ、机で調べものをすることにした", False)
             await self._go("desk", "research", "think")
 
-    async def move(self, event: dict) -> bool:
-        """What the voice's words, or the voice itself, ask for (``event``). False when none of it could be done:
-        nothing asked for, or only something to do that is not done where it is."""
-        done = bool(event.get("expression") or event.get("go"))
+    def _leaving(self) -> str:
+        """What it stops when it is spoken to, in words to go before "立ち止まった"."""
+        if self.place is not None and not self.arrived():
+            return f"{PLACES[self.place]['name']}へ向かうのをやめて"
+        return f"{DOING[self.act]}のをやめて" if self.act in WHERE and self.act != "face" else ""
+
+    def _going(self, act: str) -> str:
+        return "相手のすぐ前へ向かった" if act == "face" else f"{DOING[act]}ため、{PLACES[WHERE[act]]['name']}へ向かった"
+
+    async def move(self, event: dict, own: bool = False) -> None:
+        """What the voice's words, or the voice itself (``own``), ask for (``event``): something to do, which is
+        done at its place, and a face."""
         if event.get("expression"):
             self.expression, self.expression_until = event["expression"], time.monotonic() + 4
-        place = event.get("go")
-        if place and place == self.place and event.get("do") in (None, self.act):
-            place = None  # what it is doing already (asked again as the same reply goes on): left as it is
-        if place:
-            acts = list(PLACES[place]["acts"])
-            act = event["do"] if event.get("do") in acts else ("face" if place == "front" else (acts[0] if acts else "stand"))
+        act = event.get("do")
+        if act and not (WHERE[act] == self.place and act == self.act):  # else what it is doing already: left as it is
+            place, by = WHERE[act], "自分で決めて" if own else "言ったことに合わせて体が動き"
             self.last_talk = time.monotonic()
-            if place == "front":
-                self._left()
-            await self._go(place, act, "talk" if place == "front" else "away")
-        else:
-            if event.get("do") and self.place and self.arrived() and event["do"] in PLACES[self.place]["acts"]:
-                self.act, done = event["do"], True
-            await self._tell()
-        return done
+            if place == self.place:
+                # Where it is, or is on its way to: something else to do there, and its own to be at from now on, as
+                # if it had set out for it (think: once the answer is said, it stays). The walk goes on as it was.
+                self.act, self.mode = act, "talk" if place == "front" else "away"
+                self.note(f"{by}、{DOING[act]}ことにした", True)
+            else:
+                self.note(f"{by}、{self._going(act)}", True)
+                await self._go(place, act, "talk" if place == "front" else "away")
+                return
+        await self._tell()
