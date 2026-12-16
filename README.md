@@ -1,18 +1,18 @@
 # Duplex Voice
 
-ブラウザで話す音声対話。聞きながら話せるモデルが会話を進め、考える必要のある質問は裏で Claude に任せる。
-いくつかの組み合わせを同じページで試せる。
+ブラウザーで使う音声対話アプリ。音声の入力と出力を同時に処理できる音声対話モデルが会話を進め、推論が必要な質問は Claude に問い合わせる。
+次の組み合わせを同じページで使える。
 
-| 起動 | 聞く・話す | 裏で考える | 声 |
+| 起動 | 音声対話 | 推論 | 音声合成 |
 |---|---|---|---|
 | `--sonic --sonic-voice voicevox` | Amazon Nova 2.5 Sonic | Claude Opus | VOICEVOX（ずんだもんなど） |
-| `--sonic` | Amazon Nova 2.5 Sonic | Claude Opus | Nova Sonic 自身の声 |
-| `--live` | GPT-Live | Claude Opus | GPT-Live 自身の声 |
+| `--sonic` | Amazon Nova 2.5 Sonic | Claude Opus | Nova Sonic の音声 |
+| `--live` | GPT-Live | Claude Opus | GPT-Live の音声 |
 | （なし） | Whisper か Transcribe → Claude Haiku | Claude Opus | VOICEVOX か Polly |
 
-主に使っているのは 1 行目。以下はその構成の説明。
+主に使っているのは 1 行目の構成。以下はその説明。
 
-## しくみ（Nova Sonic × VOICEVOX）
+## 構成（Nova Sonic × VOICEVOX）
 
 ```mermaid
 flowchart LR
@@ -23,8 +23,8 @@ flowchart LR
 
     subgraph Server["duplex_voice サーバー (aiohttp)"]
         WS["WebSocket"]
-        Nova["nova/<br/>会話の制御・つなぎ直し<br/>会議モード・相づち・履歴"]
-        Asides["待つ間の一言<br/>(合成済み)"]
+        Nova["nova/<br/>会話の制御・ストリームの更新<br/>会議モード・相づち・履歴"]
+        Asides["待機メッセージ<br/>(合成済み)"]
     end
 
     subgraph AWS["AWS (東京)"]
@@ -34,7 +34,7 @@ flowchart LR
     end
 
     subgraph Claude["Claude"]
-        Opus["Claude Opus<br/>(裏で考える係)"]
+        Opus["Claude Opus<br/>(エキスパート)"]
         Haiku["Claude Haiku<br/>(履歴の要約)"]
     end
 
@@ -44,63 +44,63 @@ flowchart LR
     WS --> Nova
     Nova -- 音声 --> Sonic
     Nova -- 音声 --> Transcribe
-    Transcribe -- "名前 / 別の聞き取り" --> Nova
-    Sonic -- 返事の文 --> Nova
+    Transcribe -- "名前の検出 / 書き起こし" --> Nova
+    Sonic -- 応答のテキスト --> Nova
     Sonic -- "ask_expert" --> Nova
     Nova -- "質問 + 会話の記録" --> Opus
-    Opus -- 答え --> Nova
+    Opus -- 回答 --> Nova
     Nova -. "web_search" .-> Search
     Nova -- 長くなった履歴 --> Haiku
-    Nova -- 文 --> VV
-    VV -- "音声 (少しずつ)" --> Nova
+    Nova -- テキスト --> VV
+    VV -- "音声 (ストリーミング)" --> Nova
     Asides --> Nova
     Nova -- 音声 --> WS
     WS --> Spk
 ```
 
-- **Nova Sonic** がマイクの音を聞き、返事を文字で書く。雑談や相づちは自分で返す。
-- 知識や調べものは、Sonic がツール `ask_expert` で **Claude Opus** に任せる。待つ間は用意しておいた一言（「ちょっと待つのだ」など）を流す。Opus は [Strands Agents](https://strandsagents.com/) のエージェントで、必要なら Web 検索（Bedrock AgentCore）を使う。ツールは、関数（`strands.tool`）を書いて [expert.py](duplex_voice/expert.py) の `tools()` に足す（Sonic のほうは Strands に載せていない：[docs/strands-sonic.md](docs/strands-sonic.md)）。
-- **VOICEVOX** が Sonic の書いた文を読む。0.26 以降のエンジンなら、できた分から少しずつ受け取って流す（`--tts-segment`）。
-- **Amazon Transcribe** が並行で聞く（`--sonic-transcribe`）。Sonic と聞き取りが食い違うときは両方を Opus に渡す。
-- **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を聞いたときだけ、その発言の頭から Sonic に聞かせる。話が終わったら Sonic が自分で下がる。ページのチェックで途中から切り替えられる。
-- **部屋**：同じアドレス（`?room=…`）を開いた人は同じ会話に入る。Sonic が聞くのは一度に一人で、ほかの人の声はサーバーを通して互いのページに届く。会議モードの名前（`--sonic-gate`）を決めてあれば、初めて 2 人目が入ったときに会議モードになる。ミュートもできる。詳しくは [docs/rooms.md](docs/rooms.md)。
-- **部屋の生きもの**：会話の画面の上に小さな部屋があり、声の主が丸い生きものとして中で過ごす。話すと手前に来て、言葉が吹き出しに出る。Sonic が何か言うたびに Claude Haiku が直前のやりとりを読み、合うときだけ動きを決める（「お茶淹れてくるね」ならキッチンでお茶）。場所とできることは [room.json](duplex_voice/room.json) に書き、ページと Haiku の両方が読む。部屋では居場所をサーバーが持ち、全員のページに同じ姿を見せる。`--sonic-body sonic` にすると、Haiku ではなく Sonic 自身がツールで動かす。
-- Sonic の接続は 8 分が上限なので、6 分半で切れ目を待って新しい接続に履歴を引き継ぐ。履歴が長くなったら Claude Haiku が要約する。
+- **Nova Sonic**：マイクの音声を受け取り、応答をテキストで出力する。雑談や相づちには、Claude Opus を介さずに応答する。
+- **Claude Opus（エキスパート）**：知識や調査が必要な質問は、Sonic がツール `ask_expert` で問い合わせる。回答を待つ間は、事前に合成した待機メッセージ（「ちょっと待つのだ」など）を再生する。[Strands Agents](https://strandsagents.com/) のエージェントとして実装していて、必要に応じて Web 検索（Bedrock AgentCore）を使う。ツールを追加するには、関数（`strands.tool`）を書いて [expert.py](duplex_voice/expert.py) の `tools()` に加える。Sonic は Strands に移していない（[docs/strands-sonic.md](docs/strands-sonic.md)）。
+- **VOICEVOX**：Sonic が出力したテキストを読み上げる。0.26 以降のエンジンでは、合成できた分から順に受け取って再生する（`--tts-segment`）。
+- **Amazon Transcribe**：同じ音声を並行して書き起こす（`--sonic-transcribe`）。Sonic の認識結果と異なる場合は、両方を Opus に渡す。
+- **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を検出したときだけ、その発言を先頭から Sonic に入力する。やりとりが終わると、Sonic は待機に戻る。ページのスイッチで会話中に切り替えられる。
+- **部屋**：同じ URL（`?room=…`）を開いた利用者は同じ会話に参加する。Sonic に入力するのは一度に 1 人の音声で、参加者どうしの音声はサーバー経由で互いのページに転送する。`--sonic-gate` の名前を設定している場合、2 人目が初めて参加したときに会議モードに切り替わる。ミュートにも対応している。詳細は [docs/rooms.md](docs/rooms.md)。
+- **キャラクター**：会話の画面の上部に小さな部屋を表示し、その中に話者のキャラクター（丸い姿）を置く。発話中は手前に移動し、発言を吹き出しに表示する。Sonic が発話するたびに Claude Haiku が直前のやりとりを読み、該当する場合だけ動作を決める（「お茶淹れてくるね」ならキッチンでお茶を淹れる）。場所と動作の定義は [room.json](duplex_voice/room.json) にあり、ページと Haiku の両方が参照する。部屋ではキャラクターの位置をサーバーが保持し、全員のページに同じ状態を表示する。`--sonic-body sonic` を指定すると、Haiku ではなく Sonic がツールで動かす。
+- **ストリームの更新**：Sonic の接続は 8 分が上限。6 分半を過ぎたら会話の切れ目で新しいストリームに切り替え、履歴を引き継ぐ。履歴が長くなると Claude Haiku が要約する。
 
-## 手元で動かす
+## ローカルで動かす
 
 ```bash
 uv sync
-(cd web && npm ci && npm run build)   # 画面をビルドする（duplex_voice/web/ にできる。Node 22.12 以上）
-# VOICEVOX エンジンを 127.0.0.1:50021 で動かしておく
+(cd web && npm ci && npm run build)   # ページをビルドする（出力先は duplex_voice/web/。Node 22.12 以上）
+# VOICEVOX エンジンを 127.0.0.1:50021 で起動しておく
 .venv/bin/python -m duplex_voice --sonic --sonic-voice voicevox \
     --sonic-transcribe --sonic-asides over --web-search --aws-profile PROFILE
 ```
 
-http://127.0.0.1:8787 を開く。画面を直しながら試すときは、サーバーを動かしたまま `cd web && npm run dev` で Vite から配る（`DUPLEX_SERVER` でサーバーの場所。既定は `http://127.0.0.1:8787`）。
+http://127.0.0.1:8787 を開く。ページを変更しながら確認するときは、サーバーを起動したまま `cd web && npm run dev` で Vite から配信する（サーバーの URL は `DUPLEX_SERVER` で指定。既定は `http://127.0.0.1:8787`）。
 
-- AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える資格情報。`--aws-profile`（なければ `AWS_PROFILE` や既定）のプロファイルを botocore が読む（`aws login`、SSO なども）。
+- AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える認証情報が必要。`--aws-profile`（未指定なら `AWS_PROFILE` か既定）のプロファイルを botocore が読み込む（`aws login`、SSO にも対応）。
 - Claude：既定は Anthropic の API（`ant auth login` か `ANTHROPIC_API_KEY`）。`--claude bedrock` で Bedrock 経由になる。
-- `--live` は OpenAI のキーが要る（`OPENAI_API_KEY` か、macOS のキーチェーン項目 `duplex-voice-openai`）。
+- `--live` には OpenAI の API キーが必要（`OPENAI_API_KEY` か、macOS のキーチェーン項目 `duplex-voice-openai`）。
 - フラグの一覧は `python -m duplex_voice --help`。
 
 ## AWS で動かす
 
 ```mermaid
 flowchart LR
-    Browser["ブラウザー<br/>build/page を静的に配る"] -- "ログイン" --> Cognito
+    Browser["ブラウザー<br/>build/page を静的に配信"] -- "ログイン" --> Cognito
     Browser -- "トークン付き WebSocket<br/>と /invocations" --> FrontJWT
     Script["スクリプト<br/>room_client.py"] -- "SigV4 署名付き" --> FrontIAM
 
     subgraph AWS["AWS"]
         Cognito["Cognito<br/>ユーザープール"]
-        subgraph RuntimeJWT["AgentCore Runtime（JWT 認証）：人が使う入口"]
-            FrontJWT["入口<br/>トークンを確かめ、<br/>セッションで振り分ける"] --> AppJWT["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
+        subgraph RuntimeJWT["AgentCore Runtime（JWT 認証）：利用者向け"]
+            FrontJWT["エンドポイント<br/>トークンを検証し、<br/>セッションで振り分ける"] --> AppJWT["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
         end
-        subgraph RuntimeIAM["AgentCore Runtime（IAM 認証）：スクリプトで試す入口"]
-            FrontIAM["入口<br/>署名を確かめ、<br/>セッションで振り分ける"] --> AppIAM["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
+        subgraph RuntimeIAM["AgentCore Runtime（IAM 認証）：スクリプトでの確認用"]
+            FrontIAM["エンドポイント<br/>署名を検証し、<br/>セッションで振り分ける"] --> AppIAM["コンテナ：アプリ本体<br/>部屋 1 つにつき 1 つ"]
         end
-        subgraph Services["呼ぶ先"]
+        subgraph Services["利用するサービス"]
             Sonic["Nova 2.5 Sonic"]
             Transcribe["Transcribe"]
             Bedrock["Claude (Bedrock)"]
@@ -110,7 +110,7 @@ flowchart LR
         ECR["ECR"]
     end
 
-    FrontJWT -. "鍵で署名を確かめる" .-> Cognito
+    FrontJWT -. "公開鍵で署名を検証" .-> Cognito
     AppJWT --> Services
     AppIAM --> Services
     ECR -. "同じイメージ (Dockerfile.slim)" .-> RuntimeJWT
@@ -118,74 +118,72 @@ flowchart LR
     ECR -. イメージ .-> Lambda
 ```
 
-- **AgentCore Runtime**：AWS が運用する入口と、その後ろのコンテナでできている。入口は認証し、セッション ID でコンテナに振り分ける。コンテナがアプリ本体（`deploy/Dockerfile.slim`）で、`--runtime` で Runtime の決まりの形（8080、`/ping`、`/invocations`、`/ws`）になる。セッションは部屋ごとなので、部屋 1 つにコンテナ 1 つ。部屋の様子はそのコンテナのメモリにある。
-  - 同じイメージで Runtime が 2 つある。1 つの Runtime は JWT と SigV4 の片方しか受け付けないため。コンテナは Runtime ごとに別なので、ページとスクリプトで同じ部屋名を使っても同じ会話には入らない。
-  - **JWT 認証**（`deploy/terraform/cognito.tf`）：人が使う。ページが Cognito でログインし、トークンを付けて直接つなぐ。
-  - **IAM 認証**（`deploy/terraform/main.tf`）：スクリプトから試すときに使う。AWS の資格情報で署名する。
-- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の場所）を `build/page/` に作る。静的に配るだけでよい（[direct.ts](web/src/direct.ts)）。
-- **Cognito**：ユーザーは管理者が入れる。自分で登録はできない（[docs/cognito.md](docs/cognito.md)）。
-- **Lambda**：VOICEVOX のエンジンだけ（`deploy/Dockerfile.voicevox-lambda`）。公式イメージに Lambda Web Adapter を足したもので、関数 URL から署名付きで呼ぶ。arm64、10GB、4 スレッド、応答はできた分から返す。
+- **AgentCore Runtime**：AWS が運用するエンドポイントと、その背後のコンテナで構成される。エンドポイントが認証を行い、セッション ID でコンテナに振り分ける。コンテナがアプリ本体（`deploy/Dockerfile.slim`）で、`--runtime` を付けると Runtime の仕様（ポート 8080、`/ping`、`/invocations`、`/ws`）で動く。セッションは部屋ごとなので、部屋 1 つにコンテナ 1 つ。部屋の状態はそのコンテナのメモリにある。
+  - 同じイメージで Runtime を 2 つ動かしている。1 つの Runtime が受け付ける認証は、JWT と SigV4 のどちらか一方のため。コンテナは Runtime ごとに別なので、ページとスクリプトで同じ部屋名を使っても同じ会話にはならない。
+  - **JWT 認証**（`deploy/terraform/cognito.tf`）：利用者向け。ページが Cognito でログインし、トークンを付けて直接接続する。
+  - **IAM 認証**（`deploy/terraform/main.tf`）：スクリプトでの確認用。AWS の認証情報で署名する。
+- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の設定）を `build/page/` に生成する。静的ファイルとして配信する（[direct.ts](web/src/direct.ts)）。
+- **Cognito**：ユーザーは管理者が作成する。セルフサインアップは無効（[docs/cognito.md](docs/cognito.md)）。
+- **Lambda**：VOICEVOX のエンジンだけを動かす（`deploy/Dockerfile.voicevox-lambda`）。公式イメージに Lambda Web Adapter を追加したもので、関数 URL を署名付きで呼び出す。arm64、メモリ 10GB、4 スレッド。応答はストリーミングで返す。
 
 ```bash
-export AWS_PROFILE=PROFILE TF_VAR_profile=PROFILE                                    # 使う AWS CLI のプロファイル
+export AWS_PROFILE=PROFILE TF_VAR_profile=PROFILE                                    # 使用する AWS CLI のプロファイル
 cd deploy/terraform
 terraform init
-terraform apply -target=aws_ecr_repository.app -target=aws_ecr_repository.voicevox   # 1. イメージの置き場所
-../push.sh v1 && ../push-voicevox.sh                                                 # 2. イメージを作って上げる
-aws transcribe create-vocabulary --vocabulary-name duplex-voice-names --language-code ja-JP --phrases ずんだもん   # 3. 会議モードで呼ぶ名前の語彙
+terraform apply -target=aws_ecr_repository.app -target=aws_ecr_repository.voicevox   # 1. イメージのリポジトリ
+../push.sh v1 && ../push-voicevox.sh                                                 # 2. イメージのビルドとプッシュ
+aws transcribe create-vocabulary --vocabulary-name duplex-voice-names --language-code ja-JP --phrases ずんだもん   # 3. 会議モードの名前のカスタム語彙
 terraform apply -var image_tag=v1                                                    # 4. ロール、Lambda、Runtime、Cognito
 POOL=$(terraform output -raw user_pool_id)
 aws cognito-idp admin-create-user --user-pool-id "$POOL" --username NAME --message-action SUPPRESS
-read -rs PASSWORD   # 打ったものは画面にもシェルの履歴にも残らない
-aws cognito-idp admin-set-user-password --user-pool-id "$POOL" --username NAME --password "$PASSWORD" --permanent   # 5. 使う人
+read -rs PASSWORD   # 入力は画面にもシェルの履歴にも残らない
+aws cognito-idp admin-set-user-password --user-pool-id "$POOL" --username NAME --password "$PASSWORD" --permanent   # 5. ユーザーの作成
 cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d build/page 8795                         # 6. ページ
 ```
 
-- イメージのタグは毎回新しくする（`v2`、`v3`…）。同じタグに上げ直しても Terraform には変更に見えず、Runtime は前のイメージのまま動く。`push.sh` も `terraform apply` もタグの既定値を持たない。
-- VOICEVOX のイメージは `push-voicevox.sh` のあと `terraform apply` をもう一度流すと、作り直した分に入れ替わる（タグではなく中身のダイジェストで指している）。
-- 3 の語彙は、既定のフラグ（`app_args`）が `--transcribe-vocabulary duplex-voice-names` を渡すために要る。無いと Transcribe が始まらず（ページには「Transcribe が切れた」と出て、つなぎ直しを繰り返す）、会議モードで名前を呼んでも起きない。使わないなら `-var app_args=…` でそのフラグを外す。
+- イメージのタグは毎回変える（`v2`、`v3`…）。同じタグでプッシュし直しても Terraform は変更を検出せず、Runtime は前のイメージのまま動く。`push.sh` と `terraform apply` のどちらにも、タグの既定値はない。
+- VOICEVOX のイメージは、`push-voicevox.sh` のあとに `terraform apply` をもう一度実行すると、新しいものに切り替わる（タグではなくダイジェストで参照しているため）。
+- 手順 3 の語彙が必要なのは、既定のフラグ（`app_args`）が `--transcribe-vocabulary duplex-voice-names` を渡すため。語彙がないと Transcribe を開始できず（ページに「Transcribe が切れた」と表示され、再接続を繰り返す）、会議モードで名前を呼んでも応答しない。使わない場合は `-var app_args=…` でそのフラグを外す。
 
-http://127.0.0.1:8795 を開き、5 のユーザーでログインする。同じアドレス（`?room=…` 付き）を開いた人は同じ会話に入る。消すときは `terraform destroy`。
+http://127.0.0.1:8795 を開き、手順 5 のユーザーでログインする。同じ URL（`?room=…` 付き）を開いた利用者は同じ会話に参加する。削除は `terraform destroy`。
 
-スクリプトから試すとき（ログインなし、IAM 認証の Runtime）：
-
-手元で VOICEVOX（`http://127.0.0.1:50021`）を動かしておく。スクリプトが話す声をそれで作る。
+スクリプトで確認する場合（ログインなし、IAM 認証の Runtime）は、ローカルで VOICEVOX（`http://127.0.0.1:50021`）を起動しておく。スクリプトが送る音声の合成に使う。
 
 ```bash
 .venv/bin/python scripts/room_client.py --runtime "$(cd deploy/terraform && terraform output -raw runtime_arn)" --aws-profile "$AWS_PROFILE" SCRIPT.json
 ```
 
-知っておくこと：
+補足：
 
-- VOICEVOX を Lambda に分けているのは、Runtime のコンテナ（2 vCPU）に入れると、合成に声の長さと同じかそれ以上かかるため。Lambda（6 vCPU、4 スレッド）では 1 文節 1〜2.5 秒で、少しずつ受け取ると最初の音は 0.4〜0.7 秒で出る。`deploy/Dockerfile` は VOICEVOX をコンテナに入れた形で、この Terraform からは使わない（Terraform はいつも `DUPLEX_TTS_URL` に Lambda を入れるので、コンテナの中のエンジンは起動されず、`voicevox_args` も効かない）。
-- しばらく使わないと、最初の一言だけ数秒遅れる（Lambda と Runtime の起こし直し）。
-- VOICEVOX の Lambda が同時にいくつ動けるかは `-var voicevox_lambda_concurrency=N` で抑えられる（既定は -1 で、アカウントの上限まで）。予約するには、アカウントの同時実行数の上限に 100 以上の空きが要る。
-- Dockerfile の土台のイメージは、タグに加えてダイジェスト（`@sha256:…`）で固定してある。新しいものにするときは `docker buildx imagetools inspect イメージ:タグ` の Digest に書き換える。
+- VOICEVOX を Lambda に分けている理由：Runtime のコンテナ（2 vCPU）で動かすと、合成に音声の長さと同じかそれ以上の時間がかかる。Lambda（6 vCPU、4 スレッド）では 1 文節あたり 1〜2.5 秒で、ストリーミングで受け取ると最初の音声は 0.4〜0.7 秒で届く。`deploy/Dockerfile` は VOICEVOX をコンテナに含めた構成で、この Terraform では使わない（Terraform は常に `DUPLEX_TTS_URL` に Lambda の URL を設定するため、コンテナ内のエンジンは起動されず、`voicevox_args` も効かない）。
+- しばらく使わないと、最初の応答だけ数秒遅れる（Lambda と Runtime のコールドスタート）。
+- VOICEVOX の Lambda の同時実行数は `-var voicevox_lambda_concurrency=N` で制限できる（既定は -1 で、アカウントの上限まで）。予約するには、アカウントの同時実行数の上限に 100 以上の空きが必要。
+- Dockerfile のベースイメージは、タグに加えてダイジェスト（`@sha256:…`）で固定している。更新するときは `docker buildx imagetools inspect イメージ:タグ` の Digest に書き換える。
 
-Claude を Bedrock でなく Anthropic の API で呼ぶとき（AWS のアカウントが新しいモデルを呼べないとき）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から自分が誰かを示す短命のトークンをもらい、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。変数は `deploy/terraform/terraform.tfvars`（git には入らない）に書いておけば、以後の `terraform apply` で付け忘れない（外すと Bedrock に戻る）。
+Claude を Bedrock ではなく Anthropic の API で呼び出す場合（AWS アカウントで新しいモデルを使えないときなど）は、`-var claude=anthropic` を付ける。API キーは使わず、Workload Identity Federation で認証する。Runtime のロールが AWS STS から短期のトークンを取得し、SDK がそれを Anthropic のトークンに交換する（`deploy/terraform/anthropic.tf`）。変数を `deploy/terraform/terraform.tfvars`（git の管理外）に書いておくと、以降の `terraform apply` で指定が不要になる（外すと Bedrock に戻る）。
 
 ```bash
-terraform apply -var claude=anthropic -target=aws_iam_outbound_web_identity_federation.sts   # 1. AWS アカウントの外向きフェデレーションを有効に
+terraform apply -var claude=anthropic -target=aws_iam_outbound_web_identity_federation.sts   # 1. AWS アカウントのアウトバウンドフェデレーションを有効化
 terraform output -raw sts_issuer; terraform output -raw runtime_role                         # 2. Claude Console の Workload identity > Connect workload > AWS に、
-                                                                                              #    この発行者とロール（subject）、audience https://api.anthropic.com を入れる
+                                                                                              #    この発行者とロール（subject）、audience https://api.anthropic.com を登録する
 terraform apply -var claude=anthropic -var image_tag=TAG \
-  -var 'anthropic_federation={rule_id="fdrl_...",organization_id="...",service_account_id="svac_...",workspace_id="wrkspc_..."}'   # 3. Runtime をそちらに
+  -var 'anthropic_federation={rule_id="fdrl_...",organization_id="...",service_account_id="svac_...",workspace_id="wrkspc_..."}'   # 3. Runtime を切り替える
 ```
 
-## 手を入れるとき
+## 開発
 
 ```sh
-uv run ruff check . && uv run ruff format .   # 書き方と整形（1 行 160 字まで）
-uv run mypy                                   # 型
+uv run ruff check . && uv run ruff format .   # リントと整形（1 行 160 字まで）
+uv run mypy                                   # 型チェック
 uv run pytest                                 # テスト
-(cd web && npm run check && npm test)         # ページの型とテスト（Vitest）
+(cd web && npm run check && npm test)         # ページの型チェックとテスト（Vitest）
 ```
 
-パッケージの中の import は相対で書く（`from . import llm`、`from ..stretch import Stretch`）。`tests/test_imports.py` が見張っている。
+パッケージ内の import は相対で書く（`from . import llm`、`from ..stretch import Stretch`）。`tests/test_imports.py` で検査している。
 
 ## 既知の制限
 
-- 答えを待つ間に話し続けると、Sonic が同じ質問をもう一度裏に出すことがある（両方に答えが返る）。
-- Sonic は相手の声で話を止める。止めるのを弱める設定はないので、`--sonic-asides over` では届いている分を最後まで流す。
-- ページはまだ手元から配っている。CloudFront と S3 に置くこと、Entra ID とつなぐことはまだ（[docs/cognito.md](docs/cognito.md)）。
-- 部屋は Runtime のセッションごとに分かれるので、新しい部屋ではコンテナが起きるまで待つ。ページを開いたときに起こし始めるので、話し始めるまでに 3〜4 秒あれば待たない（[docs/rooms.md](docs/rooms.md)）。
+- 回答を待つ間に話し続けると、Sonic が同じ質問をもう一度 Opus に問い合わせることがある（両方に回答が返る）。
+- Sonic は入力された音声で応答を止める。この感度を下げる設定はないため、`--sonic-asides over` では、受信済みの音声を最後まで再生する。
+- ページはローカルから配信している。CloudFront と S3 での配信、Entra ID との連携は未対応（[docs/cognito.md](docs/cognito.md)）。
+- 部屋は Runtime のセッションごとに分かれるため、新しい部屋ではコンテナの起動を待つ。起動はページを開いた時点で始まるので、会話を始めるまでに 3〜4 秒あれば待ち時間は出ない（[docs/rooms.md](docs/rooms.md)）。
