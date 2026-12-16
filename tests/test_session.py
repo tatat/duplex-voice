@@ -582,3 +582,171 @@ def test_a_packed_microphone_is_unpacked_to_be_heard_and_passed_on_packed_to_tho
         await settled(session)
 
     asyncio.run(run())
+
+
+def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_told_what_has_happened(opened, monkeypatch):
+    async def go():
+        answers: list[asyncio.Future] = []
+
+        async def direct(turns):
+            answers.append(asyncio.get_running_loop().create_future())
+            return await answers[-1]
+
+        async def answered(event):
+            """Haiku answers what it is being asked, and that is done with."""
+            async with asyncio.timeout(2):
+                while not answers or answers[-1].done():  # until Haiku has been asked
+                    await asyncio.sleep(0)
+                asked = answers[-1]
+                asked.set_result({"type": "character", **event})
+                while director.busy and answers[-1] is asked:
+                    await asyncio.sleep(0)
+
+        async def called(name: str, given: dict) -> list[str]:
+            await session.tool_used(cast(Any, link), {"toolName": name, "toolUseId": "t", "content": json.dumps(given)})
+            return results(link)[-1]["様子"].split("\n")
+
+        monkeypatch.setattr(session_module.character, "direct", direct)
+        session, _ = await begun("--sonic-body", "both")
+        link, body, director = opened[0], session.avatar, cast(Any, session.director)
+        offered = next(event["promptStart"] for event in link.sent if "promptStart" in event)["toolConfiguration"]["tools"]
+        assert {"do_action", "look_around"} <= {tool["toolSpec"]["name"] for tool in offered}
+        one = session.room.members[0]
+
+        # Reading on the sofa, and spoken to: it looks around, and is told how things are.
+        await session.user_said("いまどこにいる？", one)
+        assert await called("look_around", {}) == ["いま　ソファにいる。していること：本を読む"]  # spoken to, it reads on
+
+        # It says something, of which Haiku is asked, and then goes to make tea itself. It is told what else has
+        # happened with that; and of what Haiku answers, even a turn late, only the face is done.
+        await session.about_to_say("のどが渇いたのだ")
+        assert await called("do_action", {"do": "tea"}) == [
+            "1 秒前　お茶を淹れるため、キッチンへ向かった",
+            "いま　キッチンへ歩いている途中。着いたらすること：お茶を淹れる",
+        ]
+        session.note("user", "（ほかの人どうしの話）", one)  # heard by the ears alone: no turn of the model's
+        await session.about_to_say("お茶を淹れてくるのだ")
+        await session.user_said("外はどう？", one)
+        await answered({"do": "look", "expression": "happy"})
+        await answered({"do": "look"})  # and what it was asked meanwhile, of the same turn
+        assert len(answers) == 2 and body.place == "kitchen" and body.state()["expression"] == "happy"
+
+        # In this turn it names nothing: Haiku is asked, and what it says is done, and kept with what was said.
+        await session.about_to_say("見てみるのだ")
+        await answered({"do": "look"})
+        assert body.place == "window" and session.turns[-1]["events"] == ["窓の外を眺めるため、窓辺へ向かった"]
+
+        # A face of its own, and nothing to do: what to do is Haiku's to say, and the face is not.
+        await session.user_said("えっ、雪だよ", one)
+        await called("do_action", {"expression": "surprised"})
+        await session.about_to_say("ほんとなのだ")
+        await answered({"do": "tea", "expression": "sleepy"})
+        assert body.place == "kitchen" and body.state()["expression"] == "surprised"
+
+        # A new stream is told what happened, with the words of the user's that it came after; and so is who reads the transcript.
+        await session.connect(session.history_of(session.turns))
+        past = [event["textInput"]["content"] for event in opened[-1].sent if "textInput" in event and event["textInput"]["contentName"].startswith("past-")]
+        assert past[0] == "いまどこにいる？\n<system-reminder>この発言のあとに部屋で起きたこと：お茶を淹れるため、キッチンへ向かった。</system-reminder>"
+        told = session.history_of(session.turns)
+        session.log.happened("もうひとつ")  # what happens after a stream has been told is not something it was told
+        assert len(session.turns[-1]["events"]) == 2 and all("もうひとつ" not in turn.get("events", []) for turn in told)
+        session.turns[-1]["events"].pop()
+        assert past[1] == "のどが渇いたのだ"  # the note is not in the voice's own words, where it would be its to say again
+        assert "出来事: 窓の外を眺めるため、窓辺へ向かった" in (await session.script())[-3]["text"]
+
+        # Told through a tool, a stream knows it; the one put in its place does not, and is told the last of it again.
+        assert len(await called("look_around", {})) == 2 and len(await called("look_around", {})) == 1
+        assert await session.switch()
+        link = cast(Link, session.current)
+        assert len(await called("look_around", {})) > 1
+
+    asyncio.run(go())
+
+
+def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_where_that_is_done():
+    async def go():
+        async def send(state):
+            pass
+
+        noted: list[tuple[str, bool]] = []
+        body = session_module.character.Body(send, lambda line, kept: noted.append((line, kept)))
+        assert body.now() == "ソファにいる。していること：本を読む"
+        body.heard()
+        body.said("本を読んでいるのだ")  # spoken to and speaking, it reads on
+        assert (body.place, body.act, body.mode) == (None, "read", "life")
+        await body.asking(True)
+        assert body.now() == "机へ歩いている途中。着いたらすること：調べものをする"
+        body.thinking = False
+        await body.move({"do": "tea"})
+        await body.move({"do": "tea"})  # what it is doing already
+        await body.move({"do": "face", "expression": "happy"})
+        await body.move({})
+        assert body.place == "front" and body.mode == "talk"
+        body.start, body.place, body.act, body.mode = dict(session_module.character.PLACES["desk"]), "desk", "research", "think"
+        await body.move({"do": "write"})  # where it is already, and its own to be at from now on
+        assert (body.act, body.mode) == ("write", "away")
+        await body.move({"do": "doze"})
+        began = body.began
+        await body.move({"do": "read"})  # on its way to where that is done too: the walk goes on as it was
+        assert (body.place, body.act, body.began) == ("sofa", "read", began)
+        await body.move({"do": "write"})
+        assert noted == [
+            ("裏の係の答えを待つあいだ、机で調べものをすることにした", False),
+            ("お茶を淹れるため、キッチンへ向かった", True),
+            ("相手のすぐ前へ向かった", True),
+            ("書きものをすることにした", True),
+            ("うとうとするため、ソファへ向かった", True),
+            ("本を読むことにした", True),
+            ("書きものをするため、机へ向かった", True),
+        ]
+
+    asyncio.run(go())
+
+
+def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_went_to_do_once_it_has_been_quiet(monkeypatch):
+    async def go():
+        async def send(state):
+            pass
+
+        async def lived():
+            for _ in range(3):  # a few rounds of its life
+                await pause(0)
+
+        character = session_module.character
+        clock, pause = [1000.0], asyncio.sleep
+        monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
+        monkeypatch.setattr(character.random, "choice", lambda among: among[0])
+        body = character.Body(send)
+        life = asyncio.ensure_future(body.live())
+        try:
+            await lived()
+            body.heard()
+            clock[0] += 5
+            await lived()
+            assert (body.place, body.mode) == ("kitchen", "life")  # spoken to a moment ago, and off to something of its own
+            await body.move({"do": "look"})
+            body.said("あ" * 200)  # 26 seconds of it
+            clock[0] += 20
+            await lived()
+            assert (body.place, body.mode) == ("window", "away")  # long since it began, and it is still speaking
+            clock[0] += 6 + character.QUIET - 1
+            await lived()
+            assert body.mode == "away"  # not yet quiet for long enough
+            clock[0] += 2
+            await lived()
+            assert body.mode == "life"
+        finally:
+            life.cancel()
+            await asyncio.gather(life, return_exceptions=True)
+
+    asyncio.run(go())
+
+
+def test_a_voice_whose_creature_haiku_alone_moves_has_no_tool_for_it(opened):
+    async def go():
+        await begun()
+        offered = next(event["promptStart"] for event in opened[0].sent if "promptStart" in event)["toolConfiguration"]["tools"]
+        assert not {"do_action", "look_around"} & {tool["toolSpec"]["name"] for tool in offered}
+
+    asyncio.run(go())

@@ -460,9 +460,10 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     )
     sonic.add_argument(
         "--sonic-body",
-        choices=("haiku", "sonic"),
+        choices=("haiku", "sonic", "both"),
         default="haiku",
-        help="with --sonic: who moves the creature in the pages' room: Haiku, reading what Nova Sonic said; or Nova Sonic itself, through a tool",
+        help="with --sonic: who moves the creature in the pages' room: Haiku, reading what Nova Sonic said; Nova Sonic itself, through a tool; "
+        "or both: what Nova Sonic names through its tool is done, Haiku adds what it left unnamed, and Nova Sonic can look around to be told what has happened to its body",
     )
     sonic.add_argument(
         "--sonic-endpointing", choices=("HIGH", "MEDIUM", "LOW"), default="LOW", help="how soon Nova Sonic takes a pause for the end of a turn (HIGH: soonest)"

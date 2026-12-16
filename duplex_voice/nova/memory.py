@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 from .. import llm
 from . import prompts
-from .transcript import Transcript, spoken
+from .transcript import Transcript, told
 
 RETRY = 6  # turns after a summary that could not be made before another is tried
 
@@ -56,7 +56,7 @@ class Memory:
         """
         user, voice = ("話した人", "声の主") if readers else ("相手", "話し手")
         many = self.many()
-        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {spoken(t, many)}" for t in self.log.turns[base["upto"] : upto])
+        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {told(t, many)}" for t in self.log.turns[base["upto"] : upto])
         known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
         reply = await llm.client().messages.create(
             model=llm.FAST,
@@ -104,7 +104,10 @@ class Memory:
     async def digest(self) -> None:
         """Haiku writes down what the older turns said, so that a new stream need not be told them word for word."""
         memo, tell = self.memo, self.tell
-        upto = len(self.log.turns) - self.keep
+        turns = self.log.turns
+        upto = len(turns) - self.keep
+        while upto < len(turns) and turns[upto]["role"] != "user":
+            upto += 1  # up to a turn of a user's: a new stream is told the rest from one (history), and nothing of what came before it
         tell("Haiku が古い会話を要約している", "digest")
         try:
             text = await self.summarize(memo, upto)

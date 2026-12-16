@@ -83,10 +83,15 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         memory, _ = make(log)
         await memory.digest()
         log.turns.extend(talk(8).turns[:6])
+        log.happened("お茶を淹れるため、キッチンへ向かった")  # with the last turn, which is said back to the one before
+        log.turns.extend(talk(4).turns[:3])
         await memory.digest()
-        assert (memory.text, memory.upto) == ("二回目", 10)
+        # All but the last three, and on to the next turn of a user's: a new stream is told the rest from one, so
+        # what was said back to the turn before, and what happened then, has to be in the notes.
+        assert (memory.text, memory.upto) == ("二回目", 13) and log.turns[12]["events"] and log.turns[13]["role"] == "user"
         asked = fake.asked[1]["messages"][0]["content"]
         assert asked.startswith("これまでの覚え書き:\n一回目\n\n書き起こし:\n") and asked.count("発言0") == 1  # only the turns since
+        assert asked.endswith("話し手: 返事5\n出来事: お茶を淹れるため、キッチンへ向かった")
 
     asyncio.run(run())
 
@@ -131,8 +136,8 @@ def test_a_summary_for_people_never_reaches_past_what_was_asked(haiku):
         fake = haiku("覚え書き", "8 まで", "6 まで")
         log = talk(12)
         memory, _ = make(log)
-        await memory.digest()  # the notes: of the first nine
-        assert memory.upto == 9
+        await memory.digest()  # the notes: of the first ten (all but the last three, and what was said back to the ninth)
+        assert memory.upto == 10
         assert await memory.recalled(8) == "8 まで"
         content = fake.asked[1]["messages"][0]["content"]
         assert "覚え書き" not in content and "発言0" in content and "発言8" not in content  # from the beginning, not from the notes

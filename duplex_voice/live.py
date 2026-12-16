@@ -84,9 +84,9 @@ _SENTENCE = re.compile(r"[。！？!?]")
 class Creature:
     """The creature in the room of one conversation's page (character.py): where it is, decided here and told to the page.
 
-    ``event`` is given what passes between the page and the model, either way: what was heard and what is said turn
-    it to us and bring it to the front, a question handed over sends it to the desk until the answer begins to be
-    passed on, and Haiku reads each sentence said for something to go and do.
+    ``event`` is given what passes between the page and the model, either way: what is heard and said moves
+    it nowhere (it talks from wherever it is), a question handed over sends it to the desk (it is no longer waited
+    for once the answer begins to be passed on), and Haiku reads each sentence said for something to go and do.
     """
 
     def __init__(self, send) -> None:
@@ -118,10 +118,10 @@ class Creature:
         kind, delta = event.get("type"), event.get("delta")
         if kind == "session.input_transcript.delta" and isinstance(delta, str):
             self._note("user", delta)
-            await self.body.heard()
+            self.body.heard()
         elif kind == "session.output_transcript.delta" and isinstance(delta, str):
             self._note("assistant", delta)
-            await self.body.said(delta)
+            self.body.said(delta)
             # Its words come a few characters at a time: Haiku is asked as a sentence ends.
             if _SENTENCE.search(delta):
                 self.director.said(self.turns)

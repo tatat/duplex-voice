@@ -1,6 +1,6 @@
 // The room the voice lives in: a small isometric room, and a round creature in it that keeps itself busy
-// (tea in the kitchen, a book on the sofa) until it is talked to. Spoken to, it turns round; speaking, it
-// comes to the front; while opus thinks behind it, it sits at the desk. All of that is the server's to decide
+// (tea in the kitchen, a book on the sofa), and talks from wherever it is, whatever it is doing; while opus
+// thinks behind it, it sits at the desk. All of that is the server's to decide
 // (character.py, Body), the same whichever model does the talking: this draws where the server says it is, and
 // puts what is said in bubbles.
 //
