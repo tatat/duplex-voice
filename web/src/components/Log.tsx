@@ -6,7 +6,7 @@ import type { Turn } from "../conversation";
 function Line({ turn }: { turn: Turn }) {
   const meta = turn.models != null || turn.wait != null;
   return (
-    <div className={`turn ${turn.kind}${turn.tentative ? " tentative" : ""}`} data-name={turn.name}>
+    <div className={`turn ${turn.kind}`} data-name={turn.name}>
       <span>{turn.text}</span>
       {turn.other != null && <span className="other">{turn.other}</span>}
       {meta && (

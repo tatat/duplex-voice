@@ -37,9 +37,19 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
     asked = await ws.receive_json()
     key = room_key(asked.get("room") or request.query.get("room")) or uuid.uuid4().hex[:12]
     room = ROOMS.get(key)
-    if room is None or room.task is None or room.task.done():
+    there = room is not None and room.task is not None and not room.task.done()
+    offers = isinstance(asked.get("sdp"), str)  # a page whose voice goes between it and the engine (WebRTC)
+    if room and there and room.direct != offers:
+        # One conversation has one way for its voice: a page that brings another is not let in.
+        await ws.send_json({"type": "error", "error": {"message": "この部屋の会話には、この接続方法では入れません。"}})
+        await ws.close()
+        return ws
+    if room is None or not there or offers:
+        # (A page with an offer begins its own: the one this room had, whose page is the only one in it, is left to end.)
         room = ROOMS[key] = Room(key)
-        room.task = asyncio.ensure_future(Session(room, asked, request.app["args"], request.app.get("tts")).run())
+        room.direct = offers
+        make = request.app.get("engine")  # the first pipeline: the voice in the app is its own, not one that reads for a model
+        room.task = asyncio.ensure_future(Session(room, asked, request.app["args"], None if make else request.app.get("tts"), make).run())
     room.count += 1
     # Who signed in, where the page came with a token; else what the page calls itself.
     signed = signed_in(request)

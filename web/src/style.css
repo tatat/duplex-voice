@@ -117,7 +117,6 @@ body:not([data-screen="call"]) .incall { display: none; }
 .side .turn { max-width: 90%; }
 .turn { max-width: 82%; padding: 8px 12px; border-radius: 12px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .turn.user { align-self: flex-end; background: var(--soft); }
-.turn.user.tentative { opacity: .55; }
 .turn.user[data-name]::before { content: attr(data-name); display: block; font-size: 11px; color: var(--muted); }
 .turn.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
 .turn.summary { align-self: stretch; max-width: none; font-size: 13px; color: var(--muted); background: none; border: 1px dashed var(--line); }

@@ -41,7 +41,7 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
             </select>
           </label>
           {/* With a model that listens and speaks by itself, the model decides that. */}
-          <label className="check" id="backchannel-row" hidden={!setup || setup.duplex}>
+          <label className="check" id="backchannel-row" hidden={!setup?.nods}>
             <input type="checkbox" id="backchannel" checked={settings.backchannel} onChange={(event) => c.choose({ backchannel: event.target.checked })} />
             <span>相づち<small>話の途中で相づちを打つ</small></span>
           </label>

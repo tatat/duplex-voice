@@ -5,7 +5,6 @@
 import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
-import { Pipeline } from "./engines/pipeline";
 import type { ActivityEvent, Present, Speakers } from "./protocol";
 import { RoomScene } from "./room/scene";
 import { Store } from "./store";
@@ -17,8 +16,6 @@ export interface Turn {
   key: number;
   kind: "user" | "assistant" | "summary" | "error";
   text: string;
-  /** Still being heard: the recognizer may yet change it. */
-  tentative?: boolean;
   /** Who said it, with several in the room; or what a summary is of. */
   name?: string;
   /** Which models wrote it ("haiku → opus"), under an answer. */
@@ -58,10 +55,10 @@ export interface Setup {
   /** The name the model answers to in a meeting, where there can be one. */
   gate: string | null;
   signed: string;
-  /** Nova Sonic: a room, which others may come into. */
+  /** Through the server (every engine but GPT-Live over WebRTC): a room, which others may come into. */
   inRoom: boolean;
-  /** A model that listens and speaks by itself (engines/live.ts), rather than this server's own pipeline. */
-  duplex: boolean;
+  /** The first pipeline: short sounds of listening are its own to make, and the page may ask for none. */
+  nods: boolean;
 }
 
 export interface View {
@@ -97,7 +94,7 @@ const LABELS: Record<string, string> = {
 };
 
 export class Conversation {
-  // Nova Sonic: the room, which others join by the same address (?room=...). A new one if the address names none.
+  // The room, which others join by the same address (?room=...). A new one if the address names none.
   // Chosen as the page opens, so that asking for the voices can wake the room's container on the Runtime.
   readonly room = (new URLSearchParams(location.search).get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
     || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
@@ -162,13 +159,14 @@ export class Conversation {
 
   private async load(): Promise<void> {
     const { speakers, default: fallback, engine, persona, gate, room: present, signed } = await this.ask();
-    const inRoom = engine.startsWith("nova-sonic");
+    // Every engine is a room's, through the server; but GPT-Live over WebRTC, which the page reaches by itself.
+    const inRoom = !(engine === "gpt-live" && this.view.settings.transport === "webrtc");
     // Which engine this page talks to, where it cannot be missed: several may be open side by side.
     const label = LABELS[engine] ?? engine;
     document.title = `${label} · Duplex Voice`;
     const setup: Setup = {
       engine, label, speakers: speakers.map((s) => ({ id: String(s.id), name: s.name })), gate: gate?.name ?? null,
-      signed: signed ?? "", inRoom, duplex: engine === "gpt-live" || inRoom,
+      signed: signed ?? "", inRoom, nods: engine === "voicevox" || engine === "polly",
     };
     this.store.set({ setup });
     const chosen = localStorage[this.key("speaker")] ?? String(fallback);
@@ -216,12 +214,15 @@ export class Conversation {
     // Whether a room in conversation is a meeting is the room's, as long as one is outside it: changed from inside,
     // where everyone is told.
     if (this.view.held && !this.view.inCall) patch = { ...patch, gate: undefined };
+    const transport = patch.transport != null && patch.transport !== this.view.settings.transport;
     this.store.set({ settings: { ...this.view.settings, ...patch, gate: patch.gate ?? this.view.settings.gate } });
     if (patch.mic != null) localStorage.mic = patch.mic;
     if (patch.speaker != null) localStorage[this.key("speaker")] = patch.speaker;
     if (patch.persona != null) localStorage[this.key("persona")] = patch.persona;
     if (patch.backchannel != null) localStorage.backchannel = patch.backchannel ? "1" : "0";
     if (patch.transport != null) localStorage.transport = patch.transport;
+    // Whether the page is in a room goes with the transport (GPT-Live): it is set up again, as it is when it is opened.
+    if (transport && this.view.setup?.engine === "gpt-live") location.reload();
     if (patch.name != null) localStorage.name = patch.name.trim();
     if (patch.voices != null) localStorage.voices = patch.voices ? "1" : "0";
     if (patch.gate != null) {
@@ -282,7 +283,7 @@ export class Conversation {
       ...(setup.inRoom ? { members: [], mutes: [], floor: null, me: null } : {}),
     });
     this.scene.start();
-    const engine = (this.engine = setup.duplex ? new Live(this, setup) : new Pipeline(this));
+    const engine = (this.engine = new Live(this, setup));
     engine.start().catch((error) => {
       // A beginning given up because the conversation was ended meanwhile is not a problem to tell: least of all
       // in the next conversation, should there be one by now.
@@ -338,10 +339,6 @@ export class Conversation {
 
   patchTurn(key: number, patch: Partial<Turn>): void {
     this.store.set({ turns: this.view.turns.map((turn) => (turn.key === key ? { ...turn, ...patch } : turn)) });
-  }
-
-  removeTurn(key: number): void {
-    this.store.set({ turns: this.view.turns.filter((turn) => turn.key !== key) });
   }
 
   /** A problem, told in the log; and before a conversation on the lobby's card, the log not being in sight there. */

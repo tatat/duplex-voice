@@ -151,6 +151,8 @@ class Room:
         self.count = 0
         self.floor: str | None = None  # whose microphone the model hears, by name
         self.gate: bool | None = None  # whether it is a meeting now (the model answers when named); None: it cannot be one
+        # Its one page exchanges its voice with the engine by itself (WebRTC): nobody else can come in, having no way to hear it.
+        self.direct = False
 
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
         """To everyone in the room, or to those named (who get it at once, held or not).
