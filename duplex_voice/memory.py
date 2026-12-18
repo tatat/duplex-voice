@@ -5,9 +5,26 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
-from .. import llm
-from . import prompts
+from . import llm
 from .transcript import Transcript, told
+
+SUMMARY = """音声会話の書き起こしの古い部分を、会話を続ける話し手のための覚え書きにまとめる。
+
+- 相手について分かったこと（名前、好み、予定、状況）、話題とその結論、約束したこと、まだ答えていないことを残す。
+- 相づちや言い直しは省く。書き起こしは音声認識の結果なので、誤りは文脈で補う。書かれていないことは足さない。
+- 「これまでの覚え書き」があれば、その内容も落とさずに新しい分と合わせて書き直す。
+- かっこ書きの「別の聞き取り」は、同じ発言を別の音声認識が聞いたもの。合わせて読んで、もっともらしいほうを取る。
+- 「出来事」の行は、そのとき部屋で起きたこと（話し手の体がしたこと、部屋の変化）。話し手が何をしたか、部屋がどう変わったかのうち、あとで話題になりうるものを、済んだこととして残す。話し手がいまどこにいるかは移り変わるので書かない。
+- 日本語の短い文で、全部で400字まで。前置きや見出しは書かない。"""
+
+RECAP = """音声会話の書き起こしの前のほうを、途中からこの会話に入ってきた人のために、ここまでの話としてまとめる。
+
+- 誰が何の話をして、どうなったかを、名前を使って書く（名前がなければ「話した人」）。声の主の発言は「声の主」とする。
+- 相づちや言い直しは省く。書き起こしは音声認識の結果なので、誤りは文脈で補う。書かれていないことは足さない。
+- 「これまでの覚え書き」があれば、それは声の主が自分用に書いたメモ。その内容も落とさずに、新しい分と合わせて書く。
+- かっこ書きの「別の聞き取り」は、同じ発言を別の音声認識が聞いたもの。合わせて読んで、もっともらしいほうを取る。
+- 「出来事」の行は、そのとき部屋で起きたこと（声の主の体がしたこと、部屋の変化）。話の流れに関わるものだけ書く。
+- 日本語の短い文で、全部で300字まで。前置きや見出しは書かない。"""
 
 RETRY = 6  # turns after a summary that could not be made before another is tried
 
@@ -61,7 +78,7 @@ class Memory:
         reply = await llm.client().messages.create(
             model=llm.FAST,
             max_tokens=4000,
-            system=prompts.RECAP if readers else prompts.SUMMARY,
+            system=RECAP if readers else SUMMARY,
             messages=[{"role": "user", "content": (f"{known}:\n{base['text']}\n\n" if known else "") + f"書き起こし:\n{script}"}],
             # Left to think, it now and then thinks the tokens it may write away over something odd in the talk, and writes nothing.
             thinking={"type": "disabled"},

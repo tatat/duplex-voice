@@ -2,8 +2,8 @@
 
 from types import SimpleNamespace
 
-from duplex_voice.nova import transcript
-from duplex_voice.nova.transcript import OPEN, Transcript
+from duplex_voice import transcript
+from duplex_voice.transcript import EVENTS, OPEN, Transcript
 
 
 def person(id: str, name: str):
@@ -149,3 +149,12 @@ def test_the_script_has_what_the_expert_was_asked_and_answered():
     )
     assert "<user>高さは</user>" in script and '<tool_use name="ask_expert">{"question": "富士山の高さ"}</tool_use>' in script
     assert script.index("<tool_result>") < script.index("<assistant>")
+
+
+def test_of_what_happens_in_one_turn_the_last_is_kept():
+    log = Transcript(lambda who: 0.0)
+    log.happened("before anything was said")  # nothing to keep it with
+    log.note("assistant", "うん")
+    for k in range(EVENTS + 5):
+        log.happened(f"{k}")
+    assert log.turns[-1]["events"] == [f"{k}" for k in range(5, EVENTS + 5)]

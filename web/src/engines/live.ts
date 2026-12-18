@@ -76,6 +76,7 @@ export class Live implements Engine {
   private quiet: ReturnType<typeof setTimeout> | undefined;
   private closing: ReturnType<typeof setTimeout> | undefined;
   private opus = false; // the next words come from what opus found
+  private talk = ""; // what this server calls its record of the conversation (live.py, TALKS), where it keeps one
   private me: string | null = null; // what the room calls this page
   private earlier: number | null = null; // where the summary of what came before goes
   // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
@@ -161,7 +162,7 @@ export class Live implements Engine {
     let first = true;
     try {
       // Given up with the conversation: the server then asks opus no further.
-      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns }), signal: this.over.signal });
+      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns, talk: this.talk }), signal: this.over.signal });
       if (!response.ok || !response.body) throw new Error(`api/live/delegate ${response.status}`);
       // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
       const lines = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -256,6 +257,7 @@ export class Live implements Engine {
     else if (event.type === "session.input_transcript.delta") this.said("user", event);
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
     else if (event.type === "opus") this.opus = true;
+    else if (event.type === "talk.started") this.talk = event.id;
     else if (event.type === "session.delegation.created") {
       // (Given up because the conversation ended, it is nobody's problem.)
       this.delegated(event.delegation).catch((error) => this.dropped || c.error(`裏の係に聞けませんでした: ${error}`));

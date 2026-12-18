@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 
 from .. import llm
+from ..transcript import plain
 from .prompts import REPORT, WATCH
-from .transcript import plain
 
 _WAITING = re.compile(r"待|聞い|調べ|確認|考え|探し")  # what a voice that says it is waiting for the expert says
 

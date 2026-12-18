@@ -224,7 +224,7 @@ def test_an_answer_that_could_not_be_given_is_not_marked_as_given(opened, monkey
         link.fail = True
         with pytest.raises(RuntimeError):
             await session.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, link))
-        assert session.state["opus"] is False and session.state["asking"] == 0
+        assert session.state["opus"] is False and session.talk.waiting == 0
         await asyncio.sleep(0.01)  # the pages are told beside the conversation
         assert "渡せなかった" in str(socket.got)
 
@@ -754,5 +754,37 @@ def test_a_voice_whose_creature_haiku_alone_moves_has_no_tool_for_it(opened):
         await begun()
         offered = next(event["promptStart"] for event in opened[0].sent if "promptStart" in event)["toolConfiguration"]["tools"]
         assert not {"do_action", "look_around"} & {tool["toolSpec"]["name"] for tool in offered}
+
+    asyncio.run(go())
+
+
+def test_a_question_given_up_while_the_pages_are_being_told_is_no_longer_asked():
+    from duplex_voice.talk import Talk
+
+    async def go():
+        held = asyncio.Event()
+
+        async def send(state):
+            if state.get("mode") == "think" and not held.is_set():
+                held.set()
+                await asyncio.Event().wait()  # the page is not taking it
+
+        talk = Talk(send, haiku=False)
+
+        async def ask():
+            async with talk.asking():
+                raise AssertionError("not reached")
+
+        asking = asyncio.ensure_future(ask())
+        async with asyncio.timeout(2):
+            await held.wait()
+        assert talk.waiting == 1 and talk.body.thinking
+        asking.cancel()
+        await asyncio.gather(asking, return_exceptions=True)
+        assert talk.waiting == 0 and not talk.body.thinking
+        assert talk.heard("やあ")["id"] == 1 and talk.saying("うん") and talk.heard("ねえ")["id"] == 3
+        del talk.turns[:2]  # whatever is dropped of the list, a turn's number is its own
+        talk.saying("なに")
+        assert talk.heard("あのね")["id"] == 5
 
     asyncio.run(go())

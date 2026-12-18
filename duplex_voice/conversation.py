@@ -20,24 +20,27 @@ Server -> browser
     binary: uint32 length, JSON {"id", "text", "model", "aside"}, PCM16 mono at 24 kHz
     {"type": "pause"} / {"type": "resume"} / {"type": "clear"}
     {"type": "timing", "wait": s, "asr": s, "commit_ms": ms, "model": str}
-    {"type": "character.state", ...}   where the creature in the page's room is (character.py, Body)
+    {"type": "character.state", ...}   where the creature in the page's room is (talk.py; character.py, Body)
     {"type": "error", "message": str}
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import re
 import struct
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from . import character, llm
+from .talk import Talk
 from .text import BACKCHANNEL, NOISE, phrases, turn_state
 from .tts import SAMPLE_RATE
 from .vad import Endpointer
@@ -148,7 +151,9 @@ class Conversation:
         self._tasks: set[asyncio.Task] = set()
         self.started = False
         self.next_id = 0  # not begun again with a conversation: the page may still hold the last one's voice
-        self.body: character.Body | None = None  # the creature in the page's room, while a conversation goes on
+        # What the conversation is, whoever talks (talk.py), while one goes on: here, the creature in the page's room,
+        # which Haiku moves on what is said, and what happens to it.
+        self.talk: Talk | None = None
         self._reset()
 
     def _reset(self) -> None:
@@ -219,6 +224,9 @@ class Conversation:
         if self.recognizer is not None:
             await self.recognizer.close()
             self.recognizer = None
+        if self.talk is not None:
+            talk, self.talk = self.talk, None
+            await talk.close()
 
     async def _hush(self) -> None:
         """The conversation is put aside while the page stays: what it still holds of the reply is not played."""
@@ -243,23 +251,22 @@ class Conversation:
             self.recognizer = self._recognizer()
             self.recognizer.on_lost = lambda why: self._spawn(self._send(type="error", message=f"聞き取りが切れました。つなぎ直しています（{why}）"))
             self.backchannel = bool(message.get("backchannel", True))
-            self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona)
+            self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona) + character.BODY
             self.started = True
             await self._send(type="state", state="idle")
             # The creature: put where a conversation finds it, and left to its own life, which goes on while it talks.
-            self.body = character.Body(self._tell)
-            await self._tell(self.body.state())
-            self._spawn(self.body.live())
+            self.talk = Talk(self._tell)
+            await self._tell(self.talk.body.state())
+            await self.talk.start()
         elif kind == "stop":
             await self._hush()
-            self.body = None
             await self._send(type="state", state="idle")
         elif kind == "played":
             unit = int(message["id"])
             if unit in self.units and unit not in self.heard:
                 self.heard.append(unit)
-                if self.body:
-                    self.body.said(self.units[unit])  # as it begins to be heard
+                if self.talk and self.units[unit]:  # (a phrase that comes in pieces has its words with the first)
+                    self.talk.saying(self.units[unit])  # as it begins to be heard
             if message.get("done"):
                 self.pending.discard(unit)
 
@@ -342,7 +349,10 @@ class Conversation:
         spoken = "".join(self.units[unit] for unit in self.heard)
         if spoken:
             turns.append({"role": "assistant", "content": spoken})
-        turns.append({"role": "user", "content": text})
+        # With where its body is now, and what it is doing: it is asked about that, and its body moves by itself too.
+        turns.append(
+            {"role": "user", "content": text + (f"\n<system-reminder>あなたの体のいま：{self.talk.body.now()}</system-reminder>" if self.talk else "")}
+        )
         merged: list[dict[str, str]] = []
         for turn in turns:  # an interrupted reply nobody heard leaves two user turns in a row
             if merged and merged[-1]["role"] == turn["role"]:
@@ -419,8 +429,8 @@ class Conversation:
                 if draft.kind != "speech":
                     return
                 await self._send(type="user", text=draft.text, final=False)
-                if self.body:
-                    self.body.heard()
+                if self.talk:
+                    self.talk.body.heard()  # a guess still: kept once the turn is taken as over (_deliver)
                 if (
                     state == "open"
                     and self.backchannel
@@ -467,12 +477,13 @@ class Conversation:
 
                 reacting, count = asyncio.create_task(react()), 0
                 try:
-                    async for unit in phrases(llm.deep(self.base, messages, begun, reacted=True)):
-                        await self._voice(draft, unit, "opus", settle)
-                        await draft.committed.wait()
-                        count += _ends_sentence(unit)
-                        if count >= options.deep_sentences:
-                            break
+                    async with self._desk(draft):
+                        async for unit in phrases(llm.deep(self.base, messages, begun, reacted=True)):
+                            await self._voice(draft, unit, "opus", settle)
+                            await draft.committed.wait()
+                            count += _ends_sentence(unit)
+                            if count >= options.deep_sentences:
+                                break
                 finally:
                     reacting.cancel()
             else:
@@ -494,11 +505,12 @@ class Conversation:
             if handoff:
                 await draft.committed.wait()
                 count = 0
-                async for unit in phrases(llm.deep(self.base, messages, begun + "".join(said))):
-                    await self._voice(draft, unit, "opus")
-                    count += _ends_sentence(unit)
-                    if count >= options.deep_sentences:
-                        break
+                async with self._desk(draft):
+                    async for unit in phrases(llm.deep(self.base, messages, begun + "".join(said))):
+                        await self._voice(draft, unit, "opus")
+                        count += _ends_sentence(unit)
+                        if count >= options.deep_sentences:
+                            break
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - shown to the user
@@ -508,6 +520,25 @@ class Conversation:
             await draft.queue.put(error)
         finally:
             await draft.queue.put(None)
+
+    @contextlib.asynccontextmanager
+    async def _desk(self, draft: Draft) -> AsyncIterator[None]:
+        """While the deep model writes the answer to ``draft``, the creature is at its desk: from when the turn is
+        taken as over (until then the draft is a guess, and the question may never be asked)."""
+        talk = self.talk
+
+        async def sit() -> None:
+            await draft.committed.wait()
+            if talk:
+                async with talk.asking():
+                    await asyncio.Event().wait()  # until the answer is written, or given up
+
+        sitting = asyncio.create_task(sit())
+        try:
+            yield
+        finally:
+            sitting.cancel()
+            await asyncio.gather(sitting, return_exceptions=True)
 
     async def _voice(self, draft: Draft, text: str, model: str, ready=None) -> None:
         """``text`` spoken into the draft's queue: whole, or with ``stream`` piece by piece as it is made.
@@ -586,8 +617,8 @@ class Conversation:
             if self.options.record_dir:
                 self._spawn(self._keep(self.options.record_dir, draft))
             await self._send(type="user", text=draft.text, final=True)
-            if self.body:
-                self.body.heard()
+            if self.talk:
+                self.talk.heard(draft.text)
             await self._send(type="assistant_start")
             await self._send(type="state", state="thinking")
             first, filler = True, 0 if self.options.opener in ("clip", "any") else self.options.filler_ms / 1000

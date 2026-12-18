@@ -20,13 +20,15 @@ import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Coroutine
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 
-from . import character, expert
+from . import character, expert, transcript
+from .talk import Talk
 from .voice import PACES, PERSONA
 
 SESSIONS = "https://api.openai.com/v1/live/sessions"
@@ -77,54 +79,59 @@ def _config(model: str, asked: dict, pace: str = "normal") -> dict:
 
 OVER = "delegation.over"  # from the page, for this server only: a question handed over is no longer being answered
 FROM_PAGE = {"session.commentary.append", OVER}  # what a page sends that the creature is moved by
-KEPT, ASKED = 2000, 16  # as much of a turn as is kept (characters), and as many questions as are held to be open
+ASKED = 16  # as many questions as are held to be open
+# Of what a page says was said, so much is taken at a time (characters), and so many turns kept: it is not taken at its word.
+KEPT, TURNS = 2000, 400
 _SENTENCE = re.compile(r"[。！？!?]")
+# What is kept here of the conversations going on, by a name each page is told: what a page hands over to Opus is
+# answered from it, where it is (it has what happened in the room too, which the page's own transcript has not).
+TALKS: dict[str, Talk] = {}
 
 
 class Creature:
-    """The creature in the room of one conversation's page (character.py): where it is, decided here and told to the page.
+    """What this server keeps of one conversation with GPT-Live (talk.py): what was said, and the creature in its
+    page's room, which is decided here and told to the page.
 
-    ``event`` is given what passes between the page and the model, either way: what is heard and said moves
-    it nowhere (it talks from wherever it is), a question handed over sends it to the desk (it is no longer waited
-    for once the answer begins to be passed on), and Haiku reads each sentence said for something to go and do.
+    ``event`` is given what passes between the page and the model, either way: what is heard and said is kept, and
+    moves the creature nowhere (it talks from wherever it is); a question handed over sends it to the desk (it is no
+    longer waited for once the answer begins to be passed on); and Haiku reads each sentence said for something to
+    go and do.
     """
 
     def __init__(self, send) -> None:
         self.send = send
-        self.body = character.Body(send)
-        self.director = character.Director(self.body.move)
-        self.turns: list[dict] = []
+        self.talk = Talk(send)
+        self.body, self.director = self.talk.body, self.talk.director
         self.asked: set[str] = set()  # the questions handed over and not yet answered
-        self.life: asyncio.Task | None = None
+        self.id = uuid.uuid4().hex
 
     async def start(self) -> None:
+        TALKS[self.id] = self.talk
+        await self.send({"type": "talk.started", "id": self.id})
         await self.send(self.body.state())
-        self.life = asyncio.ensure_future(self.body.live())
+        await self.talk.start()
 
     async def close(self) -> None:
-        if self.life:
-            self.life.cancel()
-            await asyncio.gather(self.life, return_exceptions=True)
-        await self.director.close()
+        TALKS.pop(self.id, None)
+        await self.talk.close()
 
-    def _note(self, role: str, text: str) -> None:
-        if self.turns and self.turns[-1]["role"] == role:
-            self.turns[-1]["text"] = (self.turns[-1]["text"] + text)[-KEPT:]
-        else:
-            self.turns.append({"role": role, "text": text[-KEPT:]})
-            del self.turns[:-6]  # as many as Haiku is shown
+    def _kept(self, turn: dict) -> None:
+        """No more is kept of a turn gone on with, or of the conversation, than so much: its last."""
+        for of in ("text", "sonic"):
+            if of in turn:
+                turn[of] = turn[of][-KEPT:]
+        del self.talk.turns[:-TURNS]
 
     async def event(self, event: dict) -> None:
         kind, delta = event.get("type"), event.get("delta")
         if kind == "session.input_transcript.delta" and isinstance(delta, str):
-            self._note("user", delta)
-            self.body.heard()
+            self._kept(self.talk.heard(delta[:KEPT]))
         elif kind == "session.output_transcript.delta" and isinstance(delta, str):
-            self._note("assistant", delta)
+            self._kept(self.talk.note("assistant", delta[:KEPT]))
             self.body.said(delta)
             # Its words come a few characters at a time: Haiku is asked as a sentence ends.
             if _SENTENCE.search(delta):
-                self.director.said(self.turns)
+                self.talk.direct()
         elif kind == "session.delegation.created":
             delegation = event.get("delegation")
             if isinstance(delegation, dict) and delegation.get("target") == "client" and isinstance(delegation.get("id"), str):
@@ -195,8 +202,8 @@ async def _relay(request: web.Request) -> web.WebSocketResponse:
     """A session over WebSockets, passed along: lost packets are sent again, so nothing has to be patched over.
 
     Up: the page's microphone as binary PCM (16-bit, 24 kHz), and its commands as JSON.
-    Down: the voice as binary PCM, and every other event as the JSON it came as; and where the creature is
-    (``character.state``), which is this server's own.
+    Down: the voice as binary PCM, and every other event as the JSON it came as; and, this server's own, what it
+    calls its record of the conversation (``talk.started``) and where the creature is (``character.state``).
     """
     ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
@@ -306,6 +313,16 @@ def _turns(asked: dict) -> list[dict]:
     ]
 
 
+def _reached(kept: Talk, turns: list[dict]) -> bool:
+    """Whether what is kept here of a conversation has the last thing the page has of the user's saying."""
+    # All the user is known to have said, either side, ends alike: the last turn alone would not tell a thing said
+    # twice from the same thing said once.
+    theirs, mine = (transcript.plain("".join(turn["text"] for turn in said if turn["role"] == "user")) for said in (turns, kept.turns))
+    most = min(len(theirs), len(mine), 200)
+    # (And no less of it is here than there, unless so much is alike that the rest has only been let go of here.)
+    return not theirs or (most > 0 and theirs[-most:] == mine[-most:] and (len(mine) >= len(theirs) or most == 200))
+
+
 async def _while_there[T](request: web.Request, work: Coroutine[Any, Any, T]) -> T:
     """``work``, for as long as the page that asked is there to be answered; ``ConnectionResetError`` once it is not.
 
@@ -359,14 +376,21 @@ async def _session(request: web.Request) -> web.Response:
 
 async def _delegate(request: web.Request) -> web.StreamResponse:
     """What GPT-Live handed over, answered by Opus: one JSON line per part."""
-    turns = _turns(await _asked(request))
+    asked = await _asked(request)
+    turns, kept = _turns(asked), TALKS.get(str(asked.get("talk")))
+    if kept and not _reached(kept, turns):
+        # Over WebRTC the page tells this server what is said on one connection and asks this on another: the
+        # question may be here before the words it is about.
+        print("  (what is kept here of the conversation has not the last words yet: answered from the page's own)", flush=True)
+        kept = None
     response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
     await response.prepare(request)
 
     async def answer() -> None:
         notes: list[str] = []
         # Closed here, whatever ends the answering: left to the collector, its request to the model would stay open.
-        async with contextlib.aclosing(expert.think(turns, tell=notes.append)) as parts:
+        # From what is kept here of the conversation, where the page says which; else from what it sent along.
+        async with contextlib.aclosing(kept.think(tell=notes.append) if kept else expert.think(turns, tell=notes.append)) as parts:
             async for text in parts:
                 while notes:  # what was done before this part was written
                     await response.write((json.dumps({"activity": notes.pop(0)}, ensure_ascii=False) + "\n").encode())

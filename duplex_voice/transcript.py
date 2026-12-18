@@ -12,8 +12,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from .prompts import TOOL
-
+ASK = "ask_expert"  # the tool a voice asks the expert by, as a transcript shows a call of it
+EVENTS = 20  # as many things as are kept to have happened in one turn: the last of them
 REMEMBERED = 60  # turns of the conversation a new stream is told of, word for word, at most
 
 _MARKS = re.compile(r"[\s、。，．,.!?！？「」・]+")
@@ -63,7 +63,7 @@ def script(history: list[dict]) -> str:
             lines += [f"<event>{event}</event>" for event in turn.get("events") or []]
             continue
         for asked in turn.get("asked") or []:
-            lines.append(f'<tool_use name="{TOOL}">{json.dumps({"question": asked["question"]}, ensure_ascii=False)}</tool_use>')
+            lines.append(f'<tool_use name="{ASK}">{json.dumps({"question": asked["question"]}, ensure_ascii=False)}</tool_use>')
             lines.append(f"<tool_result>{json.dumps({'answer': asked['answer']}, ensure_ascii=False)}</tool_result>")
         lines.append(f"<assistant>{turn['text']}</assistant>")
         lines += [f"<event>{event}</event>" for event in turn.get("events") or []]
@@ -133,6 +133,7 @@ class Transcript:
     def __init__(self, clock: Callable[[str], float], turns: list[dict] | None = None) -> None:
         self.clock = clock
         self.turns: list[dict] = turns if turns is not None else []
+        self.begun = len(self.turns)  # as many as were ever begun: a user's turn is known by its number, whatever is dropped of the list
 
     def close(self, turn: dict, at: float | None = None) -> None:
         """What is heard from here on belongs to a later turn: closed on its speaker's clock (or ``at``)."""
@@ -158,6 +159,7 @@ class Transcript:
                     turn["sonic"] += text
                     turn["text"] = turn["sonic"]
                     return turn, False
+            self.begun += 1
             turns.append(
                 {
                     "role": role,
@@ -165,7 +167,7 @@ class Transcript:
                     "sonic": text,
                     "heard": "",
                     "close": OPEN,
-                    "id": len(turns) + 1,
+                    "id": self.begun,
                     **({"who": who.id, "name": who.name} if who else {}),
                 }
             )
@@ -175,6 +177,7 @@ class Transcript:
                 last["text"] += text
                 return last, False
             self.close_open()
+            self.begun += 1
             turns.append({"role": role, "text": text})
         return turns[-1], True
 
@@ -193,7 +196,9 @@ class Transcript:
     def happened(self, event: str) -> None:
         """Something happened in the room: kept with the turn that was the last when it did (nothing, before any is)."""
         if self.turns:
-            self.turns[-1].setdefault("events", []).append(event)
+            events = self.turns[-1].setdefault("events", [])
+            events.append(event)
+            del events[:-EVENTS]
 
     def last_user(self) -> dict | None:
         return next((turn for turn in reversed(self.turns) if turn["role"] == "user"), None)
