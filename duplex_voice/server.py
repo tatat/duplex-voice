@@ -208,10 +208,8 @@ async def _index(request: web.Request) -> web.FileResponse:
 
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
-    """What a page needs before it starts: the voices, the person, and with Nova Sonic or GPT-Live who is in its room already
-    (``room``, or ``?room=``)."""
-    if request.app["args"].sonic or request.app["args"].live:
-        now = nova.room_now(nova.room_key(room if room is not None else request.query.get("room")))
+    """What a page needs before it starts: the voices, the person, and who is in its room already (``room``, or ``?room=``)."""
+    now = nova.room_now(nova.room_key(room if room is not None else request.query.get("room")))
     if request.app["args"].sonic and "tts" in request.app:
         speaker = request.app["args"].speaker
         return web.json_response(
@@ -251,6 +249,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
             "default": request.app["options"].speaker,
             "engine": request.app["args"].tts,
             "persona": request.app["options"].persona,
+            "room": now,
         }
     )
 
@@ -306,15 +305,6 @@ async def _runtime_socket(request: web.Request) -> web.WebSocketResponse:
         return await nova.socket(request)
     finally:
         request.app["talking"] -= 1
-
-
-async def _socket(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
-    await ws.prepare(request)
-    app = request.app
-    conversation = Conversation(ws, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
-    await conversation.run()
-    return ws
 
 
 @web.middleware
@@ -576,7 +566,9 @@ def application(args: argparse.Namespace) -> web.Application:
     elif args.live:
         app.add_routes(live.routes() + nova.routes())  # over WebRTC, and through this server as a room's engine
     else:
-        app.add_routes([web.get("/ws", _socket)])
+        # The first pipeline, as a room's engine: a recognizer, Claude and a voice, put together here.
+        app["engine"] = lambda on: Conversation(on, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
+        app.add_routes(nova.routes())
     app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
     return app

@@ -1,5 +1,5 @@
 // What the server and the page say to each other, as the server sends and expects it. Nothing here is checked as it
-// arrives: these are the shapes the Python side writes (server.py, conversation.py, live.py, nova.py, character.py).
+// arrives: these are the shapes the Python side writes (server.py, nova/session.py, live.py, character.py).
 
 /** What `api/speakers` answers (or the Runtime's `op: speakers`), before a conversation. */
 export interface Speakers {
@@ -10,7 +10,7 @@ export interface Speakers {
   persona: string;
   /** Whether the conversation can be a meeting: the name the model is then called by, and how it begins. */
   gate?: { name: string; on: boolean } | null;
-  /** With Nova Sonic: who is in the page's room already. */
+  /** Who is in the page's room already. */
   room?: Present;
   /** Who signed in, where the page went straight to the Runtime (direct.ts adds it). */
   signed?: string;
@@ -25,31 +25,8 @@ export interface Present {
   gate?: boolean;
 }
 
-// --- The first pipeline (conversation.py): recognizer, Claude, a speech engine, over /ws.
-
-export type PipelineState = "idle" | "hearing" | "thinking" | "speaking";
-
-export type PipelineMessage =
-  | { type: "state"; state: PipelineState }
-  | { type: "user"; text: string; final?: boolean }
-  | { type: "assistant_start" }
-  /** All of the reply has been sent (it may still be playing). */
-  | { type: "assistant_end" }
-  | { type: "timing"; wait: number; asr: number }
-  | { type: "pause" | "resume" | "clear" }
-  | CharacterState
-  | { type: "error"; message: string };
-
-/** The head of a frame of the voice: what the samples after it say, and which model wrote it. */
-export interface Unit {
-  id: number;
-  text: string;
-  model?: string;
-  /** A sound that is not part of the reply (a backchannel): played, not shown. */
-  aside?: boolean;
-}
-
-// --- A model that listens and speaks by itself (live.py, nova.py), over /ws/sonic or WebRTC's data channel.
+// --- A conversation in a room (nova/session.py, whichever engine talks in it), over /ws/sonic; and GPT-Live over
+// WebRTC's data channel.
 
 export interface Transcript {
   delta?: string;
@@ -88,7 +65,8 @@ export type LiveEvent =
   | { type: "room.gate"; on: boolean }
   | { type: "clear" }
   // The voice in units: where one begins (0: what follows is of no unit) and where it has all been given. The page
-  // says when it begins to play a unit, and when it has played it: { type: "played", id, done }.
+  // says when it begins to play a unit, and when it is done with it (played to the end, or dropped by the page itself
+  // for being too far behind): { type: "played", id, done }.
   | { type: "voice.unit"; id: number; end?: boolean }
   | { type: "pause" }
   | { type: "resume" }
@@ -122,4 +100,6 @@ export interface LiveStart {
   /** In a room: this page sends its microphone as Opus packets, one for each frame, and not as samples (until it
    *  says it cannot any more: `session.packs`, `on: false`). */
   opus?: boolean;
+  /** The first pipeline: whether it makes short sounds of listening while one speaks. */
+  backchannel?: boolean;
 }

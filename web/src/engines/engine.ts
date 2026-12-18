@@ -1,4 +1,4 @@
-/** A way of holding a conversation: this server's own pipeline, or a model that listens and speaks by itself. */
+/** A way of holding a conversation: in a room, through the server; or with GPT-Live over WebRTC. */
 export interface Engine {
   /** Open the microphone and the connection. Throws what went wrong before the conversation could begin. */
   start(): Promise<void>;

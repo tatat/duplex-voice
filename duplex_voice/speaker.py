@@ -32,6 +32,7 @@ class Brief:
     many: bool  # several people are in the room: the record says who said what
     meeting: str | None  # a meeting: the name the voice answers to, and it is spoken to only when named
     own_voice: bool  # the engine's voice is played (False: another voice reads what it writes)
+    backchannel: bool  # short sounds of listening while someone speaks are wanted (of an engine that makes them itself)
 
 
 class Listener(Protocol):
@@ -54,8 +55,9 @@ class Listener(Protocol):
 
     async def voice(self, pcm: bytes, unit: object = None) -> None:
         """A piece of the engine's voice (16-bit, 24 kHz). ``unit``: any value the engine chooses to name what this is
-        a piece of. For each unit the engine gets ``Speaker.played(unit, False)`` when a page begins to play it and
-        ``Speaker.played(unit, True)`` when a page has played all of it (after ``voice_over(unit)``), once each."""
+        a piece of. For each unit the engine gets ``Speaker.played(unit, False)`` when a page begins to play it, and
+        ``Speaker.played(unit, True)`` when the pages are done with it; none of either after the voice is dropped
+        (``interrupted``)."""
 
     async def voice_over(self, unit: object = None) -> None:
         """The voice of one thing said (``unit``) has all been given."""
@@ -111,8 +113,13 @@ class Listener(Protocol):
 class Speaker(Protocol):
     """An engine that talks: given the microphone, it reports to its ``Listener``."""
 
-    hearing: bool  # someone is speaking, as the engine takes it
-    tasks: list[asyncio.Future]  # what it has running of its own: cancelled with the conversation's own work when that ends
+    @property
+    def hearing(self) -> bool:
+        """Someone is speaking, as the engine takes it: not a moment to give it another's microphone."""
+
+    @property
+    def tasks(self) -> list[asyncio.Future]:
+        """What it has running of its own: cancelled with the conversation's own work when that ends."""
 
     @property
     def busy(self) -> bool:
@@ -128,7 +135,9 @@ class Speaker(Protocol):
         """A frame of the microphone (16-bit, 24 kHz). None: nobody is being heard, for a frame's length."""
 
     def played(self, unit: object, done: bool) -> None:
-        """A page has begun to play ``unit`` of the voice (``Listener.voice``), or has played it to its end (``done``)."""
+        """A page has begun to play ``unit`` of the voice (``Listener.voice``); or (``done``) a page is done with it:
+        it has played it to its end, or has dropped it unplayed. Each is said once for a unit; where one page dropped
+        it and another plays it, that it was begun is said after that it was done with."""
 
     async def tell(self, text: str) -> None:
         """Something for the engine to know, which it is not to answer aloud.

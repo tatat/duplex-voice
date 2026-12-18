@@ -117,25 +117,32 @@ async def main() -> None:
 
         async def receive(page: Page) -> None:
             # As a page's player would: the voice is played as it comes, one piece after another, and the room is
-            # told when the first of a unit begins to be played and when the last of it has been.
+            # told when the first of a unit begins to be played and when the last of it has been. The player's own
+            # clock stands still while it is held (pause).
             loop = asyncio.get_running_loop()
-            until, unit, opening = 0.0, 0, False
-            due: list[list] = []  # [when, unit, done, timer]: what is still to be said
+            until, unit, opening, held = 0.0, 0, False, 0.0
+            due: list[list] = []  # [when by the player's clock, send, timer]: what is still to be said
             paused: float | None = None  # since when the player is held
             sent: set[asyncio.Future] = set()
 
+            def clock() -> float:
+                return (paused if paused is not None else time.monotonic()) - held
+
             def say(of: int, done: bool, at: float) -> None:
-                entry: list = [at, of, done, None]
+                entry: list = [at, None, None]
 
                 def send() -> None:
                     due.remove(entry)
+                    if page.ws.closed:
+                        return
                     sending = asyncio.ensure_future(page.ws.send_json({"type": "played", "id": of, "done": done}))
                     sent.add(sending)  # kept until it is done
                     sending.add_done_callback(sent.discard)
+                    sending.add_done_callback(lambda done: done.cancelled() or done.exception())  # closed meanwhile: nothing to say it to
 
+                entry[1] = send
                 if paused is None:
-                    entry[3] = loop.call_later(max(0.0, at - time.monotonic()), send)
-                entry.append(send)
+                    entry[2] = loop.call_later(max(0.0, at - clock()), send)
                 due.append(entry)
 
             async for message in page.ws:
@@ -154,9 +161,9 @@ async def main() -> None:
                     page.voice_bytes += len(message.data) - (1 if args.voices else 0)
                     page.last_voice = time.monotonic()
                     if unit and opening:
-                        say(unit, False, max(until, time.monotonic()))
+                        say(unit, False, max(until, clock()))
                         opening = False
-                    until = max(until, time.monotonic()) + (len(message.data) - (1 if args.voices else 0)) / 48000
+                    until = max(until, clock()) + (len(message.data) - (1 if args.voices else 0)) / 48000
                     continue
                 event = json.loads(message.data)
                 kind = event.get("type")
@@ -167,22 +174,22 @@ async def main() -> None:
                     else:
                         unit, opening = event["id"], event["id"] != 0
                 elif kind == "clear":
-                    until, unit, paused = 0.0, 0, None
+                    if paused is not None:
+                        held, paused = held + time.monotonic() - paused, None
+                    until, unit = 0.0, 0
                     for entry in due:
-                        if entry[3]:
-                            entry[3].cancel()
+                        if entry[2]:
+                            entry[2].cancel()
                     due.clear()
                 elif kind == "pause" and paused is None:
                     paused = time.monotonic()
                     for entry in due:
-                        if entry[3]:
-                            entry[3].cancel()
+                        if entry[2]:
+                            entry[2].cancel()
                 elif kind == "resume" and paused is not None:
-                    held, paused = time.monotonic() - paused, None
-                    until += held
-                    for entry in due:  # each as much later as the player was held
-                        entry[0] += held
-                        entry[3] = loop.call_later(max(0.0, entry[0] - time.monotonic()), entry[4])
+                    held, paused = held + time.monotonic() - paused, None
+                    for entry in due:
+                        entry[2] = loop.call_later(max(0.0, entry[0] - clock()), entry[1])
                 if kind == "session.started":
                     page.started.set()
                     log(page.name, f"started in room {event.get('room')} as {event.get('name')}")

@@ -1,8 +1,6 @@
-"""The first pipeline's conversation at its edges: put aside in the middle of a turn, not heard, nothing to say."""
+"""The first pipeline as a conversation's engine, at its edges: closed in the middle of a turn, not heard, nothing to say."""
 
 import asyncio
-import json
-import struct
 from typing import Any, cast
 
 import numpy as np
@@ -11,34 +9,69 @@ import pytest
 from duplex_voice import conversation as conversation_module
 from duplex_voice import server
 from duplex_voice.conversation import Conversation, Options
+from duplex_voice.speaker import Brief, Speaker, Unsupported
+from duplex_voice.talk import Talk
 
 AUDIO = np.zeros(1600, dtype=np.float32)
 
 
-class Socket:
-    """Stands in for the page: keeps what it is sent."""
+class Room:
+    """Stands in for the conversation (speaker.Listener): keeps what the engine reports, in order."""
 
-    def __init__(self) -> None:
-        self.sent: list[Any] = []
-        self.closed = False
+    def __init__(self, voice: str = "", meeting: str | None = None) -> None:
+        self.got: list[tuple] = []  # what it was told, in order
+        self.pages: list[dict] = []  # what the pages would be sent (the creature)
+        self.talk = Talk(self.send_json)
+        self.voice_asked, self.meeting = voice, meeting
+        self.who: Any = None  # whose microphone the engine is given
 
     async def send_json(self, message: dict) -> None:
-        self.sent.append(message)
+        self.pages.append(message)
 
-    async def close(self) -> None:
-        self.closed = True
+    def brief(self) -> Brief:
+        return Brief("", self.voice_asked, many=False, meeting=self.meeting, own_voice=True, backchannel=True)
 
-    async def send_bytes(self, frame: bytes) -> None:
-        length = struct.unpack("<I", frame[:4])[0]
-        self.sent.append(json.loads(frame[4 : 4 + length]))
+    def told(self) -> tuple[list[dict], str]:
+        return [], ""
+
+    def whose(self) -> Any:
+        return self.who
+
+    def speech(self, began: bool, who: Any = None) -> None:
+        self.got.append(("speech", began))
+
+    async def heard(self, text: str, who: Any = None) -> None:
+        self.got.append(("heard", text, who) if who else ("heard", text))
+        self.talk.heard(text)
+
+    async def saying(self, text: str, asked: dict | None = None, unit: object = None) -> None:
+        self.got.append(("saying", text, unit))
+        self.talk.saying(text)
+
+    async def voice(self, pcm: bytes, unit: object = None) -> None:
+        self.got.append(("voice", unit))
+
+    async def voice_over(self, unit: object = None) -> None:
+        self.got.append(("over", unit))
+
+    async def hold_voice(self, on: bool) -> None:
+        self.got.append(("hold", on))
+
+    async def interrupted(self, ended: bool = False) -> bool:
+        self.got.append(("interrupted", ended))
+        return True
+
+    def tell(self, text: str, key: str = "", done: bool = False) -> None:
+        self.got.append(("tell", text))
 
     def kinds(self) -> list[str]:
-        """The conversation as the page is told it (where the creature is, which goes on beside it, apart: ``creature``)."""
-        told = [m for m in self.sent if m.get("type") != "character.state"]
-        return [f"state {m['state']}" if m.get("type") == "state" else m.get("type", "voice") for m in told]
+        return [what[0] for what in self.got]
+
+    def units(self) -> list[int]:
+        return [what[1] for what in self.got if what[0] == "voice"]
 
     def creature(self) -> list[dict]:
-        return [m for m in self.sent if m.get("type") == "character.state"]
+        return [m for m in self.pages if m.get("type") == "character.state"]
 
 
 class Recognizer:
@@ -103,11 +136,13 @@ def written(monkeypatch):
     return reply
 
 
-async def begun(recognizer: Recognizer, **options) -> tuple[Conversation, Socket]:
-    socket = Socket()
-    made = Conversation(cast(Any, socket), lambda: recognizer, Voice(), clips, Options(opener="off", filler_ms=0, **options))
-    await made._control({"type": "start"})
-    return made, socket
+async def begun(recognizer: Recognizer, **options) -> tuple[Conversation, Room]:
+    room = Room()
+    made = Conversation(cast(Any, room), lambda: recognizer, Voice(), clips, Options(opener="off", filler_ms=0, **options))
+    engine: Speaker = made  # it is one
+    await engine.open()
+    await room.talk.start()
+    return made, room
 
 
 def turn(made: Conversation) -> asyncio.Task:
@@ -118,114 +153,143 @@ def turn(made: Conversation) -> asyncio.Task:
     return made._spawn(made._deliver(draft))
 
 
-def test_a_turn_is_answered_a_phrase_at_a_time(written):
+def test_a_turn_is_answered_a_phrase_at_a_time_and_its_words_are_said_as_a_page_begins_to_play_them(written):
     async def scenario():
-        made, socket = await begun(Recognizer())
+        made, room = await begun(Recognizer())
         await turn(made)
-        assert [m["text"] for m in socket.sent if "id" in m] == ["そうだね。", "散歩に行こう。"]
-        assert socket.kinds()[-1] == "assistant_end"  # the page is told the reply is all there
-        assert socket.kinds()[:2] == ["state idle", "user"]
+        first, second = room.units()
+        assert room.kinds() == ["heard", "voice", "over", "voice", "over"] and made.busy  # given, and not yet played
+        made.played(first, False)
+        made.played(first, False)  # said again (a second page): once
+        await asyncio.sleep(0)
+        assert [what for what in room.got if what[0] == "saying"] == [("saying", "そうだね。", None)]
+        made.played(first, True)
+        made.played(second, False)
+        made.played(second, True)
+        await asyncio.sleep(0)
+        assert room.got[-1] == ("saying", "散歩に行こう。", None) and not made.busy  # (heard already: of no unit)
+        made.pending.add(7)
+        made.played(7, True)  # dropped unplayed by the pages: done with, and nothing of it is said
+        assert not made.busy and room.got[-1][1] == "散歩に行こう。"
+        await room.talk.close()
+        await made.close()
 
     asyncio.run(scenario())
 
 
-def test_the_creature_is_told_of_from_here_and_goes_on_with_what_it_is_doing_as_the_conversation_goes(written):
+def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(written):
     async def scenario():
         written["move"] = {"type": "character", "do": "tea"}
-        made, socket = await begun(Recognizer())
-        assert [(m["to"], m["act"], m["mode"]) for m in socket.creature()] == [(None, "read", "life")]  # where a conversation finds it
-        talk = made.talk
-        assert talk and not talk.body.last_talk
+        made, room = await begun(Recognizer())
+        talk = room.talk
+        assert not talk.body.last_talk
         await turn(made)
         heard = talk.body.last_talk
         assert heard and not talk.body.talk_until  # spoken to: when is kept, for how long it stays at what it went to do
         # The model is told where its body is, with what was said; what is kept of the conversation is the words alone.
         assert written["told"][-1]["content"] == "今日はいい天気だね\n<system-reminder>あなたの体のいま：ソファにいる。していること：本を読む</system-reminder>"
         assert made.history[-1] == {"role": "user", "content": "今日はいい天気だね"} and talk.turns[-1]["text"] == "今日はいい天気だね"
-        unit = next(m["id"] for m in socket.sent if "id" in m)
-        assert len(socket.creature()) == 1  # nothing said yet, as far as the page has played
-        await made._control({"type": "played", "id": unit, "done": False})
-        assert talk.body.talk_until > heard and talk.turns[-1] == {"role": "assistant", "text": "そうだね。"}  # as it begins to be heard
+        unit = room.units()[0]
+        count = len(room.creature())  # nothing said yet, as far as a page has played
+        made.played(unit, False)
+        await asyncio.sleep(0)
+        assert talk.body.talk_until > heard and talk.turns[-1]["text"] == "そうだね。"  # as it begins to be heard
         # Haiku reads what was said for something to go and do, and that is done, and kept with what was said.
         async with asyncio.timeout(2):
             while talk.director and talk.director.busy:
                 await asyncio.sleep(0)
-        told = socket.creature()
-        assert (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
+        told = room.creature()
+        assert len(told) > count and (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
         assert [t["text"] for t in written["directed"][0]] == ["今日はいい天気だね", "そうだね。"]
         assert talk.turns[-1]["events"] == ["お茶を淹れるため、キッチンへ向かった"]
-        # A piece of a phrase that comes without words (the rest of one being made) is nothing said: Haiku is not asked again.
+        # A piece of a phrase that comes without words (the rest of one being made) is nothing said.
         made.units[99] = ""
-        await made._control({"type": "played", "id": 99, "done": False})
-        assert len(written["directed"]) == 1 and talk.director and not talk.director.busy
+        made.played(99, False)
+        await asyncio.sleep(0)
+        assert len([what for what in room.got if what[0] == "saying"]) == 1
         # While the deep model writes, the creature is at its desk: once the turn it writes for is taken as over.
         guess = conversation_module.Draft(AUDIO)
         async with made._desk(guess):
             await asyncio.sleep(0)
-            assert socket.creature()[-1]["mode"] == "away" and not talk.waiting  # a guess: nobody is asked yet
+            assert room.creature()[-1]["mode"] == "away" and not talk.waiting  # a guess: nobody is asked yet
             guess.committed.set()
             async with asyncio.timeout(2):
-                while socket.creature()[-1]["mode"] != "think":
+                while room.creature()[-1]["mode"] != "think":
                     await asyncio.sleep(0)
-            assert socket.creature()[-1]["to"] == "desk" and talk.waiting == 1
+            assert room.creature()[-1]["to"] == "desk" and talk.waiting == 1
         assert not talk.waiting and not talk.body.thinking
-        count = len(socket.creature())
-        await made._control({"type": "stop"})
-        await asyncio.sleep(0)
-        assert made.talk is None and len(socket.creature()) == count and not made._tasks  # its life ends with the conversation
-        assert talk.life is None
+        await made.close()
+        await talk.close()
+        assert not made._tasks
 
     asyncio.run(scenario())
 
 
-def test_what_was_not_made_out_is_an_error_on_the_page_and_not_silence(written):
+def test_what_was_not_made_out_is_told_and_not_silence(written):
     async def scenario():
-        made, socket = await begun(Recognizer(fail=RuntimeError("the recognizer is gone")))
+        made, room = await begun(Recognizer(fail=RuntimeError("the recognizer is gone")))
         await turn(made)
-        assert {"type": "error", "message": "RuntimeError: the recognizer is gone"} in socket.sent
-        assert socket.kinds()[-1] == "state idle" and not written["asked"]
+        assert room.got[-1] == ("tell", "RuntimeError: the recognizer is gone") and not written["asked"]
+        await room.talk.close()
 
     asyncio.run(scenario())
 
 
-def test_a_reply_with_nothing_to_say_does_not_leave_the_page_waiting(written):
+def test_a_reply_with_nothing_to_say_gives_no_voice(written):
     async def scenario():
         written["deltas"] = ["（うなずく）"]
-        made, socket = await begun(Recognizer())
+        made, room = await begun(Recognizer())
         await turn(made)
-        assert socket.kinds()[-2:] == ["state thinking", "assistant_end"]
-        assert not any("id" in m for m in socket.sent)
+        assert room.kinds() == ["heard"] and not made.busy
+        await room.talk.close()
 
     asyncio.run(scenario())
 
 
-def test_nothing_of_a_conversation_is_left_working_when_it_is_put_aside():
+def test_nothing_of_the_pipeline_is_left_working_when_it_is_closed():
     async def scenario():
         recognizer = Recognizer()
         recognizer.heard.clear()  # the turn was taken as over, and its words are still being made out
-        made, _ = await begun(recognizer)
+        made, room = await begun(recognizer)
         delivering = turn(made)
         writing = cast(asyncio.Task, cast(Any, made.committed).task)
         await asyncio.sleep(0)
-        await made._stop()
+        await made.close()
         assert delivering.done() and writing.cancelled() and not made._tasks
         assert recognizer.closed and not recognizer.after_close  # closed after the last of them had let go of it
+        await room.talk.close()
 
     asyncio.run(scenario())
 
 
-def test_begun_again_on_the_same_page_the_old_reply_is_cleared_and_its_numbers_are_not_used_again(written):
+def test_what_it_is_told_goes_to_the_model_with_the_next_turn_and_is_known_from_then_on(written):
     async def scenario():
-        written["deltas"] = ["そうだね。", "散歩に行こう。", "どこがいい？"]
-        made, socket = await begun(Recognizer(), fast_sentences=3)
+        made, room = await begun(Recognizer())
+        await made.tell("部屋にもう 1 人入ってきた。")
         await turn(made)
-        first = [m["id"] for m in socket.sent if "id" in m]
-        assert made.replying  # sent, and not yet played
-        await made._control({"type": "start"})
-        assert socket.kinds()[-2:] == ["clear", "state idle"] and not made.replying
+        assert written["told"][-1]["content"].endswith("していること：本を読む\n部屋にもう 1 人入ってきた。</system-reminder>")
+        assert not made.notes  # given with a turn that was taken
         await turn(made)
-        second = [m["id"] for m in socket.sent if "id" in m][len(first) :]
-        assert second and min(second) > max(first)
+        assert "入ってきた" not in written["told"][-1]["content"]
+        with pytest.raises(Unsupported):
+            await made.renew()
+        await room.talk.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_sentence_over_the_reply_holds_the_pages_and_the_turn_it_makes_clears_them(written):
+    async def scenario():
+        made, room = await begun(Recognizer())
+        await turn(made)
+        first = room.units()[0]
+        made.played(first, False)
+        made.paused = True  # (as the microphone does it, at a sentence over the reply)
+        await turn(made)
+        # What was heard of the reply is kept as said; the rest is dropped on the pages before the next is given.
+        assert made.history[1] == {"role": "assistant", "content": "そうだね。"}
+        assert ("interrupted", True) in room.got and room.kinds().index("interrupted") < room.kinds().index("voice", 5)
+        await room.talk.close()
 
     asyncio.run(scenario())
 
@@ -233,7 +297,7 @@ def test_begun_again_on_the_same_page_the_old_reply_is_cleared_and_its_numbers_a
 def test_a_reply_put_in_the_place_of_another_can_itself_be_cut(written):
     async def scenario():
         written["gate"], written["slow"] = asyncio.Event(), asyncio.Event()  # the model never answers, and is slow to let go
-        made, _ = await begun(Recognizer())
+        made, room = await begun(Recognizer())
         first = turn(made)
         while not written["asked"]:
             await asyncio.sleep(0)
@@ -244,6 +308,7 @@ def test_a_reply_put_in_the_place_of_another_can_itself_be_cut(written):
         written["slow"].set()
         await asyncio.wait([first, second])
         assert first.cancelled() and second.cancelled()
+        await room.talk.close()
 
     asyncio.run(scenario())
 
@@ -275,7 +340,7 @@ def test_the_sounds_that_fill_a_wait_are_made_once_for_all_who_ask_at_once(monke
     asyncio.run(scenario())
 
 
-def test_a_voice_there_is_not_begins_nothing_and_nothing_is_made_for_it(written):
+def test_a_voice_there_is_not_or_a_meeting_begins_nothing_and_nothing_is_made_for_it(written):
     async def scenario():
         made = 0
 
@@ -291,14 +356,18 @@ def test_a_voice_there_is_not_begins_nothing_and_nothing_is_made_for_it(written)
         app: Any = {"clips": {}, "tts": Polly()}
         original, server.make_clips = server.make_clips, make_clips
         try:
-            socket = Socket()
-            talk = Conversation(cast(Any, socket), Recognizer, Voice(), lambda speaker: server._clips(app, speaker), Options())
-            for asked in (7, 8, -1, None, "x"):
-                await talk._control({"type": "start", "speaker": asked})
-                assert socket.kinds()[-1] == "error" and not talk.started and socket.closed
+            for room in (Room("7"), Room("-1"), Room("x"), Room("1", meeting="ずんだもん")):
+                talk = Conversation(cast(Any, room), Recognizer, Voice(), lambda speaker: server._clips(app, speaker), Options())
+                with pytest.raises(Unsupported):
+                    await talk.open()
+                assert not talk.started
             assert not made and not app["clips"]
-            await talk._control({"type": "start", "speaker": 1})
-            assert talk.started and made == 1 and list(app["clips"]) == [1]
+            # A voice that is there; and with none asked for, the server's own.
+            for room, voice in ((Room("1"), 1), (Room(""), 0)):
+                talk = Conversation(cast(Any, room), Recognizer, Voice(), lambda speaker: server._clips(app, speaker), Options(speaker=0))
+                await talk.open()
+                assert talk.started and talk.speaker == voice
+            assert made == 2 and sorted(app["clips"]) == [0, 1]
         finally:
             server.make_clips = original
 
@@ -307,21 +376,48 @@ def test_a_voice_there_is_not_begins_nothing_and_nothing_is_made_for_it(written)
 
 def test_an_answer_begun_before_more_of_the_last_reply_was_heard_is_written_again(written):
     async def scenario():
-        made, socket = await begun(Recognizer())
+        made, room = await begun(Recognizer())
         await turn(made)
-        said = [m["id"] for m in socket.sent if "id" in m]  # "そうだね。" and "散歩に行こう。", sent and not yet played
+        said = room.units()  # "そうだね。" and "散歩に行こう。", given and not yet played
         written["deltas"], written["gate"] = ["いいね。"], asyncio.Event()
         draft = made._draft(AUDIO)  # the person speaks over it: an answer is begun, the model told nothing was heard
         while written["asked"] < 2:
             await asyncio.sleep(0)
         assert all(m["role"] == "user" for m in written["told"])  # nothing of the reply, as far as it knows
-        await made._control({"type": "played", "id": said[0]})  # and meanwhile the first phrase is heard after all
+        made.played(said[0], False)  # and meanwhile the first phrase is heard after all
         draft.committed.set()
         made.committed = draft
         written["gate"].set()
         await made._spawn(made._deliver(draft))
         assert written["asked"] == 3  # asked again, for the conversation as it was heard
         assert written["told"][-2]["content"] == "そうだね。" and written["told"][-1]["content"].startswith("今日はいい天気だね\n<system-reminder>")
-        assert [m["text"] for m in socket.sent if "id" in m][-1] == "いいね。"
+        made.played(room.units()[-1], False)
+        await asyncio.sleep(0)
+        assert room.got[-1][:2] == ("saying", "いいね。")
+        await room.talk.close()
+
+    asyncio.run(scenario())
+
+
+def test_what_is_heard_is_whose_microphone_it_came_from_and_anothers_voice_is_not_made_part_of_it(written):
+    async def scenario():
+        recognizer = Recognizer()
+        recognizer.heard.clear()  # the words are still being made out
+        made, room = await begun(recognizer)
+        room.who = "A"
+        delivering = turn(made)
+        first = made.committed
+        assert first and made.hearing  # its words are still being made out: not a moment for another's microphone
+        room.who = "B"  # (the floor is somebody else's by the time they are)
+        recognizer.heard.set()
+        await delivering
+        assert ("heard", "今日はいい天気だね", "A") in room.got and not made.hearing
+        # A's microphone is taken away in the middle of an utterance (muted, gone): what B says is not made part of it.
+        made.facing("A")
+        made.uttering, made.draft = True, made._draft(AUDIO)
+        made.facing("B")
+        assert not made.uttering and made.draft is None and not made.hearing
+        await made.close()
+        await room.talk.close()
 
     asyncio.run(scenario())

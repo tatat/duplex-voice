@@ -1,8 +1,9 @@
-// A model that listens and speaks by itself: GPT-Live (OpenAI) or Amazon Nova Sonic. Through the server (a WebSocket
-// to it, or straight to the Runtime) either is the engine of a room: the server keeps the conversation, answers what
-// the voice model hands over with Claude Opus, and moves the creature. GPT-Live can also be reached by the page
-// itself over WebRTC: the server starts the session, the page asks it for Opus's answer and passes that back to be
-// said, and passes on to it what it needs to know to move the creature.
+// A conversation in a room, through the server (a WebSocket to it, or straight to the Runtime): the page sends its
+// microphone, plays the voice that comes back and says what it has played. Which engine talks there (Nova Sonic,
+// GPT-Live, or the server's own pipeline of a recognizer, Claude and a voice) is the server's; it keeps the
+// conversation and moves the creature. GPT-Live can also be reached by the page itself over WebRTC: the server starts
+// the session, the page asks it for Opus's answer and passes that back to be said, and passes on to it what it needs
+// to know to move the creature.
 
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
@@ -72,6 +73,7 @@ const MOST = 90;
 export class Live implements Engine {
   private live: Session | null = null;
   private dropped = false;
+  private told = false; // the server has said what went wrong
   private turns: Said[] = [];
   private quiet: ReturnType<typeof setTimeout> | undefined;
   private closing: ReturnType<typeof setTimeout> | undefined;
@@ -92,7 +94,8 @@ export class Live implements Engine {
 
   // Who said it, under each answer.
   private get voice(): string {
-    return this.setup.engine.startsWith("nova-sonic") ? "sonic" : this.setup.engine;
+    const { engine } = this.setup;
+    return engine.startsWith("nova-sonic") ? "sonic" : engine === "gpt-live" ? engine : "haiku"; // (the first pipeline's fast model)
   }
 
   private log(line: string): void {
@@ -267,7 +270,8 @@ export class Live implements Engine {
       this.log(`live session closed: ${JSON.stringify(event.usage ?? {})} ${event.reason ?? ""}`);
       this.drop();
     } else if (event.type === "error") {
-      c.error(`GPT-Live: ${event.error?.message ?? JSON.stringify(event)}`);
+      this.told = true;
+      c.error(`${this.setup.label}: ${event.error?.message ?? JSON.stringify(event)}`);
       this.log(`live error: ${JSON.stringify(event.error ?? event)}`);
     } else if (event.type !== "session.started" && !(event.type as string).endsWith(".appended") && event.type !== "session.usage.updated") {
       console.log(event);
@@ -368,6 +372,7 @@ export class Live implements Engine {
     const lasts = new Map<number, number>(); // a unit -> the last push of it so far
     const ends = new Map<number, number>(); // the push a unit ends with -> the unit, once it has all been given
     let begun = 0; // the unit last said to have begun
+    let cut = 0; // the unit that was coming when the page dropped what it had, until more of it comes or it ends
     const say = (of: number, done: boolean) => {
       if (!done) begun = of;
       if (socket.readyState === 1) socket.send(JSON.stringify({ type: "played", id: of, done }));
@@ -375,9 +380,13 @@ export class Live implements Engine {
     // What was given to the player is thrown away: of that, nothing more is said. `keep`: the room does not know
     // (the page's own doing), and goes on sending the unit it was on: what comes of it from here on is still its.
     const forget = (keep = false) => {
+      if (keep) {
+        // Those it will not play after all are said to be done with (the one still coming is not: more of it comes).
+        for (const of of new Set([...lasts.keys(), ...ends.values()])) if (of !== unit) say(of, true);
+        opening = unit !== 0 && begun !== unit;
+        cut = lasts.has(unit) ? unit : cut;
+      } else unit = cut = 0;
       firsts.clear(); lasts.clear(); ends.clear();
-      if (keep) opening = unit !== 0 && begun !== unit;
-      else unit = 0;
     };
     sound.onPlayer((event) => {
       if (event.type === "idle") {
@@ -406,6 +415,7 @@ export class Live implements Engine {
       room: c.room, name: settings.name.trim() || undefined,
       voices: voices ? (unpacks ? "opus" : true) : undefined,
       opus: packer !== null || undefined, // (as it is now: one that failed before this is said never packed)
+      backchannel: this.setup.nods ? settings.backchannel : undefined,
     } satisfies LiveStart));
     socket.onmessage = ({ data }) => this.read(() => {
       if (typeof data === "string") {
@@ -431,7 +441,12 @@ export class Live implements Engine {
           } else {
             const last = lasts.get(event.id);
             lasts.delete(event.id);
-            if (last == null) return; // none of it came (or it was thrown away)
+            if (last == null) {
+              // None of it came, or it was thrown away; or the page dropped all it had of it, and is done with it.
+              if (cut === event.id) say(event.id, true);
+              cut = 0;
+              return;
+            }
             if (last <= played) say(event.id, true);
             else ends.set(last, event.id);
             if (unit === event.id) unit = 0;
@@ -471,12 +486,13 @@ export class Live implements Engine {
         if (opening) firsts.set(id, unit);
         opening = false;
         lasts.set(unit, id);
+        if (cut === unit) cut = 0;
       }
       sound.play({ type: "push", id: id++, samples });
     });
     socket.onclose = () => {
       if (this.live !== session) return;
-      if (!started) c.error("会話を始められませんでした（接続が閉じました）。");
+      if (!started && !this.told) c.error("会話を始められませんでした（接続が閉じました）。"); // (unless the server said why)
       this.drop();
     };
     sound.onFrame(({ pcm, peak }) => {

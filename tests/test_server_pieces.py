@@ -187,10 +187,10 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
         monkeypatch.setattr(live, "api_key", key)
         async with TestServer(there) as upstream:
             monkeypatch.setattr(live, "SESSIONS", str(upstream.make_url("/sessions")))
-            for refused in (Brief("p", "harema", False, None, False), Brief("p", "harema", False, "ずんだもん", True)):
+            for refused in (Brief("p", "harema", False, None, False, True), Brief("p", "harema", False, "ずんだもん", True, True)):
                 with pytest.raises(Unsupported):  # another voice reading for it, a meeting: said before anything is begun
                     await live.Live(cast(Any, Room(refused)), args).open()
-            room = Room(Brief("p", "harema", True, None, True))
+            room = Room(Brief("p", "harema", True, None, True, True))
             engine: Speaker = live.Live(cast(Any, room), args)
             await engine.open()
             await engine.tell("窓が割れた")

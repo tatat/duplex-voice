@@ -1,4 +1,4 @@
-"""One conversation over one WebSocket.
+"""The first pipeline as the engine of a conversation (speaker.py): a recognizer hears, Claude answers, a voice reads.
 
 The user's turn is not waited out. Every short pause in the user's voice starts
 a draft: the utterance so far is recognized, the fast model answers it and the
@@ -7,31 +7,21 @@ is thrown away; if the quiet lasts, the draft is already most of the way to a
 voice. How long the quiet must last depends on what was said: a question ends
 the turn sooner than a sentence trailing off in "けど".
 
-Browser -> server
-    {"type": "start", "persona": str, "speaker": int, "backchannel": bool}
-    binary: microphone, PCM16 mono at 24 kHz
-    {"type": "played", "id": int, "done": bool}   a unit started / finished playing
-    {"type": "stop"}
+The reply goes to the conversation a phrase at a time, each a unit of voice. Its words are reported as said when a
+page begins to play their unit, and what it keeps as the reply (for the next answer) is what was begun to be played:
+a reply cut in on is remembered as far as it was heard. A sentence spoken over a reply holds the pages' playing of
+it until the turn is known to be one.
 
-Server -> browser
-    {"type": "state", "state": "idle" | "hearing" | "thinking"}
-    {"type": "user", "text": str, "final": bool}
-    {"type": "assistant_start"}
-    binary: uint32 length, JSON {"id", "text", "model", "aside"}, PCM16 mono at 24 kHz
-    {"type": "pause"} / {"type": "resume"} / {"type": "clear"}
-    {"type": "timing", "wait": s, "asr": s, "commit_ms": ms, "model": str}
-    {"type": "character.state", ...}   where the creature in the page's room is (talk.py; character.py, Body)
-    {"type": "error", "message": str}
+What the interface asks that it has no way of its own for: something to know without answering (``tell``) goes into
+what the model is given with the next turn. A meeting is refused.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import random
 import re
-import struct
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -40,7 +30,7 @@ from typing import Any
 import numpy as np
 
 from . import character, llm
-from .talk import Talk
+from .speaker import Listener, Unsupported
 from .text import BACKCHANNEL, NOISE, phrases, turn_state
 from .tts import SAMPLE_RATE
 from .vad import Endpointer
@@ -58,6 +48,16 @@ CLIPS = {
     "ack": ("へえ、", "そうなんだ、"),  # ... anything else: news
     "any": ("あー、", "んー、", "うん、"),  # ... or picked blind: a sound that anything can follow
 }
+
+
+def _ended(done: asyncio.Task) -> None:
+    """Work of the pipeline's has ended: what went wrong with it, unlooked for, is said in the log."""
+    if not done.cancelled() and done.exception():
+        print(f"  (the pipeline: {type(done.exception()).__name__}: {done.exception()})", flush=True)
+
+
+NOTES = 20  # things for the model to know that are kept until a turn they were given with is taken
+
 _CORRECTS = re.compile(r"^(?:いや|いえ|いいえ|ううん|違|ちが|そうじゃな|そうではな|じゃなくて|でも|だから|だって)")
 _REQUEST = re.compile(
     r"(?:て|で)(?:よ|ね|くれ(?:る|ない|ます|ません)?(?:か|かな)?|ください|下さい|ほしい(?:な|んだけど)?|欲しい(?:な|んだけど)?|もらえ(?:る|ます|ない|ません)(?:か|かな)?|みて)?$|お願い(?:します)?$|ちょうだい$|頼む$"
@@ -117,13 +117,13 @@ class Draft:
     dropped: bool = False
     failed: Exception | None = None  # the words were not made out: there is nothing to answer
     writing: bool = False  # the reply's own words have begun to arrive
-    asr_seconds: float = 0.0
-    last_voice: float = 0.0
     recognized: asyncio.Event = field(default_factory=asyncio.Event)
     committed: asyncio.Event = field(default_factory=asyncio.Event)
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)  # (text, pcm, model), then None
     messages: list[dict[str, str]] | None = None  # the conversation its answer is written to, once that is begun
     spoken: str = ""  # what of the reply before it had been heard by then
+    told: list[str] = field(default_factory=list)  # what the model was to know (tell) that it was given with this turn
+    who: Any = None  # whose microphone it was heard from
 
     def cancel(self) -> None:
         if self.task is not None:
@@ -142,19 +142,34 @@ class Opener:
 
 
 class Conversation:
-    def __init__(self, ws, recognizer, tts, clips, options: Options):
-        self.ws, self.tts, self.options = ws, tts, options
+    def __init__(self, on: Listener, recognizer, tts, clips, options: Options):
+        self.on, self.tts, self.options = on, tts, options
         self._recognizer = recognizer  # () -> a session of duplex_voice.recognizers
         self.recognizer: Any = None  # a session of duplex_voice.recognizers, from "start" on
         self._clips = clips  # async (speaker) -> {"filler": [(text, pcm)], "nod": [...]}
-        self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self.started = False
-        self.next_id = 0  # not begun again with a conversation: the page may still hold the last one's voice
-        # What the conversation is, whoever talks (talk.py), while one goes on: here, the creature in the page's room,
-        # which Haiku moves on what is said, and what happens to it.
-        self.talk: Talk | None = None
+        self.uttering = False  # between the beginning of an utterance and its end, as the endpointer takes them
+        self.next_id = 0
+        self.talk = on.talk  # what the conversation is, whoever talks: the record, the creature
+        self.faced: Any = None  # whose microphone it is given
+        self.notes: list[str] = []  # what the model is to know (tell), until a turn it was given with is taken
+        self.models: dict[int, str] = {}  # the reply in progress: id -> who wrote it
         self._reset()
+
+    @property
+    def busy(self) -> bool:
+        return self.replying
+
+    @property
+    def hearing(self) -> bool:
+        """Someone is speaking, or the words of the turn just taken as over are still being made out: until then
+        the recognizer's window is that utterance's, and nobody else's voice is to come into it."""
+        return self.uttering or (self.committed is not None and not self.committed.recognized.is_set())
+
+    @property
+    def tasks(self) -> list[asyncio.Future]:
+        return list(self._tasks)
 
     def _reset(self) -> None:
         self.endpointer = Endpointer(commit_ms=self.options.commit_ms)
@@ -163,6 +178,7 @@ class Conversation:
         self.committed: Draft | None = None  # the last one whose turn was taken as over
         self.reply_task: asyncio.Task | None = None
         self.units: dict[int, str] = {}  # the reply in progress: id -> text
+        self.models = {}
         self.heard: list[int] = []  # ... those the user began to hear
         self.pending: set[int] = set()  # ... those sent and not yet played to the end
         self.paused = False
@@ -174,47 +190,94 @@ class Conversation:
         self.listener: asyncio.Task | None = None
         self.last_opener = ""
 
-    # ---- to the browser
-
-    async def _send(self, **message) -> None:
-        async with self._lock:
-            await self.ws.send_json(message)
-
-    async def _tell(self, state: dict) -> None:
-        await self._send(**state)
+    # ---- to the conversation
 
     async def _send_audio(self, text: str, pcm: np.ndarray, model: str = "", aside: bool = False) -> int:
         self.next_id += 1
-        head = json.dumps({"id": self.next_id, "text": text, "model": model, "aside": aside}).encode()
-        body = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        unit = self.next_id
         if not aside:
-            self.units[self.next_id] = text
-            self.pending.add(self.next_id)
-        async with self._lock:
-            await self.ws.send_bytes(struct.pack("<I", len(head)) + head + body)
-        return self.next_id
+            self.units[unit], self.models[unit] = text, model
+            self.pending.add(unit)
+        await self.on.voice((np.clip(pcm, -1.0, 1.0) * 32767.0).astype("<i2").tobytes(), unit)
+        await self.on.voice_over(unit)
+        return unit
 
     def _spawn(self, coroutine) -> asyncio.Task:
         task = asyncio.create_task(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(_ended)
         return task
 
-    # ---- from the browser
+    # ---- as the conversation's engine (speaker.Speaker)
 
-    async def run(self) -> None:
+    async def open(self) -> None:
+        brief = self.on.brief()
+        if brief.meeting:
+            raise Unsupported("この構成は会議モードにできない")
         try:
-            async for message in self.ws:
-                if message.type.name == "BINARY":
-                    if self.started:
-                        await self._microphone(np.frombuffer(message.data, dtype="<i2").astype(np.float32) / 32768.0)
-                elif message.type.name == "TEXT":
-                    await self._control(json.loads(message.data))
-        finally:
-            await self._stop()
+            self.speaker = int(brief.voice) if brief.voice else self.options.speaker  # none asked for: the server's own
+            self.clips = await self._clips(self.speaker)
+        except (TypeError, ValueError) as error:  # not a voice there is
+            raise Unsupported(f"その声では始められません: {error}") from None
+        self.recognizer = self._recognizer()
+        self.recognizer.on_lost = lambda why: self.on.tell(f"聞き取りが切れました。つなぎ直しています（{why}）")
+        self.backchannel = brief.backchannel
+        history, summary = self.on.told()
+        self.base = (
+            llm.base_prompt(brief.persona or self.options.persona) + character.BODY + (f"\n\nこの会話の、前のほうの覚え書き:\n{summary}" if summary else "")
+        )
+        self.history = [{"role": turn["role"], "content": turn["text"]} for turn in history]
+        self.started = True
 
-    async def _stop(self) -> None:
-        """The conversation's work is over before this returns: nothing of it is left to write to the page or to the recognizer."""
+    def facing(self, who: Any) -> None:
+        """It hears one microphone at a time, and has one recognizer for it. An utterance that was going on in
+        another's (its owner muted, or gone, in the middle of it), or whose words are still being made out, is dropped:
+        what follows is not part of it."""
+        whose, self.faced = self.faced, who
+        if whose is None or whose is who or not self.started:
+            return
+        late = self.committed if self.committed is not None and not self.committed.recognized.is_set() else None
+        if not self.uttering and late is None:
+            return
+        print("  (the microphone is another's in the middle of an utterance: that one is dropped)", flush=True)
+        if late:
+            late.dropped = True
+            late.cancel()
+            late.recognized.set()
+        if self.listener is not None:
+            self.listener.cancel()
+        self._drop_draft()
+        self.uttering, self.carry = False, None
+        self.endpointer = Endpointer(commit_ms=self.options.commit_ms)
+        self._spawn(self._resume())
+
+    async def hear(self, pcm: bytes | None) -> None:
+        if self.started:
+            # (Nobody's: a frame of quiet, for its sense of time is the microphone's.)
+            await self._microphone(np.zeros(480, dtype=np.float32) if pcm is None else np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0)
+
+    def played(self, unit: object, done: bool) -> None:
+        if not isinstance(unit, int):
+            return
+        if done:
+            self.pending.discard(unit)
+        elif unit in self.units and unit not in self.heard:
+            self.heard.append(unit)
+            if self.units[unit]:  # (a phrase that comes in pieces has its words with the first)
+                asked = {"question": "", "answer": self.units[unit]} if self.models.get(unit) == "opus" else None
+                # Said as it begins to be heard: no unit goes with it, for these are words a page is playing.
+                self._spawn(self.on.saying(self.units[unit], asked))
+
+    async def tell(self, text: str) -> None:
+        self.notes.append(text)
+        del self.notes[:-NOTES]
+
+    async def renew(self) -> None:
+        raise Unsupported("この構成は会話の途中で人物設定を変えられない")
+
+    async def close(self) -> None:
+        """The pipeline's work is over before this returns: nothing of it is left to give the conversation or the recognizer."""
         self.started = False
         working = list(self._tasks)
         for task in working:
@@ -224,51 +287,11 @@ class Conversation:
         if self.recognizer is not None:
             await self.recognizer.close()
             self.recognizer = None
-        if self.talk is not None:
-            talk, self.talk = self.talk, None
-            await talk.close()
 
-    async def _hush(self) -> None:
-        """The conversation is put aside while the page stays: what it still holds of the reply is not played."""
-        speaking = self.replying
-        await self._stop()
-        self.units, self.heard, self.pending, self.paused = {}, [], set(), False
-        if speaking:
-            await self._send(type="clear")
-
-    async def _control(self, message: dict) -> None:
-        kind = message.get("type")
-        if kind == "start":
-            await self._hush()
-            self._reset()
-            try:
-                self.speaker = int(message.get("speaker", self.options.speaker))
-                self.clips = await self._clips(self.speaker)
-            except (TypeError, ValueError) as error:  # not a voice there is: nothing to stay for
-                await self._send(type="error", message=f"その声では始められません: {error}")
-                await self.ws.close()
-                return
-            self.recognizer = self._recognizer()
-            self.recognizer.on_lost = lambda why: self._spawn(self._send(type="error", message=f"聞き取りが切れました。つなぎ直しています（{why}）"))
-            self.backchannel = bool(message.get("backchannel", True))
-            self.base = llm.base_prompt(str(message.get("persona", "")).strip() or self.options.persona) + character.BODY
-            self.started = True
-            await self._send(type="state", state="idle")
-            # The creature: put where a conversation finds it, and left to its own life, which goes on while it talks.
-            self.talk = Talk(self._tell)
-            await self._tell(self.talk.body.state())
-            await self.talk.start()
-        elif kind == "stop":
-            await self._hush()
-            await self._send(type="state", state="idle")
-        elif kind == "played":
-            unit = int(message["id"])
-            if unit in self.units and unit not in self.heard:
-                self.heard.append(unit)
-                if self.talk and self.units[unit]:  # (a phrase that comes in pieces has its words with the first)
-                    self.talk.saying(self.units[unit])  # as it begins to be heard
-            if message.get("done"):
-                self.pending.discard(unit)
+    async def failed(self) -> BaseException:
+        """It has no connection of its own to lose: what goes wrong with a turn is said, and the next is heard."""
+        await asyncio.Event().wait()
+        raise AssertionError
 
     @property
     def replying(self) -> bool:
@@ -282,7 +305,9 @@ class Conversation:
                 self.nodded = False
                 # The turn was taken as over, but its words are not known yet and the voice
                 # is back: it was a pause, and this is the same utterance going on.
-                unheard = self.committed if self.committed is not None and not self.committed.recognized.is_set() else None
+                # (Somebody else's voice is another utterance: theirs is not made part of it.)
+                same = self.committed is not None and not self.committed.recognized.is_set() and self.committed.who is self.on.whose()
+                unheard = self.committed if same else None
                 late = unheard is not None
                 self.carry = unheard.audio if unheard else None
                 if unheard:
@@ -293,9 +318,10 @@ class Conversation:
                 if not late:
                     self.utterance += 1
                     self.opener = None
+                self.uttering = True
+                self.on.speech(True)
                 if self.options.opener == "model" and not self.replying and (self.listener is None or self.listener.done()):
                     self.listener = self._spawn(self._listen(self.utterance))
-                await self._send(type="state", state="hearing")
             elif event == "pause" and audio is not None:
                 self._drop_draft()
                 self.draft = self._draft(audio)
@@ -305,15 +331,15 @@ class Conversation:
                 if self.listener is not None:
                     self.listener.cancel()
                 draft, self.draft = self.draft, None
+                self.uttering = False
                 if audio is None:  # a click, a cough
                     if draft is not None:
                         draft.cancel()
                     await self._resume()
-                    await self._send(type="state", state="idle")
                     continue
                 if draft is None:
                     draft = self._draft(audio)
-                draft.last_voice = self.last_voice
+                self.on.speech(False, draft.who)  # the answer is timed from here
                 draft.committed.set()
                 self.committed = draft
                 self._spawn(self._deliver(draft))
@@ -322,12 +348,12 @@ class Conversation:
             # A word over the reply is let through; a sentence over it makes the reply wait.
             if self.replying and not self.paused and self.endpointer.voiced_seconds >= self.options.hold_seconds:
                 self.paused = True
-                await self._send(type="pause")
+                await self.on.hold_voice(True)
 
     async def _resume(self) -> None:
         if self.paused:
             self.paused = False
-            await self._send(type="resume")
+            await self.on.hold_voice(False)
 
     # ---- drafts
 
@@ -339,7 +365,7 @@ class Conversation:
     def _draft(self, audio: np.ndarray) -> Draft:
         if self.carry is not None:
             audio = np.concatenate([self.carry, audio])
-        draft = Draft(audio)
+        draft = Draft(audio, who=self.on.whose())
         draft.task = self._spawn(self._write(draft))
         return draft
 
@@ -350,9 +376,8 @@ class Conversation:
         if spoken:
             turns.append({"role": "assistant", "content": spoken})
         # With where its body is now, and what it is doing: it is asked about that, and its body moves by itself too.
-        turns.append(
-            {"role": "user", "content": text + (f"\n<system-reminder>あなたの体のいま：{self.talk.body.now()}</system-reminder>" if self.talk else "")}
-        )
+        known = "".join(f"\n{note}" for note in self.notes)  # what it was to be told (tell)
+        turns.append({"role": "user", "content": f"{text}\n<system-reminder>あなたの体のいま：{self.talk.body.now()}{known}</system-reminder>"})
         merged: list[dict[str, str]] = []
         for turn in turns:  # an interrupted reply nobody heard leaves two user turns in a row
             if merged and merged[-1]["role"] == turn["role"]:
@@ -410,7 +435,7 @@ class Conversation:
         try:
             if not draft.recognized.is_set():  # (set already: recognized before, and written again, see _again)
                 result = await self.recognizer.recognize(draft.audio)
-                draft.text, draft.asr_seconds = result["text"], result["seconds"]
+                draft.text = result["text"]
                 if not re.search(r"\w", draft.text) or any(noise in draft.text for noise in NOISE):
                     draft.kind = "none"
                 elif self.replying and BACKCHANNEL.match(draft.text):
@@ -424,12 +449,11 @@ class Conversation:
                     # The conversation its answer is written to, and what of the reply before it the person had heard
                     # by now (see _deliver). Taken before anyone is told the words are made out: the turn's own words
                     # are put into the history then, and would be in it twice.
-                    draft.spoken, draft.messages = "".join(self.units[unit] for unit in self.heard), self._messages(draft.text)
+                    draft.spoken, draft.messages, draft.told = "".join(self.units[unit] for unit in self.heard), self._messages(draft.text), list(self.notes)
                 draft.recognized.set()
                 if draft.kind != "speech":
                     return
-                await self._send(type="user", text=draft.text, final=False)
-                if self.talk:
+                if self.started:
                     self.talk.body.heard()  # a guess still: kept once the turn is taken as over (_deliver)
                 if (
                     state == "open"
@@ -525,13 +549,11 @@ class Conversation:
     async def _desk(self, draft: Draft) -> AsyncIterator[None]:
         """While the deep model writes the answer to ``draft``, the creature is at its desk: from when the turn is
         taken as over (until then the draft is a guess, and the question may never be asked)."""
-        talk = self.talk
 
         async def sit() -> None:
             await draft.committed.wait()
-            if talk:
-                async with talk.asking():
-                    await asyncio.Event().wait()  # until the answer is written, or given up
+            async with self.talk.asking():
+                await asyncio.Event().wait()  # until the answer is written, or given up
 
         sitting = asyncio.create_task(sit())
         try:
@@ -564,10 +586,10 @@ class Conversation:
         stale.cancel()
         if stale.task is not None:
             await asyncio.wait([stale.task])
-        draft = Draft(stale.audio, text=stale.text, kind=stale.kind, asr_seconds=stale.asr_seconds, last_voice=stale.last_voice)
+        draft = Draft(stale.audio, text=stale.text, kind=stale.kind, who=stale.who)
         draft.recognized.set()
         draft.committed.set()
-        draft.messages = self._messages(draft.text)
+        draft.messages, draft.told = self._messages(draft.text), list(self.notes)
         if self.committed is stale:
             self.committed = draft
         draft.task = self._spawn(self._write(draft))
@@ -587,15 +609,11 @@ class Conversation:
             if draft.failed is not None:
                 print(f"  not heard: {type(draft.failed).__name__}: {draft.failed}", flush=True)
                 await self._resume()
-                await self._send(type="user", text="", final=True)
-                await self._send(type="error", message=f"{type(draft.failed).__name__}: {draft.failed}")
-                await self._send(type="state", state="idle")
+                self.on.tell(f"{type(draft.failed).__name__}: {draft.failed}")
                 return
             if draft.kind != "speech":
                 print(f"  not a turn ({draft.kind}): {draft.text}", flush=True)
                 await self._resume()
-                await self._send(type="user", text="", final=True)
-                await self._send(type="state", state="idle")
                 return
             previous, self.reply_task = self.reply_task, asyncio.current_task()
             if previous is not None and not previous.done():
@@ -606,21 +624,18 @@ class Conversation:
             spoken = "".join(self.units[unit] for unit in self.heard)
             if spoken:
                 self.history.append({"role": "assistant", "content": spoken})
-            self.units, self.heard, self.pending, self.paused = {}, [], set(), False
+            self.units, self.models, self.heard, self.pending, self.paused = {}, {}, [], set(), False
             if draft.messages is not None and draft.spoken != spoken:
                 # The answer was begun while the reply before it was still being played, and more of that was heard
                 # in the end than the model was told: the person may be speaking of just that. Written again.
                 draft = await self._again(draft)
             if interrupted:
-                await self._send(type="clear")
+                await self.on.interrupted(ended=True)  # what the pages still hold of the reply is dropped
             self.history.append({"role": "user", "content": draft.text})
             if self.options.record_dir:
                 self._spawn(self._keep(self.options.record_dir, draft))
-            await self._send(type="user", text=draft.text, final=True)
-            if self.talk:
-                self.talk.heard(draft.text)
-            await self._send(type="assistant_start")
-            await self._send(type="state", state="thinking")
+            self.notes = [note for note in self.notes if note not in draft.told]  # given with this turn: known from here on
+            await self.on.heard(draft.text, draft.who)
             first, filler = True, 0 if self.options.opener in ("clip", "any") else self.options.filler_ms / 1000
             more, again = 0, 0.0  # "any": sounds like the opener go on until the reply's words are on their way
             while True:
@@ -649,29 +664,15 @@ class Conversation:
                     break
                 if isinstance(item, Exception):
                     print(f"  reply failed: {type(item).__name__}: {item}", flush=True)
-                    await self._send(type="error", message=f"{type(item).__name__}: {item}")
+                    self.on.tell(f"{type(item).__name__}: {item}")
                     break
                 text, pcm, model = item
-                if first:
-                    first = False
-                    await self._send(
-                        type="timing",
-                        wait=round(time.monotonic() - draft.last_voice, 2),
-                        asr=round(draft.asr_seconds, 2),
-                        model=model or "clip",
-                    )
+                first = False
                 await self._send_audio(text, pcm, model=model)
-                if text:
-                    print(f"  {time.monotonic() - draft.last_voice:5.2f} s  [{model or 'clip'}] {text}", flush=True)
                 if self.options.opener == "any" and model == "":
                     more, again = self.options.opener_more, len(pcm) / SAMPLE_RATE + self.options.opener_gap
                 else:
                     more = 0
-            # All of the reply has been sent, be it nothing: the page, which goes by this and not by its player
-            # having run dry (as it does between two phrases, or after a filler), is not left waiting.
-            await self._send(type="assistant_end")
-        except ConnectionResetError:
-            pass
         finally:
             draft.cancel()
 

@@ -7,7 +7,7 @@ import json
 import os
 import random
 import time
-from collections.abc import AsyncGenerator, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from typing import Any
 
 import aiohttp
@@ -17,7 +17,7 @@ from .. import llm, transcript, voice
 from ..live import VOICES as LIVE_VOICES
 from ..live import Live
 from ..recognizers import TranscribeSession
-from ..speaker import Brief, Speaker
+from ..speaker import Brief, Listener, Speaker
 from ..stretch import Stretch
 from ..talk import Talk
 from . import prompts, speech, wire
@@ -41,14 +41,22 @@ class Session:
     """A room's conversation with the model: what the pages send up, what the model tells of (it is the model's
     ``Listener``, speaker.py), and what is kept between."""
 
-    def __init__(self, room: Room, asked: dict, args, tts) -> None:
+    def __init__(self, room: Room, asked: dict, args, tts, make: Callable[[Listener], Speaker] | None = None) -> None:
+        """``tts``: another voice that reads what Nova Sonic writes. ``make``: the engine, where it is neither Nova
+        Sonic nor GPT-Live (the first pipeline, which the server puts together)."""
         self.room, self.asked, self.args, self.tts = room, asked, args, tts
-        self.name = "GPT-Live" if self.args.live else "Nova Sonic"  # the engine, as the pages and the log are told of it
+        # The engine, as the pages and the log are told of it.
+        self.name = "パイプライン" if make else "GPT-Live" if self.args.live else "Nova Sonic"
         voices = LIVE_VOICES if self.args.live else wire.VOICES
         # With another voice (VOICEVOX) the model's own is thrown away, and what it writes is read out instead.
         self.voice_id: str
         self.clips_of: object  # what the holding words are kept under: the voice, and with VOICEVOX the words too
-        if self.tts:
+        if make:
+            # The engine's own to settle: what the page asked for, or nothing (the engine has its own to fall back on).
+            self.voice_id, self.speaker = str(self.asked.get("voice", "")), 0
+            self.persona = (self.asked.get("persona") or "").strip()
+            self.clips_of = None
+        elif self.tts:
             self.voice_id, self.speaker = wire.VOICES[0][0], int(self.asked["voice"]) if str(self.asked.get("voice", "")).isdigit() else 3
             self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or llm.DEFAULT_PERSONA
             self.holds = speech.HOLDS_NODA if "のだ" in self.persona else speech.HOLDS
@@ -97,7 +105,8 @@ class Session:
         self.memory = self.talk.memory
 
         # The model has no dial for how fast it speaks, and does not speed up when asked: its voice is shortened here.
-        self.faster = Stretch(self.args.speed) if self.args.speed and self.args.speed > 1.01 and not self.tts else None
+        # (The pipeline's voice is made at the speed asked for.)
+        self.faster = Stretch(self.args.speed) if self.args.speed and self.args.speed > 1.01 and not self.tts and not make else None
         self.state: dict[str, Any] = {
             "heard": 0,
             "speaking": False,
@@ -112,7 +121,7 @@ class Session:
         self.unit: object = None  # the one being given now
         self.unit_ids = self.said_ids = 0
         self.wired: dict[object, int] = {}  # a unit -> the number the pages know it by
-        self.units: dict[int, dict] = {}  # that number -> {key, started, done}, until it has been played
+        self.units: dict[int, dict] = {}  # that number -> {key, started, over}, until it has been played
         self.lines_said: list[dict] = []  # what was about to be said, with the unit that carries it: {turn, text, unit}
         self.acked = False  # a page has said what it plays
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
@@ -121,7 +130,8 @@ class Session:
 
         self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation and outlives it (aside)
         self.working: set[asyncio.Future] = set()  # what is being done for the conversation, and ends with it (spawn)
-        self.engine: Speaker = Live(self, self.args) if self.args.live else Sonic(self, self.args)  # what talks
+        self.engine: Speaker = make(self) if make else Live(self, self.args) if self.args.live else Sonic(self, self.args)  # what talks
+        self.made = make is not None
         self.began = 0.0  # when the model was first listening
         self.marked: set[str] = set()  # the firsts already printed (mark)
 
@@ -152,7 +162,7 @@ class Session:
                     speech.synthesize(self.tts, self.speaker, self.holds, speech.HOLD[self.clips_of]) if self.tts else speech.record(self.args, self.voice_id)
                 )
             )
-        model = self.args.live_model if self.args.live else wire.MODEL
+        model = "" if self.made else self.args.live_model if self.args.live else wire.MODEL
         print(f"{self.name} session  {model}  {f'VOICEVOX {self.speaker}' if self.tts else self.voice_id}  room {self.room.key}", flush=True)
 
         await self.talk.start()
@@ -266,7 +276,14 @@ class Session:
     # ---- what the model asks of the conversation it talks in (speaker.Listener)
 
     def brief(self) -> Brief:
-        return Brief(self.persona, self.voice_id, many=self.room.many, meeting=self.names[0] if self.names else None, own_voice=not self.tts)
+        return Brief(
+            self.persona,
+            self.voice_id,
+            many=self.room.many,
+            meeting=self.names[0] if self.names else None,
+            own_voice=not self.tts,
+            backchannel=self.asked.get("backchannel") is not False,
+        )
 
     def told(self) -> tuple[list[dict], str]:
         return self.to_tell(), self.memory.text
@@ -379,7 +396,8 @@ class Session:
         and when they have played it (``played``)."""
         cut = self.state["cut"]
         async with self.playing_one:  # one piece at a time: the mark before it is its own, whatever else is played beside it
-            await self._play(pcm, unit, cut)
+            if cut == self.state["cut"]:  # (not cut in on while it waited its turn)
+                await self._play(pcm, unit, cut)
 
     async def _play(self, pcm: bytes, unit: object, cut: int) -> None:
         if unit != self.unit:
@@ -387,9 +405,12 @@ class Session:
             if unit is not None and unit not in self.wired:
                 self.unit_ids += 1
                 self.wired[unit] = self.unit_ids
-                self.units[self.unit_ids] = {"key": unit, "started": False, "done": False}
+                self.units[self.unit_ids] = {"key": unit, "started": False, "over": False}
                 for old in list(self.units)[:-OUTSTANDING]:  # never said to have been played: not waited for for ever
-                    self.wired.pop(self.units.pop(old)["key"], None)
+                    gone = self.units.pop(old)
+                    self.wired.pop(gone["key"], None)
+                    if not gone["over"]:
+                        self.engine.played(gone["key"], True)
             await self.room.send_json({"type": "voice.unit", "id": self.wired.get(unit, 0)})  # 0: of no unit
         self.state["until"] = max(time.monotonic() + 0.25, self.state["until"]) + len(pcm) / 48000
         for at in range(0, len(pcm), FRAME):  # a sentence in one frame is more than some carriers pass
@@ -406,25 +427,35 @@ class Session:
             self.unit = None
 
     def played(self, p: Participant, event: dict) -> None:
-        """A page reports that it has begun to play a unit, or has played all of it. With several pages, the first
-        report of each kind for a unit is the one that counts; later ones are ignored."""
+        """A page reports that it has begun to play a unit, or is done with it (``done``): it has played all of it, or,
+        where it never said it began, has dropped it unplayed. With several pages, the first report of each kind for
+        a unit is the one that counts; later ones are ignored."""
         number = event.get("id")
         unit = self.units.get(number) if isinstance(number, int) else None
         if unit is None or not isinstance(number, int):
             return
-        self.acked = True
-        done = event.get("done") is True
-        if not unit["started"]:
+        if not self.acked:
+            # The first report from any page. Of what was given before this unit nothing was reported (a script
+            # standing in for a page may say nothing), so nothing is known of it either way: it stays as said.
+            self.acked = True
+            self.lines_said = [line for line in self.lines_said if self.wired.get(line["unit"], number) >= number]
+        if event.get("done") is not True:
+            if unit["started"]:
+                return
             unit["started"] = True
             self.engine.played(unit["key"], False)
-        if done and not unit["done"]:
-            unit["done"] = True
+            if not unit["over"]:
+                return  # (else: a page had dropped it, and another plays it after all. Nothing more is waited for.)
+        elif not unit["over"]:
+            unit["over"] = True
             self.engine.played(unit["key"], True)
-            del self.units[number]
-            self.wired.pop(unit["key"], None)
-            self.lines_said = [line for line in self.lines_said if line["unit"] != unit["key"]]
-            if not self.units and not self.lines_said and self.lines.empty():  # nothing more is on its way: not a guess any more
-                self.state["until"] = min(self.state["until"], time.monotonic())
+        if not unit["started"]:
+            return  # dropped unplayed by that page: another may still say it began it
+        del self.units[number]
+        self.wired.pop(unit["key"], None)
+        self.lines_said = [line for line in self.lines_said if line["unit"] != unit["key"]]  # heard: no cut takes it back
+        if not self.units and not self.lines_said and self.lines.empty():  # nothing more is on its way: not a guess any more
+            self.state["until"] = min(self.state["until"], time.monotonic())
 
     async def hold_voice(self, on: bool) -> None:
         await self.room.send_json({"type": "pause" if on else "resume"})
@@ -432,13 +463,12 @@ class Session:
     def unsaid(self) -> None:
         """What was about to be said and no page began to play, when the voice is cut in on, is taken out of the record.
 
-        Only where the pages say what they play (a script standing in for a page may not), and only words whose
-        voice is known (``saying``'s ``unit``)."""
+        Only where the pages say what they play (a script standing in for a page may not; see ``played``), and only
+        words whose voice is known (``saying``'s ``unit``)."""
         started = {unit["key"] for unit in self.units.values() if unit["started"]}
-        for line in reversed(self.lines_said):  # (those played to the end are no longer among them)
+        for line in reversed(self.lines_said if self.acked else []):  # (those played to the end are no longer among them)
             turn, text = line["turn"], line["text"]
-            # (Only what was said since a page first reported: of what came before, nothing is known either way.)
-            if line["reported"] and line["unit"] not in started and turn["text"].endswith(text):
+            if line["unit"] not in started and turn["text"].endswith(text):
                 turn["text"] = turn["text"][: -len(text)]
                 print(f"  (not heard, having been cut in on: taken out of the record: {text.strip()})", flush=True)
         self.lines_said = []
@@ -769,7 +799,7 @@ class Session:
             self.said_ids += 1
             unit = ("read", self.said_ids)  # the other voice's reading of it
         if unit is not None:
-            self.lines_said.append({"turn": said, "text": text + " ", "unit": unit, "reported": self.acked})
+            self.lines_said.append({"turn": said, "text": text + " ", "unit": unit})
             del self.lines_said[:-OUTSTANDING]
         if asked:
             said.setdefault("asked", []).append(asked)

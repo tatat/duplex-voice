@@ -80,7 +80,7 @@ def test_an_engine_is_started_where_the_address_says(capsys):
 @pytest.mark.parametrize(
     ("argv", "there", "not_there"),
     [
-        ([], {"/ws"}, {"/ws/sonic", "/ws/live", "/api/live/delegate", "/invocations"}),
+        ([], {"/ws/sonic"}, {"/ws", "/ws/live", "/ws/live/creature", "/api/live/delegate", "/invocations"}),
         (["--live"], {"/ws/sonic", "/ws/live/creature", "/api/live/delegate", "/api/live/session"}, {"/ws", "/ws/live", "/invocations"}),
         (["--sonic"], {"/ws/sonic"}, {"/ws", "/ws/live", "/ws/live/creature", "/api/live/delegate", "/invocations", "/ping"}),
         (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, {"/ws/live", "/ws/live/creature", "/api/live/delegate"}),
