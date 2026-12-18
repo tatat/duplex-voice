@@ -81,9 +81,9 @@ def test_an_engine_is_started_where_the_address_says(capsys):
     ("argv", "there", "not_there"),
     [
         ([], {"/ws"}, {"/ws/sonic", "/ws/live", "/api/live/delegate", "/invocations"}),
-        (["--live"], {"/ws/live", "/api/live/delegate", "/api/live/session"}, {"/ws", "/ws/sonic", "/invocations"}),
-        (["--sonic"], {"/ws/sonic"}, {"/ws", "/ws/live", "/api/live/delegate", "/invocations", "/ping"}),
-        (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, {"/ws/live", "/api/live/delegate"}),
+        (["--live"], {"/ws/sonic", "/ws/live/creature", "/api/live/delegate", "/api/live/session"}, {"/ws", "/ws/live", "/invocations"}),
+        (["--sonic"], {"/ws/sonic"}, {"/ws", "/ws/live", "/ws/live/creature", "/api/live/delegate", "/invocations", "/ping"}),
+        (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, {"/ws/live", "/ws/live/creature", "/api/live/delegate"}),
     ],
 )
 def test_only_the_engine_chosen_has_its_doors(argv, there, not_there):

@@ -49,7 +49,7 @@ export interface Unit {
   aside?: boolean;
 }
 
-// --- A model that listens and speaks by itself (live.py, nova.py), over /ws/live, /ws/sonic or WebRTC's data channel.
+// --- A model that listens and speaks by itself (live.py, nova.py), over /ws/sonic or WebRTC's data channel.
 
 export interface Transcript {
   delta?: string;

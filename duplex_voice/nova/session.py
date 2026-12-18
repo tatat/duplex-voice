@@ -7,15 +7,17 @@ import json
 import os
 import random
 import time
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncGenerator, Coroutine
 from typing import Any
 
 import aiohttp
 import numpy as np
 
 from .. import llm, transcript, voice
+from ..live import VOICES as LIVE_VOICES
+from ..live import Live
 from ..recognizers import TranscribeSession
-from ..speaker import Brief
+from ..speaker import Brief, Speaker
 from ..stretch import Stretch
 from ..talk import Talk
 from . import prompts, speech, wire
@@ -40,6 +42,8 @@ class Session:
 
     def __init__(self, room: Room, asked: dict, args, tts) -> None:
         self.room, self.asked, self.args, self.tts = room, asked, args, tts
+        self.name = "GPT-Live" if self.args.live else "Nova Sonic"  # the engine, as the pages and the log are told of it
+        voices = LIVE_VOICES if self.args.live else wire.VOICES
         # With another voice (VOICEVOX) the model's own is thrown away, and what it writes is read out instead.
         self.voice_id: str
         self.clips_of: object  # what the holding words are kept under: the voice, and with VOICEVOX the words too
@@ -49,14 +53,16 @@ class Session:
             self.holds = speech.HOLDS_NODA if "のだ" in self.persona else speech.HOLDS
             self.clips_of = ("voicevox", self.speaker, self.holds)
         else:
-            self.voice_id, self.speaker = str(self.asked["voice"]) if self.asked.get("voice") in dict(wire.VOICES) else wire.VOICES[0][0], 0
+            self.voice_id, self.speaker = str(self.asked["voice"]) if self.asked.get("voice") in dict(voices) else voices[0][0], 0
             self.persona = (self.asked.get("persona") or "").strip() or self.args.persona or voice.PERSONA
             self.clips_of = self.voice_id
         # The names the model answers to in a meeting. Whether this is one is for whoever knows how many are in the
         # room: the page says so when the conversation starts, and may say otherwise at any time during it. (The
         # first time a second page comes in it is made one, where it was not: see ``admit``.)
         self.callable_by = (
-            [transcript.plain(name) for name in (self.args.sonic_gate or "").split(",") if transcript.plain(name)] if self.args.sonic_transcribe else []
+            [transcript.plain(name) for name in (self.args.sonic_gate or "").split(",") if transcript.plain(name)]
+            if self.args.sonic_transcribe and self.args.sonic
+            else []
         )
         gated = self.asked.get("gate") if isinstance(self.asked.get("gate"), bool) else self.args.sonic_gate_start == "on"
         self.names = list(self.callable_by) if gated else []  # empty: everything said is for the model
@@ -66,7 +72,9 @@ class Session:
         self.members = self.room.members
         self.people: dict[str, Participant] = {}  # everyone who has been in the room, by id: their turns are closed on their own clocks
         self.floor: dict = {"p": None, "was": None}  # whose microphone the model hears now, and last
-        self.asides = [Asides(kept=self.args.sonic_asides == "keep")]  # of whoever has the floor
+        # What is done with one's short sounds while the voice plays is Nova Sonic's to need: it stops at any sound.
+        self.asides_how = self.args.sonic_asides if self.args.sonic else "pass"
+        self.asides = [Asides(kept=self.asides_how == "keep")]  # of whoever has the floor
 
         # What the conversation is, whoever talks (talk.py): the transcript, for Opus and for the next stream, and
         # what is kept of its older turns in fewer words; the creature in the pages' room, the same on every page.
@@ -75,7 +83,7 @@ class Session:
         digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
         self.talk = Talk(
             self.room.send_json,
-            haiku=self.args.sonic_body in ("haiku", "both"),
+            haiku=not self.args.sonic or self.args.sonic_body in ("haiku", "both"),
             digest=(digest_over, keep),
             clock=lambda who: self.people[who].at() if who in self.people else 0.0,
             turns=transcript.seeded(),
@@ -98,11 +106,11 @@ class Session:
         self.lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
         self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0}
-        self.over = self.args.sonic_asides == "over"
+        self.over = self.asides_how == "over"
 
         self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation and outlives it (aside)
         self.working: set[asyncio.Future] = set()  # what is being done for the conversation, and ends with it (spawn)
-        self.sonic = Sonic(self, self.args)  # what talks
+        self.engine: Speaker = Live(self, self.args) if self.args.live else Sonic(self, self.args)  # what talks
         self.began = 0.0  # when the model was first listening
         self.marked: set[str] = set()  # the firsts already printed (mark)
 
@@ -110,22 +118,22 @@ class Session:
         """From the first stream opening to the last page going out."""
         opening = time.monotonic()
         try:
-            await self.sonic.open()
+            await self.engine.open()
         except Exception as error:  # noqa: BLE001 - not signed in, no access to the model, ...
-            print(f"sonic session failed: {error}", flush=True)
+            print(f"{self.name} session failed: {error}", flush=True)
             if ROOMS.get(self.room.key) is self.room:
                 del ROOMS[self.room.key]
             while not self.room.inbox.empty():  # whoever has come meanwhile is told, and let go
                 p, what = self.room.inbox.get_nowait()
                 if what == "join" and not p.ws.closed:
-                    await p.ws.send_json({"type": "error", "error": {"message": f"Nova Sonic を始められません: {error}"}})
+                    await p.ws.send_json({"type": "error", "error": {"message": f"{self.name} を始められません: {error}"}})
                     await p.ws.close()
             return
 
         self.began = time.monotonic()
 
         print(f"  (the first stream opened in {self.began - opening:.2f} s)", flush=True)
-        if self.clips_of not in speech.HOLD:
+        if self.args.sonic and self.clips_of not in speech.HOLD:
             speech.HOLD[self.clips_of] = []
             # Kept: a task nobody holds may be thrown away before it is done.
             speech.MAKING.append(
@@ -133,11 +141,12 @@ class Session:
                     speech.synthesize(self.tts, self.speaker, self.holds, speech.HOLD[self.clips_of]) if self.tts else speech.record(self.args, self.voice_id)
                 )
             )
-        print(f"sonic session  {wire.MODEL}  {f'VOICEVOX {self.speaker}' if self.tts else self.voice_id}  room {self.room.key}", flush=True)
+        model = self.args.live_model if self.args.live else wire.MODEL
+        print(f"{self.name} session  {model}  {f'VOICEVOX {self.speaker}' if self.tts else self.voice_id}  room {self.room.key}", flush=True)
 
         await self.talk.start()
 
-        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.sonic.failed(), self.tick())]
+        tasks: list[asyncio.Future] = [asyncio.ensure_future(work) for work in (self.up(), self.engine.failed(), self.tick())]
         if self.tts:
             tasks.append(asyncio.ensure_future(self.read()))
         if self.callable_by:
@@ -148,20 +157,20 @@ class Session:
             done, _ = await asyncio.wait(tasks[:2], return_when=asyncio.FIRST_COMPLETED)
             failure = tasks[0].exception() if tasks[0] in done else tasks[1].exception() or tasks[1].result()
             if failure:
-                print(f"sonic session ended: {why(failure)}", flush=True)
-                await self.room.send_json({"type": "error", "error": {"message": f"Nova Sonic との接続が切れました: {failure}"}})
+                print(f"{self.name} session ended: {why(failure)}", flush=True)
+                await self.room.send_json({"type": "error", "error": {"message": f"{self.name} との接続が切れました: {failure}"}})
         finally:
             if ROOMS.get(self.room.key) is self.room:
                 del ROOMS[self.room.key]  # whoever comes from now on begins another
             # The expert being asked, a gate being opened, a summary being written: none of it has anyone to be for now.
             # (The summaries are taken now: once whoever waits for one is cancelled, it is nobody's to find.)
             # And the model's streams are no longer kept going or renewed: one opened now would be nobody's.
-            tasks += self.sonic.tasks + list(self.working) + self.memory.pending()
+            tasks += self.engine.tasks + list(self.working) + self.memory.pending()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.talk.close()
-            await self.sonic.close()
+            await self.engine.close()
             while not self.room.inbox.empty():  # whoever came in the meantime is in the room too, to be told it is over
                 p, what = self.room.inbox.get_nowait()
                 if what == "join":
@@ -170,7 +179,7 @@ class Session:
                 if p.ears:
                     await p.ears.close()
             seconds = int(time.monotonic() - self.began)
-            print(f"sonic session closed: {seconds} s  room {self.room.key}", flush=True)
+            print(f"{self.name} session closed: {seconds} s  room {self.room.key}", flush=True)
             await self.room.send_json({"type": "session.closed", "usage": {"seconds": seconds}})
             for p in list(self.members):
                 p.leave()
@@ -224,8 +233,8 @@ class Session:
         self.room.floor = p.name if p else None
         if p:
             self.floor["was"], p.quiet = p, 0.0
-            self.sonic.facing(p)
-            self.asides[0] = Asides(kept=self.args.sonic_asides == "keep")
+            self.engine.facing(p)
+            self.asides[0] = Asides(kept=self.asides_how == "keep")
         if self.room.many:
             print(f"floor: {p.name if p else 'nobody'}", flush=True)
             self.post(self.roster())
@@ -236,6 +245,12 @@ class Session:
     def to_tell(self) -> list[dict]:
         """What a new stream is told word for word: the turns after the notes."""
         return self.history_of(self.turns[self.memory.upto :])
+
+    @property
+    def sonic(self) -> Sonic:
+        """The engine, where it is Nova Sonic: a meeting is that model's only."""
+        assert isinstance(self.engine, Sonic)
+        return self.engine
 
     # ---- what the model asks of the conversation it talks in (speaker.Listener)
 
@@ -284,6 +299,8 @@ class Session:
         first = len(self.members) > 1 and not self.room.many
         if first:
             self.room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
+            if self.args.live:  # which begins once: it is told now
+                self.spawn(self.engine.tell("部屋にもう 1 人入ってきた。ここからは何人かと話す。誰が話しているかは声からは伝えられない。"))
         # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
         cut = max(0, len(self.turns) - RECENT)
         past = [
@@ -305,7 +322,7 @@ class Session:
                 self.spawn(self.catch_up(p, cut))
             self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
         else:
-            self.tell("Nova Sonic につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
+            self.tell(f"{self.name} につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
         if first and self.callable_by and not self.names:
             # The first time there are several: they have each other to talk to, and the model would answer everything
             # they say. Once: whoever switches it back means it, and it is theirs from then on.
@@ -527,7 +544,7 @@ class Session:
             at = max(at + 0.02, time.monotonic() - 0.1)  # held up for longer than that, what was missed is not made up for
             await asyncio.sleep(max(0.0, at - time.monotonic()))
             if self.members and self.pacer() is None and not self.gate["opening"]:
-                await self.sonic.hear(None)
+                await self.engine.hear(None)
 
     def pass_on(self, p: Participant, data: bytes, loud: bool) -> None:
         """A frame of ``p``'s microphone, for the others in the room to hear, whoever the model is listening to.
@@ -589,32 +606,32 @@ class Session:
             p.tape.append((p.at(), data))
             if not self.gate["open"] or self.floor["p"] is not p:
                 if pacer and not self.gate["opening"] and not (self.gate["open"] and self.floor["p"]):
-                    await self.sonic.hear(None)  # nothing of the meeting
+                    await self.engine.hear(None)  # nothing of the meeting
                 return
         else:
             if self.floor["p"] is None and (len(self.members) == 1 or loud):
                 self.give(p)
                 for frame in list(p.lately):  # the beginning of what it said, just before it was loud enough
-                    await self.sonic.hear(frame)
+                    await self.engine.hear(frame)
             p.lately.append(data)
             if self.floor["p"] is not p:
                 if self.floor["p"] is None and pacer:
-                    await self.sonic.hear(None)
+                    await self.engine.hear(None)
                 return
             p.quiet = 0.0 if loud else p.quiet + len(data) / 48000
-            if len(self.members) > 1 and p.quiet > RELEASE and not self.sonic.hearing:
+            if len(self.members) > 1 and p.quiet > RELEASE and not self.engine.hearing:
                 self.give(None)  # after this frame
         playing = time.monotonic() < self.state["until"]
         frames = self.asides[0].feed(data, playing)
-        if self.args.sonic_asides != "keep":
+        if self.asides_how != "keep":
             frames = [data]  # the model hears everything; "over": the asides are only told from interruptions
         if self.asides[0].meant:
             # More than an aside: the voice stops now, before the model has even heard why.
             self.asides[0].meant = False
-            if playing and self.args.sonic_asides != "pass":
+            if playing and self.asides_how != "pass":
                 await self.hush()
         for frame in frames:
-            await self.sonic.hear(frame)
+            await self.engine.hear(frame)
             self.mark("the first frame to the model")
 
     async def regate(self, on: bool) -> None:
@@ -635,7 +652,7 @@ class Session:
         print(f"gate {'on: the model answers when named' if on else 'off: the model hears everything'}", flush=True)
         self.tell("会議モードにした（名前を呼ばれたときだけ答える）" if on else "1 対 1 に戻した（すべての発言に答える）")
         try:
-            await self.sonic.renew()  # the instructions and the tools of a meeting are the model's from its beginning
+            await self.engine.renew()  # the instructions and the tools of a meeting are the model's from its beginning
         except Exception as error:  # noqa: BLE001
             print(f"  (no new stream for it: {error})", flush=True)
 
@@ -674,7 +691,7 @@ class Session:
         self.gate["answered"] = True
         self.state["until"] = max(self.state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
         wait = self.now() - self.state["heard"]
-        print(f"  {wait / 1000:5.2f} s  [{'nova-sonic → opus' if asked else 'nova-sonic'}] {text}", flush=True)
+        print(f"  {wait / 1000:5.2f} s  [{self.name}{' → opus' if asked else ''}] {text}", flush=True)
         if asked:
             await self.room.send_json({"type": "opus"})
         # The wait is told as it was measured here. The page cannot work it out from the transcripts' times: the model's
@@ -723,7 +740,7 @@ class Session:
             reason = json.loads(content if isinstance(content, str) and content else "{}").get("reason", "")
         except ValueError:
             reason = ""
-        if self.talk.waiting or self.sonic.busy:
+        if self.talk.waiting or self.engine.busy:
             print(f"  (the model would step back, but an answer it asked for is still to be given: {reason})", flush=True)
         elif self.gate["open"] and not self.gate["answered"]:
             # Named, and it steps back without a word (going by how the talk before had ended): it is told to answer.
@@ -738,7 +755,7 @@ class Session:
             self.tell(f"Nova Sonic が下がった（聞くだけに戻った）: {reason}")
         return None
 
-    async def think(self, question: str) -> AsyncIterator[str]:
+    async def think(self, question: str) -> AsyncGenerator[str]:
         """The expert's answer to what the model asked, from the transcript as it stands (both hearings of what was said)."""
         async for part in self.talk.think(question, self.tell, await self.script()):
             yield part
@@ -806,7 +823,7 @@ class Session:
             await asyncio.sleep(0.2)
             if not self.names:
                 continue
-            busy = self.talk.waiting or self.sonic.busy or self.sonic.hearing
+            busy = self.talk.waiting or self.engine.busy or self.engine.hearing
             if self.gate["open"] and not busy and time.monotonic() - max(self.gate["touched"], self.state["until"]) > self.args.sonic_gate_linger:
                 self.gate["open"] = False
                 self.shut()

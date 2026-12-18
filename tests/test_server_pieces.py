@@ -105,68 +105,123 @@ def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_mod
 
 
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
-def test_a_session_passed_along_moves_the_creature_and_keeps_what_is_for_this_server(monkeypatch):
+def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_experts_answer_on(monkeypatch):
     from types import SimpleNamespace
 
-    from aiohttp.test_utils import TestClient, TestServer
+    from aiohttp.test_utils import TestServer
+
+    from duplex_voice.speaker import Brief, Speaker, Unsupported
+    from duplex_voice.talk import Talk
+
+    class Room:
+        """Stands in for the conversation the engine talks in."""
+
+        def __init__(self, brief: Brief) -> None:
+            async def send(state) -> None: ...
+
+            self.talk, self.given = Talk(send, haiku=False), brief
+            self.said: list[tuple] = []
+            self.works: list[asyncio.Future] = []
+
+        def brief(self) -> Brief:
+            return self.given
+
+        def told(self):
+            return [{"role": "assistant", "text": "やあ"}, {"role": "user", "text": "こんにちは"}, {"role": "assistant", "text": "どうも"}], "覚え書き"
+
+        def whose(self):
+            return None
+
+        def speech(self, began, who=None) -> None:
+            self.said.append(("over",))
+
+        async def heard(self, text, who=None) -> None:
+            self.said.append(("heard", text))
+
+        async def saying(self, text, asked=None) -> None:
+            self.said.append(("saying", text, asked))
+
+        async def voice(self, pcm) -> None:
+            self.said.append(("voice", pcm))
+
+        async def think(self, question):
+            self.said.append(("asked",))
+            yield "3776 m"
+            yield "日本一"
+
+        def tell(self, text, key="", done=False) -> None: ...
+
+        def spawn(self, work):
+            self.works.append(asyncio.ensure_future(work))
+            return self.works[-1]
 
     async def scenario():
-        reached: list[dict] = []  # what the model's side was sent, after the session was asked for
+        reached: list[dict] = []
 
         async def model(request: web.Request) -> web.WebSocketResponse:
             ws = web.WebSocketResponse()
             await ws.prepare(request)
-            await ws.receive_json()  # session.start
+            reached.append(await ws.receive_json())  # session.start
             await ws.send_json({"type": "session.started", "session": {"id": "s1"}})
-            await ws.send_json({"type": "session.input_transcript.delta", "delta": "富士山の高さは？"})
-            await ws.send_json({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}})
             async for message in ws:
                 reached.append(json.loads(message.data))
-                if reached[-1]["type"] == "session.commentary.append":
-                    await ws.send_json({"type": "session.output_transcript.delta", "delta": "3776メートルだよ"})
-                    await ws.send_json({"type": "session.closed"})
+                kind = reached[-1]["type"]
+                if kind == "session.input_audio.append":
+                    # Handed over before the words of the question are written, as it may be.
+                    await ws.send_json({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}})
+                    await asyncio.sleep(0.1)
+                    await ws.send_json({"type": "session.input_transcript.delta", "delta": "富士山の高さは？"})
+                elif kind == "session.commentary.append" and reached[-1]["content"] == "日本一":
+                    await ws.send_json({"type": "session.output_audio.delta", "delta": "AAA="})
+                    for delta in ("3776メー", "トルだよ。日", "本一"):
+                        await ws.send_json({"type": "session.output_transcript.delta", "delta": delta})
+                    await ws.send_json({"type": "session.closed", "reason": "expired"})
             return ws
-
-        async def nothing(turns):
-            return None
 
         async def key() -> str:
             return "key"
 
         there = web.Application()
         there.add_routes([web.get("/sessions", model)])
-        here = web.Application()
-        here["args"] = SimpleNamespace(live_model="gpt-live", pace="normal")
-        here.add_routes(live.routes())
-        monkeypatch.setattr(character, "direct", nothing)
+        args = SimpleNamespace(live_model="gpt-live", pace="normal")
         monkeypatch.setattr(live, "api_key", key)
-        async with TestServer(there) as upstream, TestClient(TestServer(here)) as client:
+        async with TestServer(there) as upstream:
             monkeypatch.setattr(live, "SESSIONS", str(upstream.make_url("/sessions")))
-            page = await client.ws_connect("/ws/live")
-            await page.send_json({"type": "start"})
-            told: list[dict] = []
-            while (event := await page.receive_json())["type"] != "session.closed":
-                told.append(event)
-                if event["type"] == "session.started":
-                    # Not taken at its word for what the model says: passed on, and the creature stays where it is.
-                    await page.send_json({"type": "session.output_transcript.delta", "delta": "お茶淹れてくるね。"})
-                if event["type"] == "character.state" and event["mode"] == "think":
-                    # The page's own word for the server, and then the answer for the model.
-                    await page.send_json({"type": live.OVER, "delegation_id": "d1"})
-                    await page.send_json({"type": "session.commentary.append", "delegation_id": "d1", "content": "3776 m"})
-            await page.close()
-        assert [event["type"] for event in reached] == ["session.output_transcript.delta", "session.commentary.append"]  # not what was for this server
-        kinds = [event["type"] for event in told]
-        assert kinds[:3] == ["session.started", "talk.started", "character.state"]  # this server's own, once the session is there
-        assert [e["type"] for e in told if e["type"] != "character.state"] == [  # the session's events, as they came
-            "session.started",
-            "talk.started",
-            "session.input_transcript.delta",
-            "session.delegation.created",
-            "session.output_transcript.delta",
+            for refused in (Brief("p", "harema", False, None, False), Brief("p", "harema", False, "ずんだもん", True)):
+                with pytest.raises(Unsupported):  # another voice reading for it, a meeting: said before anything is begun
+                    await live.Live(cast(Any, Room(refused)), args).open()
+            room = Room(Brief("p", "harema", True, None, True))
+            engine: Speaker = live.Live(cast(Any, room), args)
+            await engine.open()
+            await engine.tell("窓が割れた")
+            await engine.hear(None)  # quiet: nothing is sent
+            await engine.hear(bytes(960))
+            async with asyncio.timeout(5):
+                reason = await engine.failed()
+            await asyncio.gather(*room.works)
+            await engine.close()
+        start = reached[0]["session"]
+        assert start["input"] == [  # the user's first, as it takes it
+            {"role": "user", "content": [{"type": "input_text", "text": "こんにちは"}]},
+            {"role": "assistant", "content": [{"type": "output_text", "text": "どうも"}]},
         ]
-        states = [(e["to"], e["act"], e["mode"]) for e in told if e["type"] == "character.state"]
-        assert states == [(None, "read", "life"), ("desk", "research", "think")]
+        assert "覚え書き" in start["instructions"] and start["audio"]["output"]["voice"] == "harema"
+        sent = [(event["type"], event.get("delegation_id"), event.get("content")) for event in reached[1:] if event["type"] != "session.input_audio.append"]
+        assert sent == [
+            ("session.thinking.append", None, "窓が割れた"),  # known, and not said
+            ("session.commentary.append", "d1", "3776 m"),  # as each part came
+            ("session.commentary.append", "d1", "日本一"),
+        ]
+        asked = {"question": "", "answer": "3776 m日本一"}
+        assert room.said == [
+            ("heard", "富士山の高さは？"),
+            ("over",),
+            ("asked",),  # of the expert, once the question had been written
+            ("voice", b"\x00\x00"),
+            ("saying", "3776メートルだよ。", asked),  # a sentence at a time, and the first of them the expert's
+            ("saying", "日本一", None),  # what was left when the session closed
+        ]
+        assert "expired" in str(reason) and room.talk.waiting == 0
 
     asyncio.run(scenario())
 

@@ -208,9 +208,9 @@ async def _index(request: web.Request) -> web.FileResponse:
 
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
-    """What a page needs before it starts: the voices, the person, and with Nova Sonic who is in its room already
+    """What a page needs before it starts: the voices, the person, and with Nova Sonic or GPT-Live who is in its room already
     (``room``, or ``?room=``)."""
-    if request.app["args"].sonic:
+    if request.app["args"].sonic or request.app["args"].live:
         now = nova.room_now(nova.room_key(room if room is not None else request.query.get("room")))
     if request.app["args"].sonic and "tts" in request.app:
         speaker = request.app["args"].speaker
@@ -242,6 +242,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
                 "default": live.VOICES[0][0],
                 "engine": "gpt-live",
                 "persona": request.app["args"].persona or voice.PERSONA,
+                "room": now,
             }
         )
     return web.json_response(
@@ -573,7 +574,7 @@ def application(args: argparse.Namespace) -> web.Application:
         if args.runtime:
             app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations), web.get("/ws", _runtime_socket)])
     elif args.live:
-        app.add_routes(live.routes())
+        app.add_routes(live.routes() + nova.routes())  # over WebRTC, and through this server as a room's engine
     else:
         app.add_routes([web.get("/ws", _socket)])
     app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])

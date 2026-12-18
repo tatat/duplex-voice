@@ -11,7 +11,8 @@ another way inside itself and logs that it did; one that cannot do it in any way
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Coroutine
+import asyncio
+from collections.abc import AsyncGenerator, Coroutine
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -62,7 +63,7 @@ class Listener(Protocol):
     async def called(self, name: str | None, content: object) -> dict | None:
         """The engine called a tool. Returns its result, or None if the conversation has no such tool."""
 
-    def think(self, question: str) -> AsyncIterator[str]:
+    def think(self, question: str) -> AsyncGenerator[str]:
         """The expert's answer to ``question``, a part at a time."""
 
     async def hold(self) -> None:
@@ -104,6 +105,7 @@ class Speaker(Protocol):
     """An engine that talks: given the microphone, it reports to its ``Listener``."""
 
     hearing: bool  # someone is speaking, as the engine takes it
+    tasks: list[asyncio.Future]  # what it has running of its own: cancelled with the conversation's own work when that ends
 
     @property
     def busy(self) -> bool:

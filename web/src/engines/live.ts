@@ -1,8 +1,8 @@
-// A model that listens and speaks by itself: GPT-Live (OpenAI, over WebRTC or a WebSocket through this server) or
-// Amazon Nova Sonic (a WebSocket to this server, or straight to the Runtime). The server starts the session and,
-// when the voice model hands a question over, answers it with Claude Opus; with GPT-Live the page passes the
-// answer back to be said, with Nova Sonic the server does. The server moves the creature in the room too: over
-// WebRTC, where the conversation does not go through it, the page passes on to it what it needs to know.
+// A model that listens and speaks by itself: GPT-Live (OpenAI) or Amazon Nova Sonic. Through the server (a WebSocket
+// to it, or straight to the Runtime) either is the engine of a room: the server keeps the conversation, answers what
+// the voice model hands over with Claude Opus, and moves the creature. GPT-Live can also be reached by the page
+// itself over WebRTC: the server starts the session, the page asks it for Opus's answer and passes that back to be
+// said, and passes on to it what it needs to know to move the creature.
 
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
@@ -85,13 +85,14 @@ export class Live implements Engine {
 
   constructor(private c: Conversation, private setup: Setup) {}
 
+  // GPT-Live reached by the page itself (WebRTC). Through the server it is a room's engine, as Nova Sonic is.
   private get steady(): boolean {
-    return this.setup.engine === "gpt-live";
+    return this.setup.engine === "gpt-live" && !this.setup.inRoom;
   }
 
   // Who said it, under each answer.
   private get voice(): string {
-    return this.setup.inRoom ? "sonic" : this.setup.engine;
+    return this.setup.engine.startsWith("nova-sonic") ? "sonic" : this.setup.engine;
   }
 
   private log(line: string): void {
@@ -294,15 +295,16 @@ export class Live implements Engine {
   }
 
   start(): Promise<void> {
-    return this.steady && this.c.view.settings.transport === "webrtc" ? this.startPeer() : this.startSocket();
+    return this.steady ? this.startPeer() : this.startSocket();
   }
 
   // The session over a WebSocket through this server (or, for a room, straight to the Runtime): nothing is lost on
   // the way, so the browser never has to patch over a gap. The voice arrives as one unbroken stream (silence
   // included) and is played by the page's own player.
   private async startSocket(): Promise<void> {
-    const { c, steady } = this;
+    const { c } = this;
     const { settings } = c.view;
+    const continuous = this.setup.engine === "gpt-live"; // its voice comes as it is to be heard, silence and all
     const microphone = await openMicrophone(c.mic, c.micGone);
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
     mute(microphone, c.view.muted); // as chosen while it was being opened
@@ -321,11 +323,10 @@ export class Live implements Engine {
     // Sound goes packed (Opus) where the browser can: this page's microphone to the room, which unpacks it for the
     // model and passes it on as it is; and the others' voices to this page. (Found out before the socket is there:
     // once it is, nothing is waited for until it is listened to.)
-    const inRoom = !steady && this.setup.inRoom;
-    const voices = inRoom && settings.voices;
+    const voices = settings.voices;
     const codecs: { close(): void }[] = (session.codecs = []);
     let packer: Packer | null = null;
-    if (inRoom) {
+    {
       packer = await openPacker(
         (packet) => {
           if (started && socket.readyState === 1 && !c.view.muted && packer) socket.send(packet);
@@ -341,9 +342,9 @@ export class Live implements Engine {
     const unpacks = voices && (await canUnpack());
     if (gone()) return;
     const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
-    const socket = direct && !steady
+    const socket = direct
       ? await directSocket(direct, c.room)
-      : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${steady ? "live" : `sonic?room=${c.room}`}`);
+      : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sonic?room=${c.room}`);
     if (gone()) return socket.close(); // let go of while the socket's token was being got
     socket.binaryType = "arraybuffer";
     session.events = {
@@ -369,7 +370,7 @@ export class Live implements Engine {
     socket.onopen = () => socket.send(JSON.stringify({
       // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
-      room: steady ? undefined : c.room, name: settings.name.trim() || undefined,
+      room: c.room, name: settings.name.trim() || undefined,
       voices: voices ? (unpacks ? "opus" : true) : undefined,
       opus: packer !== null || undefined, // (as it is now: one that failed before this is said never packed)
     } satisfies LiveStart));
@@ -409,7 +410,7 @@ export class Live implements Engine {
         sound.play({ type: "push", id: id++, samples: new Float32Array(pushed) });
       }
       const waiting = pushed / 24000 - (sound.context.currentTime - since);
-      if (steady && waiting > BEHIND && peak < 0.003) return;
+      if (continuous && waiting > BEHIND && peak < 0.003) return;
       if (waiting > MOST) {
         running = false;
         sound.play({ type: "clear" });
@@ -425,9 +426,8 @@ export class Live implements Engine {
     };
     sound.onFrame(({ pcm, peak }) => {
       c.onLevel(peak);
-      // Muted, the room is sent nothing (it has been told, and waits for nothing); GPT-Live's server is sent the
-      // silence a muted microphone gives, which is what it keeps time by.
-      if (!started || socket.readyState !== 1 || (c.view.muted && !steady)) return;
+      // Muted, the room is sent nothing (it has been told, and waits for nothing).
+      if (!started || socket.readyState !== 1 || c.view.muted) return;
       if (packer) packer.pack(pcm);
       else socket.send(pcm);
     });

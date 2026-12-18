@@ -58,7 +58,7 @@ export interface Setup {
   /** The name the model answers to in a meeting, where there can be one. */
   gate: string | null;
   signed: string;
-  /** Nova Sonic: a room, which others may come into. */
+  /** Nova Sonic, and GPT-Live through the server: a room, which others may come into. */
   inRoom: boolean;
   /** A model that listens and speaks by itself (engines/live.ts), rather than this server's own pipeline. */
   duplex: boolean;
@@ -97,7 +97,7 @@ const LABELS: Record<string, string> = {
 };
 
 export class Conversation {
-  // Nova Sonic: the room, which others join by the same address (?room=...). A new one if the address names none.
+  // Nova Sonic, and GPT-Live through the server: the room, which others join by the same address (?room=...). A new one if the address names none.
   // Chosen as the page opens, so that asking for the voices can wake the room's container on the Runtime.
   readonly room = (new URLSearchParams(location.search).get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
     || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
@@ -162,7 +162,8 @@ export class Conversation {
 
   private async load(): Promise<void> {
     const { speakers, default: fallback, engine, persona, gate, room: present, signed } = await this.ask();
-    const inRoom = engine.startsWith("nova-sonic");
+    // GPT-Live through the server is a room's engine, as Nova Sonic is; over WebRTC the page reaches it by itself.
+    const inRoom = engine.startsWith("nova-sonic") || (engine === "gpt-live" && this.view.settings.transport !== "webrtc");
     // Which engine this page talks to, where it cannot be missed: several may be open side by side.
     const label = LABELS[engine] ?? engine;
     document.title = `${label} · Duplex Voice`;
@@ -216,12 +217,15 @@ export class Conversation {
     // Whether a room in conversation is a meeting is the room's, as long as one is outside it: changed from inside,
     // where everyone is told.
     if (this.view.held && !this.view.inCall) patch = { ...patch, gate: undefined };
+    const transport = patch.transport != null && patch.transport !== this.view.settings.transport;
     this.store.set({ settings: { ...this.view.settings, ...patch, gate: patch.gate ?? this.view.settings.gate } });
     if (patch.mic != null) localStorage.mic = patch.mic;
     if (patch.speaker != null) localStorage[this.key("speaker")] = patch.speaker;
     if (patch.persona != null) localStorage[this.key("persona")] = patch.persona;
     if (patch.backchannel != null) localStorage.backchannel = patch.backchannel ? "1" : "0";
     if (patch.transport != null) localStorage.transport = patch.transport;
+    // Whether the page is in a room goes with the transport (GPT-Live): it is set up again, as it is when it is opened.
+    if (transport && this.view.setup?.engine === "gpt-live") location.reload();
     if (patch.name != null) localStorage.name = patch.name.trim();
     if (patch.voices != null) localStorage.voices = patch.voices ? "1" : "0";
     if (patch.gate != null) {

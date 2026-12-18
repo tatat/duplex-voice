@@ -1,11 +1,10 @@
 """GPT-Live: OpenAI's full-duplex voice model talks, Claude Opus thinks behind it (expert.py).
 
-The page reaches GPT-Live through this server (a WebSocket, passed along) or by
-itself over WebRTC. This server starts the session (the OpenAI key stays here)
-and answers what the voice model delegates: the page sends the transcript so
-far, Opus writes the facts, and the page hands them to the voice model to say.
-It also moves the creature in the page's room (Creature), on what passes between
-the page and the model: over WebRTC, where that passes it by, the page tells it.
+Through this server it is the engine of a room's conversation (``Live``, a speaker.py ``Speaker``): the page talks
+to the room as it does with any engine. Over WebRTC the page reaches GPT-Live by itself: this server starts the
+session (the OpenAI key stays here) and answers what the voice model delegates (the page sends the transcript so
+far, Opus writes the facts, and the page hands them to the voice model to say), and moves the creature in the page's
+room (``Creature``) on what the page tells it of what passes between it and the model.
 
 The OpenAI key comes from ``OPENAI_API_KEY``, or from the macOS keychain item
 ``duplex-voice-openai``.
@@ -28,6 +27,7 @@ import aiohttp
 from aiohttp import web
 
 from . import character, expert, transcript
+from .speaker import Listener, Unsupported
 from .talk import Talk
 from .voice import PACES, PERSONA
 
@@ -42,6 +42,13 @@ _INSTRUCTIONS = """{persona}
 - {pace}
 - 知識、計算、調べもの、考える必要のある質問は、自分で答えずに裏の係に任せる。雑談や相づちは自分で返す。
 - 裏の係から届いた内容は、言い足さずに、自分の口調で短く伝える。"""
+
+OPENING = 20.0  # seconds a session is given to start
+APART = 0.5  # seconds after its last word from which words heard are another turn's, and not written late into its answer
+SETTLE = 0.3  # seconds without a word heard after which a question handed over is taken to be whole
+PAUSE = 1.5  # seconds without a word after which what the model has said so far is reported, sentence or not
+PART = 300  # characters added to what the model knows at a time: it takes 500 tokens
+TOLD_TURNS, TOLD_CHARS = 100, 4000  # of the conversation so far, what a session is told as it begins: it takes 128 messages, 8,192 tokens
 
 _key: str | None = None
 
@@ -78,7 +85,6 @@ def _config(model: str, asked: dict, pace: str = "normal") -> dict:
 
 
 OVER = "delegation.over"  # from the page, for this server only: a question handed over is no longer being answered
-FROM_PAGE = {"session.commentary.append", OVER}  # what a page sends that the creature is moved by
 ASKED = 16  # as many questions as are held to be open
 # Of what a page says was said, so much is taken at a time (characters), and so many turns kept: it is not taken at its word.
 KEPT, TURNS = 2000, 400
@@ -144,18 +150,15 @@ class Creature:
             if not self.asked:
                 await self.body.asking(False)
 
-    async def given(self, text: str, of: set[str] | None = None) -> dict | None:
-        """``event``, on a message as it came (of the kinds ``of`` only, where it is given: a page is not taken at
-        its word for what the model says); what does not read as one is nobody's, and what goes wrong with it is not
-        the conversation's to end on. The message as read, or None."""
+    async def given(self, text: str) -> dict | None:
+        """``event``, on a message as it came; what does not read as one is nobody's, and what goes wrong with it is
+        not the conversation's to end on. The message as read, or None."""
         try:
             event = json.loads(text)
         except ValueError:
             return None
         if not isinstance(event, dict):
             return None
-        if of is not None and event.get("type") not in of:
-            return event
         try:
             await self.event(event)
         except ConnectionError:
@@ -198,98 +201,223 @@ async def _creature(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-async def _relay(request: web.Request) -> web.WebSocketResponse:
-    """A session over WebSockets, passed along: lost packets are sent again, so nothing has to be patched over.
+class Live:
+    """GPT-Live as the engine of a conversation (speaker.py), over a WebSocket from this server.
 
-    Up: the page's microphone as binary PCM (16-bit, 24 kHz), and its commands as JSON.
-    Down: the voice as binary PCM, and every other event as the JSON it came as; and, this server's own, what it
-    calls its record of the conversation (``talk.started``) and where the creature is (``character.state``).
+    What it has as the interface asks: it is told something without answering aloud (``session.thinking.append``),
+    takes the expert's answer a part at a time (``session.commentary.append``), and is given the conversation so far
+    when it begins (``session.start``'s ``input``). What it has not, and what is done instead:
+
+    - It calls no tools of the conversation's: Haiku moves the creature on what it says.
+    - It says neither when someone begins or stops speaking nor when it is cut in on: an utterance is taken to be
+      over when its words are written, and what has been played to the pages is left to play.
+    - Its words come a few characters at a time: they are reported a sentence at a time.
+    - It hears the room's microphones as one, and is not told who speaks: that others have come in it is told
+      (``tell``) by the conversation.
+    - Its instructions are the session's from its beginning, and it speaks only in its own voice: a meeting, or
+      another voice reading for it, is refused (``Unsupported``).
     """
-    ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
-    await ws.prepare(request)
-    try:
-        asked = await ws.receive_json()
-    except (TypeError, ValueError):  # not text, or not JSON
-        asked = None
-    if not isinstance(asked, dict):
-        await ws.send_json({"type": "error", "error": {"message": "最初のメッセージが読めません。"}})
-        return ws
-    key = await api_key()
-    if not key:
-        await ws.send_json({"type": "error", "error": {"message": "OpenAI の API キーがサーバーに設定されていません。"}})
-        return ws
-    session = _config(request.app["args"].live_model, asked, request.app["args"].pace)
-    session["audio"]["format"] = {"type": "audio/pcm", "rate": 24000}
-    async with aiohttp.ClientSession() as http:
+
+    def __init__(self, on: Listener, args) -> None:
+        self.on, self.args = on, args
+        self.hearing = False
+        self.tasks: list[asyncio.Future] = []
+        self.http: aiohttp.ClientSession | None = None
+        self.upstream: aiohttp.ClientWebSocketResponse | None = None
+        self.ended: asyncio.Future[BaseException] = asyncio.get_running_loop().create_future()
+        self.allowance, self.at = 3.0, time.monotonic()  # of the microphone: see hear
+        self.words = ""  # what it is saying, until a sentence of it is whole
+        self.pause: asyncio.TimerHandle | None = None  # after which what it has said is reported, whole or not
+        self.given: dict | None = None  # an answer of the expert's passed to it, until it next speaks
+        self.pending = 0  # answers being passed to it
+        self.heard_at = 0.0  # when it last wrote something it heard
+        self.said_at = 0.0  # and something it says
+
+    @property
+    def busy(self) -> bool:
+        return self.pending > 0
+
+    async def open(self) -> None:
+        brief = self.on.brief()
+        if not brief.own_voice:
+            raise Unsupported("GPT-Live は自分の声でしか話せない（別の声に読ませられない）")
+        if brief.meeting:
+            raise Unsupported("GPT-Live は会議モードにできない")
+        key = await api_key()
+        if not key:
+            raise RuntimeError("OpenAI の API キーがサーバーに設定されていません")
+        history, summary = self.on.told()
+        session = _config(self.args.live_model, {"voice": brief.voice, "persona": brief.persona}, self.args.pace)
+        session["audio"]["format"] = {"type": "audio/pcm", "rate": 24000}
+        if summary:
+            session["instructions"] += f"\n\nこの会話の、前のほうの覚え書き:\n{summary}"
+        session["input"] = _input(history)
+        self.http = aiohttp.ClientSession()
         try:
-            upstream = await http.ws_connect(
-                SESSIONS.replace("https://", "wss://"),
-                headers={"Authorization": f"Bearer {key}"},
-                max_msg_size=0,
-                heartbeat=20,
+            self.upstream = await self.http.ws_connect(
+                SESSIONS.replace("https://", "wss://"), headers={"Authorization": f"Bearer {key}"}, max_msg_size=0, heartbeat=20
             )
+            await self.upstream.send_json({"type": "session.start", "session": session})
+            async with asyncio.timeout(OPENING):
+                async for message in self.upstream:
+                    event = json.loads(message.data) if message.type == aiohttp.WSMsgType.TEXT else {}
+                    if event.get("type") == "session.started":
+                        print(f"live session {event['session']['id']}  {session['model']}  {brief.voice}  told {len(session['input'])} turns", flush=True)
+                        break
+                    if event.get("type") == "error":
+                        raise RuntimeError(str((event.get("error") or {}).get("message")))
+                else:
+                    raise RuntimeError("the connection closed before the session started")
         except aiohttp.WSServerHandshakeError as error:
-            print(f"live session failed: {error.status} {error.message}", flush=True)
-            await ws.send_json({"type": "error", "error": {"message": f"GPT-Live を始められません（{error.status}）"}})
-            return ws
-        await upstream.send_json({"type": "session.start", "session": session})
-        # The page is written to by what comes down and by the creature, which moves by itself too: one at a time.
-        send_json, send_str, send_bytes = _in_turn(ws.send_json, ws.send_str, ws.send_bytes)
-        creature = Creature(send_json)
+            await self.close()
+            raise RuntimeError(f"GPT-Live を始められません（{error.status}）") from None
+        except BaseException:
+            await self.close()
+            raise
+        self.tasks = [asyncio.ensure_future(self._down())]
 
-        async def up() -> None:
-            # The microphone may not come faster than it is spoken (1.2 times, bursts of 5 s):
-            # after a stall its backlog would arrive at once, so what is over the allowance is dropped here.
-            allowance, at = 3.0, time.monotonic()
-            async for message in ws:
-                if message.type == aiohttp.WSMsgType.BINARY:
-                    now, seconds = time.monotonic(), len(message.data) / 48000
-                    allowance, at = min(3.0, allowance + (now - at) * 1.1), now
-                    if seconds > allowance:
-                        continue
-                    allowance -= seconds
-                    await upstream.send_str('{"type":"session.input_audio.append","audio":"' + base64.b64encode(message.data).decode() + '"}')
-                elif message.type == aiohttp.WSMsgType.TEXT:
-                    event = await creature.given(message.data, FROM_PAGE)
-                    if not (event and event.get("type") == OVER):
-                        await upstream.send_str(message.data)
+    def facing(self, who: Any) -> None:
+        """It hears one microphone after another as one: who is speaking it is told by nobody."""
 
-        async def down() -> None:
-            async for message in upstream:
+    async def hear(self, pcm: bytes | None) -> None:
+        if pcm is None or not self.upstream or self.ended.done():
+            return  # quiet need not be sent: the connection is kept by itself
+        # The microphone may not come faster than it is spoken (1.2 times, bursts of 5 s): after a stall its backlog
+        # would arrive at once, so what is over the allowance is dropped here.
+        now, seconds = time.monotonic(), len(pcm) / 48000
+        self.allowance, self.at = min(3.0, self.allowance + (now - self.at) * 1.1), now
+        if seconds > self.allowance:
+            return
+        self.allowance -= seconds
+        await self._send('{"type":"session.input_audio.append","audio":"' + base64.b64encode(pcm).decode() + '"}')
+
+    async def tell(self, text: str) -> None:
+        await self._append("session.thinking.append", None, text)
+
+    async def renew(self) -> None:
+        raise Unsupported("GPT-Live は会話の途中で指示を変えられない")
+
+    async def close(self) -> None:
+        if self.pause:
+            self.pause.cancel()
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        if self.upstream:
+            await self.upstream.close()
+        if self.http:
+            await self.http.close()
+
+    async def failed(self) -> BaseException:
+        return await asyncio.shield(self.ended)
+
+    def _over(self, reason: BaseException) -> None:
+        if not self.ended.done():
+            self.ended.set_result(reason)
+
+    async def _send(self, text: str) -> None:
+        assert self.upstream
+        try:
+            await self.upstream.send_str(text)
+        except ConnectionError as error:
+            self._over(error)
+
+    async def _append(self, kind: str, delegation: str | None, text: str) -> None:
+        """Something added to what the model knows, no more of it at a time than it takes (500 tokens)."""
+        for at in range(0, len(text), PART):
+            await self._send(
+                json.dumps({"type": kind, "event_id": uuid.uuid4().hex, "delegation_id": delegation, "content": text[at : at + PART]}, ensure_ascii=False)
+            )
+
+    async def _down(self) -> None:
+        """What the model sends: its voice, what it heard, what it says, what it hands over."""
+        assert self.upstream
+        try:
+            async for message in self.upstream:
                 if message.type != aiohttp.WSMsgType.TEXT:
                     continue
-                if '"session.output_audio.delta"' in message.data[:200] or message.data.startswith('{"delta"'):
-                    event = json.loads(message.data)
-                    if event.get("type") == "session.output_audio.delta":
-                        await send_bytes(base64.b64decode(event["delta"]))
-                        continue
-                elif '"session.started"' in message.data[:200]:
-                    voice = session["audio"]["output"]["voice"]
-                    print(f"live session {json.loads(message.data)['session']['id']}  {session['model']}  {voice}  websocket", flush=True)
-                    await send_str(message.data)
-                    await creature.start()  # after the page has been told the session is there
-                    continue
-                await send_str(message.data)
-                await creature.given(message.data)
+                event = json.loads(message.data)
+                kind, delta = event.get("type"), event.get("delta")
+                if kind == "session.output_audio.delta":
+                    await self.on.voice(base64.b64decode(delta))
+                elif kind == "session.input_transcript.delta" and isinstance(delta, str):
+                    # (What it is saying meanwhile is not cut at this: what it heard is written late, into its answer.)
+                    self.heard_at = time.monotonic()
+                    if self.heard_at - self.said_at > APART:
+                        await self._said()  # what it said before this, and has not ended with a mark: in its place
+                    await self.on.heard(delta, self.on.whose())
+                    self.on.speech(False)  # it does not say when an utterance is over: its answer is timed from its words
+                elif kind == "session.output_transcript.delta" and isinstance(delta, str):
+                    self.words += delta
+                    self.said_at = time.monotonic()
+                    if self.pause:
+                        self.pause.cancel()
+                    if _SENTENCE.search(delta):
+                        await self._said(max(match.end() for match in _SENTENCE.finditer(self.words)))
+                    if self.words:  # or when it has said no more for a while: not every sentence is ended with a mark
+                        self.pause = asyncio.get_running_loop().call_later(PAUSE, lambda: self.on.spawn(self._said()))
+                elif kind == "session.delegation.created":
+                    delegation = event.get("delegation")
+                    if isinstance(delegation, dict) and delegation.get("target") == "client" and isinstance(delegation.get("id"), str):
+                        self.on.spawn(self._delegated(delegation["id"]))
+                elif kind == "error":
+                    print(f"live session error: {json.dumps(event.get('error'), ensure_ascii=False)[:300]}", flush=True)
+                    self.on.tell(f"GPT-Live からエラーが届いた: {str((event.get('error') or {}).get('message'))[:200]}")
+                elif kind == "session.closed":
+                    await self._said()
+                    self._over(RuntimeError(f"GPT-Live がセッションを閉じた（{event.get('reason')}）"))
+            self._over(RuntimeError("GPT-Live との接続が閉じた"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - whatever it was, the engine cannot go on
+            self._over(error)
 
-        tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(down())]
+    async def _said(self, upto: int | None = None) -> None:
+        """What it has said since the last sentence, reported as one (``upto``: so much of it, the rest being the next's)."""
+        words, self.words = self.words[:upto].strip(), self.words[upto:] if upto else ""
+        if words:
+            asked, self.given = self.given, None
+            await self.on.saying(words, asked)
+
+    async def _delegated(self, delegation: str) -> None:
+        """A question handed over: the expert answers from the record, and each part is passed on as it comes."""
+        key, asked = f"ask-{delegation}", {"question": "", "answer": ""}
+        self.on.tell("Opus に質問している", key)
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            async with self.on.talk.asking():
+                # The last words of the question may be written after it is handed over: until none has come for a moment.
+                began = time.monotonic()
+                while time.monotonic() < min(began + 1.5, max(began, self.heard_at) + SETTLE):
+                    await asyncio.sleep(0.05)
+                async with contextlib.aclosing(self.on.think("")) as parts:
+                    async for part in parts:
+                        if not asked["answer"]:
+                            self.on.tell("Opus の答えが届いた。GPT-Live が伝える", key, done=True)
+                            self.pending += 1
+                            self.given = asked  # of what it says next, once: the rest of the answer is added to the same
+                        asked["answer"] += part
+                        await self._append("session.commentary.append", delegation, part)
         finally:
-            for task in tasks:
-                task.cancel()
-            ends = await asyncio.gather(*tasks, return_exceptions=True)
-            await creature.close()  # before the page is written to again: nothing of the creature's is on its way then
-            for ended in ends:
-                if isinstance(ended, Exception) and not isinstance(ended, ConnectionError):  # not just one side gone
-                    print(f"live session broke: {type(ended).__name__}: {ended}", flush=True)
-                    if not ws.closed:
-                        with contextlib.suppress(ConnectionError):
-                            await ws.send_json({"type": "error", "error": {"message": f"GPT-Live との中継が切れました（{type(ended).__name__}）"}})
-            await upstream.close()
-    if not ws.closed:
-        await ws.close()
-    return ws
+            if asked["answer"]:
+                self.pending -= 1
+            else:
+                self.on.tell("Opus の答えは届かなかった", key, done=True)
+
+
+def _input(history: list[dict]) -> list[dict]:
+    """The conversation so far as a session is told it when it begins: its last turns, within what it takes."""
+    told: list[dict] = []
+    room = TOLD_CHARS
+    for turn in reversed(history[-TOLD_TURNS:]):
+        text = turn["text"][:KEPT]
+        if len(text) > room:
+            break
+        room -= len(text)
+        kind = "input_text" if turn["role"] == "user" else "output_text"
+        told.insert(0, {"role": turn["role"], "content": [{"type": kind, "text": text}]})
+    while told and told[0]["role"] != "user":
+        del told[0]
+    return told
 
 
 async def _asked(request: web.Request) -> dict:
@@ -413,7 +541,6 @@ async def _log(request: web.Request) -> web.Response:
 def routes() -> list[web.RouteDef]:
     return [
         web.post("/api/live/session", _session),
-        web.get("/ws/live", _relay),
         web.get("/ws/live/creature", _creature),
         web.post("/api/live/delegate", _delegate),
         web.post("/api/live/log", _log),
