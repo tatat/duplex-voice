@@ -87,6 +87,11 @@ export type LiveEvent =
   /** The room is a meeting from here on, or no longer one: whoever switched it. */
   | { type: "room.gate"; on: boolean }
   | { type: "clear" }
+  // The voice in units: where one begins (0: what follows is of no unit) and where it has all been given. The page
+  // says when it begins to play a unit, and when it has played it: { type: "played", id, done }.
+  | { type: "voice.unit"; id: number; end?: boolean }
+  | { type: "pause" }
+  | { type: "resume" }
   | ({ type: "room.members"; many?: boolean } & Present)
   | { type: "room.history"; turns: { role: "user" | "assistant"; text: string; name?: string; id?: number }[]; earlier: boolean }
   | { type: "room.summary"; text: string }

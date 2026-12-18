@@ -116,6 +116,28 @@ async def main() -> None:
             log("-", f"voices: {len(found.get('speakers', []))}, in {time.monotonic() - asked:.2f} s")
 
         async def receive(page: Page) -> None:
+            # As a page's player would: the voice is played as it comes, one piece after another, and the room is
+            # told when the first of a unit begins to be played and when the last of it has been.
+            loop = asyncio.get_running_loop()
+            until, unit, opening = 0.0, 0, False
+            due: list[list] = []  # [when, unit, done, timer]: what is still to be said
+            paused: float | None = None  # since when the player is held
+            sent: set[asyncio.Future] = set()
+
+            def say(of: int, done: bool, at: float) -> None:
+                entry: list = [at, of, done, None]
+
+                def send() -> None:
+                    due.remove(entry)
+                    sending = asyncio.ensure_future(page.ws.send_json({"type": "played", "id": of, "done": done}))
+                    sent.add(sending)  # kept until it is done
+                    sending.add_done_callback(sent.discard)
+
+                if paused is None:
+                    entry[3] = loop.call_later(max(0.0, at - time.monotonic()), send)
+                entry.append(send)
+                due.append(entry)
+
             async for message in page.ws:
                 if message.type == aiohttp.WSMsgType.BINARY:
                     whose = message.data[0] if args.voices else 0  # then every frame says first whose it is: 0, the model's
@@ -131,9 +153,36 @@ async def main() -> None:
                         continue
                     page.voice_bytes += len(message.data) - (1 if args.voices else 0)
                     page.last_voice = time.monotonic()
+                    if unit and opening:
+                        say(unit, False, max(until, time.monotonic()))
+                        opening = False
+                    until = max(until, time.monotonic()) + (len(message.data) - (1 if args.voices else 0)) / 48000
                     continue
                 event = json.loads(message.data)
                 kind = event.get("type")
+                if kind == "voice.unit":
+                    if event.get("end"):
+                        say(event["id"], True, until)
+                        unit = 0 if unit == event["id"] else unit
+                    else:
+                        unit, opening = event["id"], event["id"] != 0
+                elif kind == "clear":
+                    until, unit, paused = 0.0, 0, None
+                    for entry in due:
+                        if entry[3]:
+                            entry[3].cancel()
+                    due.clear()
+                elif kind == "pause" and paused is None:
+                    paused = time.monotonic()
+                    for entry in due:
+                        if entry[3]:
+                            entry[3].cancel()
+                elif kind == "resume" and paused is not None:
+                    held, paused = time.monotonic() - paused, None
+                    until += held
+                    for entry in due:  # each as much later as the player was held
+                        entry[0] += held
+                        entry[3] = loop.call_later(max(0.0, entry[0] - time.monotonic()), entry[4])
                 if kind == "session.started":
                     page.started.set()
                     log(page.name, f"started in room {event.get('room')} as {event.get('name')}")

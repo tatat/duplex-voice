@@ -31,6 +31,7 @@ RECENT = 10  # turns a page coming into a room is shown word for word; what came
 
 FRAME = 24000  # bytes of the voice in one message to the page: half a second
 
+OUTSTANDING = 100  # units of the voice, and things said, kept waiting for a page to report having played them
 GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
 TRAIL = 0.6  # seconds of quiet after which one's microphone is no longer passed on to the others: its voice, and not its silence
@@ -103,7 +104,17 @@ class Session:
             "until": 0.0,
             "cut": 0,
         }
-        self.lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice
+        self.lines: asyncio.Queue = asyncio.Queue()  # what the model wrote, to be read out by the other voice: (cut, text, unit)
+        # The voice in units. An engine may name the unit each piece of voice belongs to (any value of its own). Each
+        # unit is given a number here, the pages are sent a mark where it begins and where it ends, and they report
+        # when they begin to play it and when they have played all of it (see play, played).
+        self.playing_one = asyncio.Lock()
+        self.unit: object = None  # the one being given now
+        self.unit_ids = self.said_ids = 0
+        self.wired: dict[object, int] = {}  # a unit -> the number the pages know it by
+        self.units: dict[int, dict] = {}  # that number -> {key, started, done}, until it has been played
+        self.lines_said: list[dict] = []  # what was about to be said, with the unit that carries it: {turn, text, unit}
+        self.acked = False  # a page has said what it plays
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
         self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0}
         self.over = self.asides_how == "over"
@@ -361,9 +372,25 @@ class Session:
     def now(self) -> int:
         return int((time.monotonic() - self.began) * 1000)
 
-    async def play(self, pcm: bytes) -> None:
-        """The voice, to every page; and until when they will be playing it, as far as can be told from here."""
+    async def play(self, pcm: bytes, unit: object = None) -> None:
+        """The voice, to every page; and until when they will be playing it, as far as can be told from here.
+
+        ``unit``: what it is a piece of. The pages are told where a unit begins, and say when they begin to play it
+        and when they have played it (``played``)."""
         cut = self.state["cut"]
+        async with self.playing_one:  # one piece at a time: the mark before it is its own, whatever else is played beside it
+            await self._play(pcm, unit, cut)
+
+    async def _play(self, pcm: bytes, unit: object, cut: int) -> None:
+        if unit != self.unit:
+            self.unit = unit
+            if unit is not None and unit not in self.wired:
+                self.unit_ids += 1
+                self.wired[unit] = self.unit_ids
+                self.units[self.unit_ids] = {"key": unit, "started": False, "done": False}
+                for old in list(self.units)[:-OUTSTANDING]:  # never said to have been played: not waited for for ever
+                    self.wired.pop(self.units.pop(old)["key"], None)
+            await self.room.send_json({"type": "voice.unit", "id": self.wired.get(unit, 0)})  # 0: of no unit
         self.state["until"] = max(time.monotonic() + 0.25, self.state["until"]) + len(pcm) / 48000
         for at in range(0, len(pcm), FRAME):  # a sentence in one frame is more than some carriers pass
             if cut != self.state["cut"]:
@@ -371,8 +398,55 @@ class Session:
             await self.room.send_bytes(pcm[at : at + FRAME])
             await asyncio.sleep(0)  # the pages' writers, and whoever cuts in, between two frames
 
+    async def unit_over(self, unit: object) -> None:
+        """All of ``unit`` has been given to the pages."""
+        if unit in self.wired:
+            await self.room.send_json({"type": "voice.unit", "id": self.wired[unit], "end": True})
+        if unit == self.unit:
+            self.unit = None
+
+    def played(self, p: Participant, event: dict) -> None:
+        """A page reports that it has begun to play a unit, or has played all of it. With several pages, the first
+        report of each kind for a unit is the one that counts; later ones are ignored."""
+        number = event.get("id")
+        unit = self.units.get(number) if isinstance(number, int) else None
+        if unit is None or not isinstance(number, int):
+            return
+        self.acked = True
+        done = event.get("done") is True
+        if not unit["started"]:
+            unit["started"] = True
+            self.engine.played(unit["key"], False)
+        if done and not unit["done"]:
+            unit["done"] = True
+            self.engine.played(unit["key"], True)
+            del self.units[number]
+            self.wired.pop(unit["key"], None)
+            self.lines_said = [line for line in self.lines_said if line["unit"] != unit["key"]]
+            if not self.units and not self.lines_said and self.lines.empty():  # nothing more is on its way: not a guess any more
+                self.state["until"] = min(self.state["until"], time.monotonic())
+
+    async def hold_voice(self, on: bool) -> None:
+        await self.room.send_json({"type": "pause" if on else "resume"})
+
+    def unsaid(self) -> None:
+        """What was about to be said and no page began to play, when the voice is cut in on, is taken out of the record.
+
+        Only where the pages say what they play (a script standing in for a page may not), and only words whose
+        voice is known (``saying``'s ``unit``)."""
+        started = {unit["key"] for unit in self.units.values() if unit["started"]}
+        for line in reversed(self.lines_said):  # (those played to the end are no longer among them)
+            turn, text = line["turn"], line["text"]
+            # (Only what was said since a page first reported: of what came before, nothing is known either way.)
+            if line["reported"] and line["unit"] not in started and turn["text"].endswith(text):
+                turn["text"] = turn["text"][: -len(text)]
+                print(f"  (not heard, having been cut in on: taken out of the record: {text.strip()})", flush=True)
+        self.lines_said = []
+        self.units, self.wired, self.unit = {}, {}, None
+
     async def hush(self) -> None:
         """Someone has cut in: what is waiting to be played, or to be read out, is dropped, on every page."""
+        self.unsaid()
         self.state["until"], self.state["cut"] = 0.0, self.state["cut"] + 1
         while not self.lines.empty():
             self.lines.get_nowait()
@@ -396,7 +470,7 @@ class Session:
     async def read(self) -> None:
         """The other voice reads what the model writes, a phrase or two at a time so that it starts soon."""
         while True:
-            cut, text = await self.lines.get()
+            cut, text, unit = await self.lines.get()
             for piece in speech.pieces(text):
                 if cut != self.state["cut"]:
                     break
@@ -409,12 +483,14 @@ class Session:
                         if not began:
                             began = True
                             print(f"  {(self.now() - self.state['heard']) / 1000:5.2f} s  [voicevox] {piece}", flush=True)
-                        await self.play(speech.pcm16(samples))
+                        await self.play(speech.pcm16(samples), unit)
                 except Exception as error:  # noqa: BLE001
                     print(f"  (not read{' to the end' if began else ''}: {piece}: {error})", flush=True)
                     continue
                 if cut != self.state["cut"]:
                     break
+            else:
+                await self.unit_over(unit)
 
     def note(self, role: str, text: str, who: Participant | None = None) -> dict:
         """A turn of the transcript, begun or gone on with. A user's is someone's: ``who``, or whoever the model is hearing (or heard last)."""
@@ -500,6 +576,8 @@ class Session:
                     p.leave()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":
                     self.spawn(self.regate(bool(event.get("on"))))
+                if event.get("type") == "played":
+                    self.played(p, event)
                 if event.get("type") == "session.mute":
                     self.mute(p, event.get("on") is True)
                 if event.get("type") == "session.packs" and event.get("on") is False:
@@ -682,10 +760,17 @@ class Session:
             {"type": "session.input_transcript.delta", "delta": text, "end_ms": max(self.state["heard"], 1), "turn": turn["id"], **self.named(turn)}
         )
 
-    async def saying(self, text: str, asked: dict | None = None) -> None:
-        """What is about to be said (``asked``: what was asked of the expert for it, and answered)."""
+    async def saying(self, text: str, asked: dict | None = None, unit: object = None) -> None:
+        """What is about to be said (``asked``: what was asked of the expert for it, and answered; ``unit``: the
+        voice that carries it)."""
         cut = self.state["cut"]  # as of now: cut in on while the pages are being told, it is not to be read out after all
         said = self.talk.saying(text, end=" ")
+        if self.tts and unit is None:
+            self.said_ids += 1
+            unit = ("read", self.said_ids)  # the other voice's reading of it
+        if unit is not None:
+            self.lines_said.append({"turn": said, "text": text + " ", "unit": unit, "reported": self.acked})
+            del self.lines_said[:-OUTSTANDING]
         if asked:
             said.setdefault("asked", []).append(asked)
         self.gate["answered"] = True
@@ -701,9 +786,9 @@ class Session:
         if self.tts:
             self.state["speaking"] = True
             if cut == self.state["cut"]:
-                self.lines.put_nowait((cut, text))
+                self.lines.put_nowait((cut, text, unit))
 
-    async def voice(self, pcm: bytes) -> None:
+    async def voice(self, pcm: bytes, unit: object = None) -> None:
         """A piece of the model's voice: played, unless another voice reads for it."""
         if self.tts:
             return
@@ -711,13 +796,17 @@ class Session:
         if self.faster:
             pcm = self.faster.feed(pcm)
         if pcm:
-            await self.play(pcm)
+            await self.play(pcm, unit)
 
-    async def voice_over(self) -> None:
+    async def voice_over(self, unit: object = None) -> None:
         """The last of something said: what is left of a voice that is being shortened."""
+        if self.tts:
+            return  # the other voice's reading of it is the unit, and ends when that does (read)
         rest = self.faster.flush() if self.faster else b""
         if rest:
-            await self.play(rest)
+            await self.play(rest, unit)
+        if unit is not None:
+            await self.unit_over(unit)
 
     async def interrupted(self, ended: bool = False) -> bool:
         """The model has stopped at a sound from the user (``ended``: what it was saying has been cut short on its

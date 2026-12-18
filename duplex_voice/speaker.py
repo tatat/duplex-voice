@@ -47,14 +47,21 @@ class Listener(Protocol):
     async def heard(self, text: str, who: Any = None) -> None:
         """Words the engine heard."""
 
-    async def saying(self, text: str, asked: dict | None = None) -> None:
-        """Words the engine is about to say (``asked``: the question the expert answered for them, and the answer)."""
+    async def saying(self, text: str, asked: dict | None = None, unit: object = None) -> None:
+        """Words the engine is about to say (``asked``: the question the expert answered for them, and the answer;
+        ``unit``: the piece of voice that carries them, where the engine knows which: words whose voice no page began
+        to play before it was cut in on are taken out of the record)."""
 
-    async def voice(self, pcm: bytes) -> None:
-        """A piece of the engine's voice (16-bit, 24 kHz)."""
+    async def voice(self, pcm: bytes, unit: object = None) -> None:
+        """A piece of the engine's voice (16-bit, 24 kHz). ``unit``: any value the engine chooses to name what this is
+        a piece of. For each unit the engine gets ``Speaker.played(unit, False)`` when a page begins to play it and
+        ``Speaker.played(unit, True)`` when a page has played all of it (after ``voice_over(unit)``), once each."""
 
-    async def voice_over(self) -> None:
-        """The voice of one thing said has all been given."""
+    async def voice_over(self, unit: object = None) -> None:
+        """The voice of one thing said (``unit``) has all been given."""
+
+    async def hold_voice(self, on: bool) -> None:
+        """The pages stop playing what they have of the voice, keeping it (``on``), or go on with it."""
 
     async def interrupted(self, ended: bool = False) -> bool:
         """The engine stopped at a sound from the user (``ended``: what it was saying was cut short on its side).
@@ -119,6 +126,9 @@ class Speaker(Protocol):
 
     async def hear(self, pcm: bytes | None) -> None:
         """A frame of the microphone (16-bit, 24 kHz). None: nobody is being heard, for a frame's length."""
+
+    def played(self, unit: object, done: bool) -> None:
+        """A page has begun to play ``unit`` of the voice (``Listener.voice``), or has played it to its end (``done``)."""
 
     async def tell(self, text: str) -> None:
         """Something for the engine to know, which it is not to answer aloud.

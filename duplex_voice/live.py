@@ -291,6 +291,9 @@ class Live:
         self.allowance -= seconds
         await self._send('{"type":"session.input_audio.append","audio":"' + base64.b64encode(pcm).decode() + '"}')
 
+    def played(self, unit: object, done: bool) -> None:
+        """Its voice comes as one stream, of which no piece is known to carry which words: none is given as a unit."""
+
     async def tell(self, text: str) -> None:
         await self._append("session.thinking.append", None, text)
 

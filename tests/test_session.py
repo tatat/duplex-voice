@@ -836,7 +836,7 @@ def test_a_voice_cut_short_while_asides_are_talked_over_is_still_played_to_its_e
         session, _ = await begun("--sonic-asides", "over")
         session.faster, played = cast(Any, Faster()), []
 
-        async def play(pcm: bytes) -> None:
+        async def play(pcm: bytes, unit: object = None) -> None:
             played.append(pcm)
 
         session.play = play  # type: ignore[method-assign]
@@ -877,5 +877,35 @@ def test_a_model_whose_stream_ends_is_given_another_once_and_then_cannot_go_on(o
         await session.sonic.close()
         await settled(session)
         assert [link.closed for link in opened] == [True, True] and all(task.done() for task in session.sonic.tasks)
+
+    asyncio.run(run())
+
+
+def test_the_pages_say_what_they_play_and_what_none_began_to_play_is_not_kept_as_said(opened):
+    async def run():
+        session, socket = await begun()
+        one = session.members[0]
+        reported: list[tuple] = []
+        session.engine.played = lambda unit, done: reported.append((unit, done))  # type: ignore[method-assign]
+        await session.saying("やあ", unit="a")
+        await session.voice(bytes(960), "a")
+        await session.voice_over("a")
+        await session.saying("お茶にする", unit="b")
+        await session.voice(bytes(960), "b")
+        await session.saying("そのあとでね", unit="c")  # its voice has not come yet
+        await asyncio.sleep(0.05)
+        marks = [(event["id"], event.get("end", False)) for event in socket.got if isinstance(event, dict) and event.get("type") == "voice.unit"]
+        assert marks == [(1, False), (1, True), (2, False)]  # where each begins, and the one that has all been given
+        session.played(one, {"type": "played", "id": 1, "done": False})
+        session.played(one, {"type": "played", "id": 1, "done": True})
+        session.played(one, {"type": "played", "id": 1, "done": True})  # said twice, by a second page: once
+        session.played(one, {"type": "played", "id": 9, "done": True})  # of nothing given
+        assert reported == [("a", False), ("a", True)] and session.playing()  # more is on its way
+        await session.saying("それからね", unit="d")
+        said = session.turns[-1]
+        assert said["text"] == "やあ お茶にする そのあとでね それからね "
+        await session.hush()  # cut in on before any page began to play the rest
+        # Of what was said before a page first reported, nothing is known either way: it stays.
+        assert said["text"] == "やあ お茶にする そのあとでね " and not session.units and not session.playing()
 
     asyncio.run(run())

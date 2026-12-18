@@ -50,6 +50,8 @@ class Sonic:
         self.notes: list[tuple[int, str]] = []  # what it is to be told (tell), numbered, until it next asks for something
         self.noted = 0  # how many it has been told in all
         self.giving = asyncio.Lock()
+        self.said = 0  # the things it has said
+        self.unit: object = None  # the voice of the one it is saying now
         self.own_voice = True  # its voice is played (False: another voice reads what it writes)
         self.recent: deque[bytes] = deque(maxlen=150)  # the microphone's last 3 s, as the model heard them
         self.facing_whom: Any = None
@@ -123,6 +125,9 @@ class Sonic:
         else:
             self.recent.append(pcm)
             await self.feed(wire.audio(pcm))
+
+    def played(self, unit: object, done: bool) -> None:
+        """Nothing of its is timed by what the pages have played."""
 
     async def tell(self, text: str) -> None:
         """Something for it to know. Written into the conversation, it would be answered aloud: it is told with the
@@ -371,7 +376,7 @@ class Sonic:
     async def voiced(self, link: wire.Link, body: dict) -> None:
         """A piece of the model's voice, unless it is not to be heard."""
         if not self.muted and self.own_voice:
-            await self.on.voice(base64.b64decode(body["content"]))
+            await self.on.voice(base64.b64decode(body["content"]), self.unit)
 
     async def speech_began(self, link: wire.Link, body: dict) -> None:
         """The model takes someone to have begun speaking."""
@@ -417,7 +422,9 @@ class Sonic:
             asked, self.opus = self.opus, False
             if asked:
                 self.watching["told"] = (asked["after"], (self.log.last_user() or {"id": 0})["id"])
-            await self.on.saying(text, {key: asked[key] for key in ("question", "answer")} if asked else None)
+            self.said += 1
+            self.unit = ("sonic", self.said)  # its voice comes after its words: what is given from here on is this one's
+            await self.on.saying(text, {key: asked[key] for key in ("question", "answer")} if asked else None, self.unit)
             self.watch_said()
 
     async def tool_used(self, link: wire.Link, body: dict) -> None:
@@ -435,7 +442,7 @@ class Sonic:
         if body.get("stopReason") == "INTERRUPTED" and await self.on.interrupted(ended=True):
             return  # what was left of it has been dropped
         if body.get("type") == "AUDIO":
-            await self.on.voice_over()
+            await self.on.voice_over(self.unit)
 
     async def pump(self, link: wire.Link) -> None:
         """Hear a stream out; if it ends while it is still the conversation's, say so."""
