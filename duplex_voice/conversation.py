@@ -215,6 +215,8 @@ class Conversation:
         brief = self.on.brief()
         if brief.meeting:
             raise Unsupported("この構成は会議モードにできない")
+        if brief.direct is not None:
+            raise Unsupported("この構成はページと直接には音声をやりとりできない")
         try:
             self.speaker = int(brief.voice) if brief.voice else self.options.speaker  # none asked for: the server's own
             self.clips = await self._clips(self.speaker)

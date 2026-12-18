@@ -1,10 +1,9 @@
 """GPT-Live: OpenAI's full-duplex voice model talks, Claude Opus thinks behind it (expert.py).
 
-Through this server it is the engine of a room's conversation (``Live``, a speaker.py ``Speaker``): the page talks
-to the room as it does with any engine. Over WebRTC the page reaches GPT-Live by itself: this server starts the
-session (the OpenAI key stays here) and answers what the voice model delegates (the page sends the transcript so
-far, Opus writes the facts, and the page hands them to the voice model to say), and moves the creature in the page's
-room (``Creature``) on what the page tells it of what passes between it and the model.
+It is the engine of a room's conversation (``Live``, a speaker.py ``Speaker``): the page talks to the room as it does
+with any engine. Its voice goes through this server (a WebSocket to the model), or, over WebRTC, straight between
+the page and the model: this server then begins the session with the page's offer and attaches to it with a second
+connection, on which it reads what is said and adds what the model is to know and to say, as it does on the first.
 
 The OpenAI key comes from ``OPENAI_API_KEY``, or from the macOS keychain item
 ``duplex-voice-openai``.
@@ -20,20 +19,16 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Coroutine
 from typing import Any
 
 import aiohttp
-from aiohttp import web
 
-from . import character, expert, transcript
+from . import character
 from .speaker import Listener, Unsupported
-from .talk import Talk
-from .voice import PACES, PERSONA
+from .voice import PACES
 
 SESSIONS = "https://api.openai.com/v1/live/sessions"
 KEYCHAIN = "duplex-voice-openai"
-GONE = 0.5  # how often a page being answered is looked for, in seconds
 VOICES = [("harema", "harema（女性）"), ("shida", "shida（男性）"), ("marin", "marin（既定・英語圏）")]
 _INSTRUCTIONS = """{persona}
 
@@ -72,137 +67,23 @@ async def api_key() -> str:
     return _key
 
 
-def _config(model: str, asked: dict, pace: str = "normal") -> dict:
-    """The session a page asked for: who the voice is, and which voice."""
-    voice = next((known for known, _ in VOICES if known == asked.get("voice")), VOICES[0][0])
-    persona = asked.get("persona")
+def _config(model: str, voice: str, persona: str, pace: str) -> dict:
+    """A session: who the voice is, and which voice."""
     return {
         "model": model,
-        "instructions": _INSTRUCTIONS.format(persona=(persona.strip() if isinstance(persona, str) else "") or PERSONA, pace=PACES[pace]) + character.BODY,
+        "instructions": _INSTRUCTIONS.format(persona=persona, pace=PACES[pace]) + character.BODY,
         "audio": {"output": {"voice": voice}},
         "delegation": {"type": "client"},
     }
 
 
-OVER = "delegation.over"  # from the page, for this server only: a question handed over is no longer being answered
-ASKED = 16  # as many questions as are held to be open
-# Of what a page says was said, so much is taken at a time (characters), and so many turns kept: it is not taken at its word.
-KEPT, TURNS = 2000, 400
+KEPT = 2000  # characters of a turn that the model is told when it begins
 _SENTENCE = re.compile(r"[。！？!?]")
-# What is kept here of the conversations going on, by a name each page is told: what a page hands over to Opus is
-# answered from it, where it is (it has what happened in the room too, which the page's own transcript has not).
-TALKS: dict[str, Talk] = {}
-
-
-class Creature:
-    """What this server keeps of one conversation with GPT-Live (talk.py): what was said, and the creature in its
-    page's room, which is decided here and told to the page.
-
-    ``event`` is given what passes between the page and the model, either way: what is heard and said is kept, and
-    moves the creature nowhere (it talks from wherever it is); a question handed over sends it to the desk (it is no
-    longer waited for once the answer begins to be passed on); and Haiku reads each sentence said for something to
-    go and do.
-    """
-
-    def __init__(self, send) -> None:
-        self.send = send
-        self.talk = Talk(send)
-        self.body, self.director = self.talk.body, self.talk.director
-        self.asked: set[str] = set()  # the questions handed over and not yet answered
-        self.id = uuid.uuid4().hex
-
-    async def start(self) -> None:
-        TALKS[self.id] = self.talk
-        await self.send({"type": "talk.started", "id": self.id})
-        await self.send(self.body.state())
-        await self.talk.start()
-
-    async def close(self) -> None:
-        TALKS.pop(self.id, None)
-        await self.talk.close()
-
-    def _kept(self, turn: dict) -> None:
-        """No more is kept of a turn gone on with, or of the conversation, than so much: its last."""
-        for of in ("text", "sonic"):
-            if of in turn:
-                turn[of] = turn[of][-KEPT:]
-        del self.talk.turns[:-TURNS]
-
-    async def event(self, event: dict) -> None:
-        kind, delta = event.get("type"), event.get("delta")
-        if kind == "session.input_transcript.delta" and isinstance(delta, str):
-            self._kept(self.talk.heard(delta[:KEPT]))
-        elif kind == "session.output_transcript.delta" and isinstance(delta, str):
-            self._kept(self.talk.note("assistant", delta[:KEPT]))
-            self.body.said(delta)
-            # Its words come a few characters at a time: Haiku is asked as a sentence ends.
-            if _SENTENCE.search(delta):
-                self.talk.direct()
-        elif kind == "session.delegation.created":
-            delegation = event.get("delegation")
-            if isinstance(delegation, dict) and delegation.get("target") == "client" and isinstance(delegation.get("id"), str):
-                if len(self.asked) >= ASKED:  # more than a conversation has: the oldest are taken to be over
-                    self.asked.clear()
-                self.asked.add(delegation["id"])
-                await self.body.asking(True)
-        elif kind in ("session.commentary.append", OVER):
-            self.asked.discard(str(event.get("delegation_id")))
-            if not self.asked:
-                await self.body.asking(False)
-
-    async def given(self, text: str) -> dict | None:
-        """``event``, on a message as it came; what does not read as one is nobody's, and what goes wrong with it is
-        not the conversation's to end on. The message as read, or None."""
-        try:
-            event = json.loads(text)
-        except ValueError:
-            return None
-        if not isinstance(event, dict):
-            return None
-        try:
-            await self.event(event)
-        except ConnectionError:
-            raise  # the page has gone
-        except Exception as error:  # noqa: BLE001 - the conversation goes on without it
-            print(f"  (the creature was not moved: {type(error).__name__}: {error})", flush=True)
-        return event
-
-
-def _in_turn(*sends):
-    """Each of ``sends``, and only one of them at a time: a page is written to by what comes down for it, by the
-    creature's own life and by what moves the creature, each a task of its own."""
-    writing = asyncio.Lock()
-
-    def one(send):
-        async def sent(data) -> None:
-            async with writing:
-                await send(data)
-
-        return sent
-
-    return [one(send) for send in sends]
-
-
-async def _creature(request: web.Request) -> web.WebSocketResponse:
-    """The creature of a conversation that goes over WebRTC, which this server does not see: the page passes on here
-    what it is sent and what it sends (the events ``Creature`` reads), and is told where the creature is."""
-    ws = web.WebSocketResponse()
-    await ws.prepare(request)
-    creature = Creature(*_in_turn(ws.send_json))
-    try:
-        await creature.start()
-        async for message in ws:
-            if message.type == aiohttp.WSMsgType.TEXT:
-                await creature.given(message.data)
-    except ConnectionError:
-        pass
-    finally:
-        await creature.close()
-    return ws
 
 
 class Live:
-    """GPT-Live as the engine of a conversation (speaker.py), over a WebSocket from this server.
+    """GPT-Live as the engine of a conversation (speaker.py): over a WebSocket from this server, or attached to a
+    session whose voice the page exchanges with the model by itself (``Brief.direct``).
 
     What it has as the interface asks: it is told something without answering aloud (``session.thinking.append``),
     takes the expert's answer a part at a time (``session.commentary.append``), and is given the conversation so far
@@ -221,6 +102,7 @@ class Live:
     def __init__(self, on: Listener, args) -> None:
         self.on, self.args = on, args
         self.hearing = False
+        self.direct = False  # the page exchanges its voice with the model by itself
         self.tasks: list[asyncio.Future] = []
         self.http: aiohttp.ClientSession | None = None
         self.upstream: aiohttp.ClientWebSocketResponse | None = None
@@ -243,26 +125,36 @@ class Live:
             raise Unsupported("GPT-Live は自分の声でしか話せない（別の声に読ませられない）")
         if brief.meeting:
             raise Unsupported("GPT-Live は会議モードにできない")
+        self.direct = brief.direct is not None
         key = await api_key()
         if not key:
             raise RuntimeError("OpenAI の API キーがサーバーに設定されていません")
         history, summary = self.on.told()
-        session = _config(self.args.live_model, {"voice": brief.voice, "persona": brief.persona}, self.args.pace)
-        session["audio"]["format"] = {"type": "audio/pcm", "rate": 24000}
+        session = _config(self.args.live_model, brief.voice, brief.persona, self.args.pace)
         if summary:
             session["instructions"] += f"\n\nこの会話の、前のほうの覚え書き:\n{summary}"
         session["input"] = _input(history)
         self.http = aiohttp.ClientSession()
+        auth, sockets = {"Authorization": f"Bearer {key}"}, SESSIONS.replace("https://", "wss://")
         try:
-            self.upstream = await self.http.ws_connect(
-                SESSIONS.replace("https://", "wss://"), headers={"Authorization": f"Bearer {key}"}, max_msg_size=0, heartbeat=20
-            )
-            await self.upstream.send_json({"type": "session.start", "session": session})
+            if brief.direct is None:
+                session["audio"]["format"] = {"type": "audio/pcm", "rate": 24000}
+                self.upstream = await self.http.ws_connect(sockets, headers=auth, max_msg_size=0, heartbeat=20)
+                await self.upstream.send_json({"type": "session.start", "session": session})
+            else:
+                # The page's offer begins the session; this server attaches to it, and is told it has started as
+                # on a connection of its own.
+                begun = await self._begin(session, brief.direct, auth)
+                self.on.direct(begun["transport"]["sdp"])
+                self.upstream = await self.http.ws_connect(f"{sockets}/{begun['session']['id']}/attach", headers=auth, max_msg_size=0, heartbeat=20)
             async with asyncio.timeout(OPENING):
                 async for message in self.upstream:
                     event = json.loads(message.data) if message.type == aiohttp.WSMsgType.TEXT else {}
                     if event.get("type") == "session.started":
-                        print(f"live session {event['session']['id']}  {session['model']}  {brief.voice}  told {len(session['input'])} turns", flush=True)
+                        how = "webrtc, attached" if self.direct else "websocket"
+                        print(
+                            f"live session {event['session']['id']}  {session['model']}  {brief.voice}  {how}  told {len(session['input'])} turns", flush=True
+                        )
                         break
                     if event.get("type") == "error":
                         raise RuntimeError(str((event.get("error") or {}).get("message")))
@@ -276,12 +168,27 @@ class Live:
             raise
         self.tasks = [asyncio.ensure_future(self._down())]
 
+    async def _begin(self, session: dict, offer: str, auth: dict) -> dict:
+        """A session whose voice goes between the page and the model (WebRTC): what the model answers the page's offer with."""
+        assert self.http
+        async with self.http.post(
+            SESSIONS, json={"session": session, "transport": {"type": "webrtc", "sdp": offer}}, headers=auth, timeout=aiohttp.ClientTimeout(total=30)
+        ) as response:
+            try:
+                result = await response.json(content_type=None)
+            except ValueError:  # a gateway's page, not the API's answer
+                result = None
+            if response.status >= 300 or not isinstance(result, dict):
+                failure = result.get("error") if isinstance(result, dict) else None
+                raise RuntimeError(f"GPT-Live を始められません（{response.status}）: {failure.get('message') if isinstance(failure, dict) else None}")
+            return result
+
     def facing(self, who: Any) -> None:
         """It hears one microphone after another as one: who is speaking it is told by nobody."""
 
     async def hear(self, pcm: bytes | None) -> None:
-        if pcm is None or not self.upstream or self.ended.done():
-            return  # quiet need not be sent: the connection is kept by itself
+        if pcm is None or self.direct or not self.upstream or self.ended.done():
+            return  # quiet need not be sent: the connection is kept by itself (and the page's voice may go by itself)
         # The microphone may not come faster than it is spoken (1.2 times, bursts of 5 s): after a stall its backlog
         # would arrive at once, so what is over the allowance is dropped here.
         now, seconds = time.monotonic(), len(pcm) / 48000
@@ -342,7 +249,8 @@ class Live:
                 event = json.loads(message.data)
                 kind, delta = event.get("type"), event.get("delta")
                 if kind == "session.output_audio.delta":
-                    await self.on.voice(base64.b64decode(delta))
+                    if not self.direct:  # (attached, its voice is shown here too: the page has it from the model)
+                        await self.on.voice(base64.b64decode(delta))
                 elif kind == "session.input_transcript.delta" and isinstance(delta, str):
                     # (What it is saying meanwhile is not cut at this: what it heard is written late, into its answer.)
                     self.heard_at = time.monotonic()
@@ -421,130 +329,3 @@ def _input(history: list[dict]) -> list[dict]:
     while told and told[0]["role"] != "user":
         del told[0]
     return told
-
-
-async def _asked(request: web.Request) -> dict:
-    """What a page sent, which is to be a JSON object: refused before anything is done on it."""
-    try:
-        asked = await request.json()
-    except ValueError:
-        asked = None
-    if not isinstance(asked, dict):
-        raise web.HTTPBadRequest(text="a JSON object is asked for")
-    return asked
-
-
-def _turns(asked: dict) -> list[dict]:
-    """The conversation a page sent along: only what reads as turns of it."""
-    turns = asked.get("turns")
-    return [
-        {"role": turn["role"], "text": turn["text"]}
-        for turn in (turns if isinstance(turns, list) else [])
-        if isinstance(turn, dict) and turn.get("role") in ("user", "assistant") and isinstance(turn.get("text"), str)
-    ]
-
-
-def _reached(kept: Talk, turns: list[dict]) -> bool:
-    """Whether what is kept here of a conversation has the last thing the page has of the user's saying."""
-    # All the user is known to have said, either side, ends alike: the last turn alone would not tell a thing said
-    # twice from the same thing said once.
-    theirs, mine = (transcript.plain("".join(turn["text"] for turn in said if turn["role"] == "user")) for said in (turns, kept.turns))
-    most = min(len(theirs), len(mine), 200)
-    # (And no less of it is here than there, unless so much is alike that the rest has only been let go of here.)
-    return not theirs or (most > 0 and theirs[-most:] == mine[-most:] and (len(mine) >= len(theirs) or most == 200))
-
-
-async def _while_there[T](request: web.Request, work: Coroutine[Any, Any, T]) -> T:
-    """``work``, for as long as the page that asked is there to be answered; ``ConnectionResetError`` once it is not.
-
-    A handler goes on after its page has gone (aiohttp leaves it to), and a model being asked on its behalf would be
-    asked to the end, and paid for, with nobody to hear the answer: a call that is ended takes its questions with it.
-    """
-    task = asyncio.ensure_future(work)
-    try:
-        while not task.done():
-            if request.transport is None:
-                raise ConnectionResetError("the page has gone")
-            await asyncio.wait([task], timeout=GONE)
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-
-async def _session(request: web.Request) -> web.Response:
-    """Start a GPT-Live session from the page's SDP offer; answer with OpenAI's."""
-    body = await _asked(request)
-    if not isinstance(body.get("sdp"), str):
-        return web.json_response({"error": "SDP がありません。"}, status=400)
-    key = await api_key()
-    if not key:
-        return web.json_response({"error": "OpenAI の API キーがサーバーに設定されていません。"}, status=503)
-    args = request.app["args"]
-    session = _config(args.live_model, body, args.pace)
-    async with (
-        aiohttp.ClientSession() as http,
-        http.post(
-            SESSIONS,
-            json={"session": session, "transport": {"type": "webrtc", "sdp": body["sdp"]}},
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as response,
-    ):
-        try:
-            result = await response.json(content_type=None)
-        except ValueError:  # a gateway's page, not the API's answer
-            result = None
-        if response.status >= 300 or not isinstance(result, dict):
-            failure = result.get("error") if isinstance(result, dict) else None
-            message = failure.get("message") if isinstance(failure, dict) else None
-            print(f"live session failed: {response.status} {message}", flush=True)
-            return web.json_response({"error": f"GPT-Live を始められません（{response.status}）: {message}"}, status=502)
-    print(f"live session {(result.get('session') or {}).get('id')}  {args.live_model}  {session['audio']['output']['voice']}  webrtc", flush=True)
-    return web.json_response(result)
-
-
-async def _delegate(request: web.Request) -> web.StreamResponse:
-    """What GPT-Live handed over, answered by Opus: one JSON line per part."""
-    asked = await _asked(request)
-    turns, kept = _turns(asked), TALKS.get(str(asked.get("talk")))
-    if kept and not _reached(kept, turns):
-        # Over WebRTC the page tells this server what is said on one connection and asks this on another: the
-        # question may be here before the words it is about.
-        print("  (what is kept here of the conversation has not the last words yet: answered from the page's own)", flush=True)
-        kept = None
-    response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"})
-    await response.prepare(request)
-
-    async def answer() -> None:
-        notes: list[str] = []
-        # Closed here, whatever ends the answering: left to the collector, its request to the model would stay open.
-        # From what is kept here of the conversation, where the page says which; else from what it sent along.
-        async with contextlib.aclosing(kept.think(tell=notes.append) if kept else expert.think(turns, tell=notes.append)) as parts:
-            async for text in parts:
-                while notes:  # what was done before this part was written
-                    await response.write((json.dumps({"activity": notes.pop(0)}, ensure_ascii=False) + "\n").encode())
-                await response.write((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
-        await response.write_eof()
-
-    try:
-        await _while_there(request, answer())
-    except ConnectionError:
-        print("  (the page left before the answer was all given: opus is asked no further)", flush=True)
-    return response
-
-
-async def _log(request: web.Request) -> web.Response:
-    """A line from the page: who said what, and how long the reply took."""
-    print(str((await _asked(request)).get("line", ""))[:2000], flush=True)
-    return web.json_response({})
-
-
-def routes() -> list[web.RouteDef]:
-    return [
-        web.post("/api/live/session", _session),
-        web.get("/ws/live/creature", _creature),
-        web.post("/api/live/delegate", _delegate),
-        web.post("/api/live/log", _log),
-    ]

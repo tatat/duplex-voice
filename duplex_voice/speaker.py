@@ -33,6 +33,9 @@ class Brief:
     meeting: str | None  # a meeting: the name the voice answers to, and it is spoken to only when named
     own_voice: bool  # the engine's voice is played (False: another voice reads what it writes)
     backchannel: bool  # short sounds of listening while someone speaks are wanted (of an engine that makes them itself)
+    # The page exchanges its voice with the engine by itself (WebRTC): its offer (SDP). The engine is given no
+    # microphone and gives no voice, and answers the offer through ``Listener.direct``. None: through the conversation.
+    direct: str | None
 
 
 class Listener(Protocol):
@@ -61,6 +64,9 @@ class Listener(Protocol):
 
     async def voice_over(self, unit: object = None) -> None:
         """The voice of one thing said (``unit``) has all been given."""
+
+    def direct(self, answer: str) -> None:
+        """The engine's answer (SDP) to the page's offer (``Brief.direct``), for the page."""
 
     async def hold_voice(self, on: bool) -> None:
         """The pages stop playing what they have of the voice, keeping it (``on``), or go on with it."""

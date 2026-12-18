@@ -53,57 +53,6 @@ def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_gpt_lives_creature_is_moved_on_what_passes_between_the_page_and_the_model(monkeypatch):
-    async def scenario():
-        told: list[dict] = []
-        asked: list[list[dict]] = []
-
-        async def send(state):
-            told.append(state)
-
-        async def direct(turns):
-            asked.append(turns)
-            return {"type": "character", "do": "tea"}
-
-        monkeypatch.setattr(character, "direct", direct)
-        creature = live.Creature(send)
-        await creature.start()
-        assert told.pop(0) == {"type": "talk.started", "id": creature.id} and live.TALKS[creature.id] is creature.talk
-        assert [(s["to"], s["mode"]) for s in told] == [(None, "life")]
-        assert await creature.given("not json") is None and await creature.given("[1]") is None and len(told) == 1
-        await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "お茶ほしいな"}))
-        assert len(told) == 1 and creature.body.last_talk  # spoken to, it goes on with what it is doing
-        created = {"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}}
-        await creature.given(json.dumps(created))
-        assert (told[-1]["to"], told[-1]["mode"]) == ("desk", "think")
-        await creature.given(json.dumps({"type": "session.output_transcript.delta", "delta": "ちょっと待ってね"}))
-        assert told[-1]["to"] == "desk" and not asked  # words to wait by are said from the desk; no sentence has ended
-        over = await creature.given(json.dumps({"type": live.OVER, "delegation_id": "d1"}))
-        assert over == {"type": live.OVER, "delegation_id": "d1"} and not creature.body.thinking
-        await creature.given(json.dumps({"type": "session.output_transcript.delta", "delta": "お茶淹れてくるね。"}))
-        assert told[-1]["to"] == "desk" and creature.body.talk_until  # nor does speaking move it
-        while creature.director and creature.director.busy:
-            await asyncio.sleep(0)
-        assert [turn["role"] for turn in asked[0]] == ["user", "assistant"] and asked[0][-1]["text"] == "ちょっと待ってねお茶淹れてくるね。"
-        assert (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
-        await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "あ" * (live.KEPT + 500)}))
-        for k in range(live.ASKED + 3):
-            await creature.given(json.dumps({"type": "session.delegation.created", "delegation": {"id": f"q{k}", "target": "client"}}))
-        for _ in range(3):  # a turn gone on with, as one too long at once
-            await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "い" * live.KEPT}))
-        last = creature.talk.turns[-1]
-        assert (
-            len(last["text"]) == len(last["sonic"]) == live.KEPT and last["text"][-1] == "い" and len(creature.asked) <= live.ASKED
-        )  # whatever a page sends, so much is kept
-        # What happened in the room is kept with what was said, for whoever is asked about the conversation.
-        assert "出来事: お茶を淹れるため、キッチンへ向かった" in creature.talk.script()[1]["text"]
-        life = creature.talk.life
-        await creature.close()
-        assert life is not None and life.cancelled() and creature.id not in live.TALKS
-
-    asyncio.run(scenario())
-
-
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
 def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_experts_answer_on(monkeypatch):
     from types import SimpleNamespace
@@ -151,6 +100,9 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
 
         def tell(self, text, key="", done=False) -> None: ...
 
+        def direct(self, answer) -> None:
+            self.said.append(("answer", answer))
+
         def spawn(self, work):
             self.works.append(asyncio.ensure_future(work))
             return self.works[-1]
@@ -181,16 +133,31 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
         async def key() -> str:
             return "key"
 
+        async def begin(request: web.Request) -> web.Response:
+            reached.append({"type": "begun", **(await request.json())})
+            return web.json_response({"session": {"id": "s2"}, "transport": {"type": "webrtc", "sdp": "its answer"}})
+
+        async def attached(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.send_json({"type": "session.started", "session": {"id": request.match_info["id"]}})
+            await ws.send_json({"type": "session.output_audio.delta", "delta": "AAA="})  # shown here too: the page has it
+            await ws.send_json({"type": "session.input_transcript.delta", "delta": "やあ"})
+            async for message in ws:
+                reached.append({"attached": request.match_info["id"], **json.loads(message.data)})
+                await ws.send_json({"type": "session.closed", "reason": "left"})
+            return ws
+
         there = web.Application()
-        there.add_routes([web.get("/sessions", model)])
+        there.add_routes([web.get("/sessions", model), web.post("/sessions", begin), web.get("/sessions/{id}/attach", attached)])
         args = SimpleNamespace(live_model="gpt-live", pace="normal")
         monkeypatch.setattr(live, "api_key", key)
         async with TestServer(there) as upstream:
             monkeypatch.setattr(live, "SESSIONS", str(upstream.make_url("/sessions")))
-            for refused in (Brief("p", "harema", False, None, False, True), Brief("p", "harema", False, "ずんだもん", True, True)):
+            for refused in (Brief("p", "harema", False, None, False, True, None), Brief("p", "harema", False, "ずんだもん", True, True, None)):
                 with pytest.raises(Unsupported):  # another voice reading for it, a meeting: said before anything is begun
                     await live.Live(cast(Any, Room(refused)), args).open()
-            room = Room(Brief("p", "harema", True, None, True, True))
+            room = Room(Brief("p", "harema", True, None, True, True, None))
             engine: Speaker = live.Live(cast(Any, room), args)
             await engine.open()
             await engine.tell("窓が割れた")
@@ -200,6 +167,20 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
                 reason = await engine.failed()
             await asyncio.gather(*room.works)
             await engine.close()
+            # Over WebRTC: the page's offer begins the session, its answer is the page's, and this server attaches.
+            direct = Room(Brief("p", "harema", False, None, True, True, "the offer"))
+            engine = live.Live(cast(Any, direct), args)
+            await engine.open()
+            await engine.hear(bytes(960))  # the page's voice goes by itself: none from here
+            await engine.tell("窓が割れた")
+            async with asyncio.timeout(5):
+                await engine.failed()
+            await engine.close()
+            begun, added = reached[-2:]
+            assert begun["transport"] == {"type": "webrtc", "sdp": "the offer"} and "format" not in begun["session"]["audio"]
+            assert (added["attached"], added["type"], added["content"]) == ("s2", "session.thinking.append", "窓が割れた")
+            assert direct.said == [("answer", "its answer"), ("heard", "やあ"), ("over",)]  # and none of its voice
+            del reached[-2:]
         start = reached[0]["session"]
         assert start["input"] == [  # the user's first, as it takes it
             {"role": "user", "content": [{"type": "input_text", "text": "こんにちは"}]},
@@ -237,37 +218,6 @@ def test_the_page_makes_a_rooms_session_as_the_scripts_do():
 
     page = (Path(__file__).parent.parent / "web/src/direct.ts").read_text()
     assert 'return `duplex-voice-room-${room.length}-${room}`.padEnd(33, "-");' in page
-
-
-class Request:
-    def __init__(self, body: Any) -> None:
-        self.body = body
-
-    async def json(self) -> Any:
-        if isinstance(self.body, Exception):
-            raise self.body
-        return self.body
-
-
-def test_what_a_page_sends_is_an_object_and_its_turns_are_turns():
-    async def scenario():
-        for body in ([1], "x", None, ValueError("not JSON")):
-            with pytest.raises(web.HTTPBadRequest):
-                await live._asked(cast(Any, Request(body)))
-        assert await live._asked(cast(Any, Request({"a": 1}))) == {"a": 1}
-
-    asyncio.run(scenario())
-    good = {"role": "user", "text": "やあ", "more": 1}
-    assert live._turns({"turns": [good, "x", {"role": "system", "text": "x"}, {"role": "user"}, {"role": "user", "text": 3}]}) == [
-        {"role": "user", "text": "やあ"}
-    ]
-    assert live._turns({"turns": "x"}) == [] and live._turns({}) == []
-
-
-def test_a_session_is_made_from_whatever_a_page_names():
-    asked = live._config("model", {"voice": ["x"], "persona": 3})
-    assert asked["audio"]["output"]["voice"] == live.VOICES[0][0] and live.PERSONA in asked["instructions"]
-    assert live._config("model", {"voice": live.VOICES[-1][0]})["audio"]["output"]["voice"] == live.VOICES[-1][0]
 
 
 class Engine:
@@ -440,90 +390,14 @@ def test_only_this_servers_own_page_may_open_its_sockets_and_post_to_it():
                 return False
 
         socket = {"Upgrade": "websocket", "Connection": "Upgrade"}
-        assert await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:8787", **socket))  # its own page
-        assert await let_in(asked("GET", "/ws", **socket))  # a script: no browser, no Origin
-        assert not await let_in(asked("GET", "/ws", Origin="https://elsewhere.example", **socket))
-        assert not await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
-        assert not await let_in(asked("GET", "/ws", Origin="null", **socket))  # a page from a file, or boxed in
-        assert not await let_in(asked("POST", "/api/live/delegate", Origin="https://elsewhere.example"))
-        assert await let_in(asked("POST", "/api/live/delegate", Origin="http://127.0.0.1:8787"))
+        assert await let_in(asked("GET", "/ws/sonic", Origin="http://127.0.0.1:8787", **socket))  # its own page
+        assert await let_in(asked("GET", "/ws/sonic", **socket))  # a script: no browser, no Origin
+        assert not await let_in(asked("GET", "/ws/sonic", Origin="https://elsewhere.example", **socket))
+        assert not await let_in(asked("GET", "/ws/sonic", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
+        assert not await let_in(asked("GET", "/ws/sonic", Origin="null", **socket))  # a page from a file, or boxed in
+        assert not await let_in(asked("POST", "/api/probe", Origin="https://elsewhere.example"))
+        assert await let_in(asked("POST", "/api/probe", Origin="http://127.0.0.1:8787"))
         assert await let_in(asked("GET", "/assets/index.js", Origin="https://elsewhere.example"))  # reading the page is nothing
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("parts", [0, 1])  # the page leaves before anything was written, or in the middle
-def test_opus_is_asked_no_further_for_a_page_that_has_left(monkeypatch, parts):
-    from aiohttp.test_utils import TestClient, TestServer
-
-    from duplex_voice import expert
-
-    async def scenario():
-        begun, closed = asyncio.Event(), asyncio.Event()
-
-        async def think(turns, question="", tell=None):
-            try:
-                begun.set()
-                for _ in range(parts):
-                    yield "はい。"
-                await asyncio.Event().wait()
-            finally:
-                closed.set()
-
-        monkeypatch.setattr(expert, "think", think)
-        monkeypatch.setattr(live, "GONE", 0.02)
-        app = web.Application()
-        app.add_routes(live.routes())
-        async with TestClient(TestServer(app)) as client:
-            response = await client.post("/api/live/delegate", json={"turns": [{"role": "user", "text": "富士山の高さは？"}]})
-            if parts:
-                assert await response.content.readline() == '{"text": "はい。"}\n'.encode()
-            await begun.wait()
-            response.close()  # as a page does that ends its call: the request is given up
-            async with asyncio.timeout(2):
-                await closed.wait()
-
-    asyncio.run(scenario())
-
-
-def test_opus_is_asked_from_what_this_server_keeps_of_the_conversation_where_the_page_says_which(monkeypatch):
-    from aiohttp.test_utils import TestClient, TestServer
-
-    from duplex_voice import expert
-
-    async def scenario():
-        shown: list[list[dict]] = []
-
-        async def think(turns, question="", tell=None):
-            shown.append(turns)
-            yield "はい。"
-
-        async def send(state):
-            pass
-
-        monkeypatch.setattr(expert, "think", think)
-        creature = live.Creature(send)
-        await creature.start()
-        await creature.given(json.dumps({"type": "session.input_transcript.delta", "delta": "いま何してるの？"}))
-        creature.talk.happened("お茶を淹れるため、キッチンへ向かった", True)
-        app = web.Application()
-        app.add_routes(live.routes())
-        async with TestClient(TestServer(app)) as client:
-            page = [{"role": "user", "text": "いま何してるの"}]
-            ahead = [*page, {"role": "assistant", "text": "うん"}, {"role": "user", "text": "富士山の高さは？"}]  # words not here yet
-            again = [*page, {"role": "assistant", "text": "うん"}, *page]  # the same words once more, not here yet either
-            for said in (
-                {"turns": page, "talk": creature.id},
-                {"turns": page, "talk": "nobody's"},
-                {"turns": page},
-                {"turns": ahead, "talk": creature.id},
-                {"turns": again, "talk": creature.id},
-            ):
-                assert await (await client.post("/api/live/delegate", json=said)).text() == '{"text": "はい。"}\n'
-        await creature.close()
-        # Its own record, with what happened in the room; and the page's, where it names none that is kept here, or
-        # has more of the conversation than has reached here.
-        assert shown == [[{"role": "user", "text": "いま何してるの？\n出来事: お茶を淹れるため、キッチンへ向かった"}], page, page, ahead, again]
 
     asyncio.run(scenario())
 
@@ -537,3 +411,57 @@ def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
         return len(server.application(server.arguments(list(argv))).middlewares)
 
     assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares("--sonic", "--runtime")) + 1
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another_is_not_let_in(monkeypatch):
+    from types import SimpleNamespace
+
+    import aiohttp
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from duplex_voice.nova import handler
+
+    class Session:
+        """Stands in for the conversation: goes on until it is cancelled."""
+
+        def __init__(self, room, asked, args, tts, make) -> None:
+            self.room = room
+
+        async def run(self) -> None:
+            await asyncio.Event().wait()
+
+    async def scenario():
+        monkeypatch.setattr(handler, "Session", Session)
+        monkeypatch.setattr(handler, "ROOMS", {})
+        app = web.Application()
+        app["args"] = SimpleNamespace(runtime=False)
+        app.add_routes(handler.routes())
+        async with TestClient(TestServer(app)) as client:
+
+            async def comes(room: str, **asked) -> tuple[Any, Any]:
+                ws = await client.ws_connect(f"/ws/sonic?room={room}")
+                await ws.send_json({"type": "start", **asked})
+                await asyncio.sleep(0.05)
+                return ws, handler.ROOMS.get(room)
+
+            async def refused(ws) -> bool:
+                return "入れません" in (await ws.receive_json())["error"]["message"] and (await ws.receive()).type == aiohttp.WSMsgType.CLOSE
+
+            first, direct = await comes("r", sdp="an offer")
+            assert direct.direct and direct.inbox.qsize() == 1
+            through, same = await comes("r")  # through the server, into a room whose voice does not go that way
+            assert await refused(through) and same is direct and direct.inbox.qsize() == 1
+            again, another = await comes("r", sdp="another offer")  # an offer begins its own, whatever was there
+            assert another is not direct and another.direct and another.inbox.qsize() == 1
+            one, shared = await comes("w")
+            two, still = await comes("w")
+            assert still is shared and not shared.direct and shared.inbox.qsize() == 2
+            offering, kept = await comes("w", sdp="an offer")  # and with an offer into a room that others share
+            assert await refused(offering) and kept is shared and shared.inbox.qsize() == 2
+            for room in (direct, another, shared):
+                room.task.cancel()
+            for ws in (first, again, one, two):
+                await ws.close()
+
+    asyncio.run(scenario())

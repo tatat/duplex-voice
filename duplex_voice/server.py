@@ -564,7 +564,7 @@ def application(args: argparse.Namespace) -> web.Application:
         if args.runtime:
             app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations), web.get("/ws", _runtime_socket)])
     elif args.live:
-        app.add_routes(live.routes() + nova.routes())  # over WebRTC, and through this server as a room's engine
+        app.add_routes(nova.routes())
     else:
         # The first pipeline, as a room's engine: a recognizer, Claude and a voice, put together here.
         app["engine"] = lambda on: Conversation(on, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])

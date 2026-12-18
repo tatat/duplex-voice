@@ -1,9 +1,8 @@
 // A conversation in a room, through the server (a WebSocket to it, or straight to the Runtime): the page sends its
 // microphone, plays the voice that comes back and says what it has played. Which engine talks there (Nova Sonic,
 // GPT-Live, or the server's own pipeline of a recognizer, Claude and a voice) is the server's; it keeps the
-// conversation and moves the creature. GPT-Live can also be reached by the page itself over WebRTC: the server starts
-// the session, the page asks it for Opus's answer and passes that back to be said, and passes on to it what it needs
-// to know to move the creature.
+// conversation and moves the creature. With GPT-Live over WebRTC the voice goes between the page and the model by
+// themselves: the page's offer goes to the room, the model's answer comes back from it, and so does all that is said.
 
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
@@ -17,41 +16,21 @@ interface Said {
   role: "user" | "assistant";
   text: string;
   key: number;
-  start?: number;
-  end?: number;
   id?: number;
   wait?: number;
   models?: string;
   name?: string;
   /** What only the other recognizer has heard so far. */
   only?: string;
-  logged?: boolean;
 }
-
-/** Where events go to the session, whichever way it is reached. */
-interface Channel {
-  readonly readyState: string;
-  send(text: string): void;
-  close(): void;
-  onclose: unknown;
-}
-
-// What this server reads of a session, to move the creature by (live.py, Creature): passed on to it where the
-// session does not go through it.
-const TOLD = new Set(["session.input_transcript.delta", "session.output_transcript.delta", "session.delegation.created"]);
-
-// Before there is a way to the session.
-const NONE: Channel = { readyState: "closed", send() {}, close() {}, onclose: null };
 
 /** What a session holds, to be let go of when it ends. */
 interface Session {
   microphone: MediaStream;
-  events: Channel;
+  /** The way to the room. */
+  socket?: WebSocket;
   meter?: AudioContext;
   peer?: RTCPeerConnection;
-  /** Over WebRTC: the way to this server, which moves the creature (live.py, Creature), and what waits for it to open. */
-  creature?: WebSocket;
-  waiting?: string[];
   audio?: HTMLAudioElement;
   frame?: ReturnType<typeof setInterval>;
   stats?: ReturnType<typeof setInterval>;
@@ -78,7 +57,6 @@ export class Live implements Engine {
   private quiet: ReturnType<typeof setTimeout> | undefined;
   private closing: ReturnType<typeof setTimeout> | undefined;
   private opus = false; // the next words come from what opus found
-  private talk = ""; // what this server calls its record of the conversation (live.py, TALKS), where it keeps one
   private me: string | null = null; // what the room calls this page
   private earlier: number | null = null; // where the summary of what came before goes
   // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
@@ -98,18 +76,6 @@ export class Live implements Engine {
     return engine.startsWith("nova-sonic") ? "sonic" : engine === "gpt-live" ? engine : "haiku"; // (the first pipeline's fast model)
   }
 
-  private log(line: string): void {
-    if (!this.steady) return; // the Nova Sonic server sees the conversation itself, and logs it
-    fetch("api/live/log", { method: "POST", body: JSON.stringify({ line }) }).catch(() => {});
-  }
-
-  private flush(turn: Said | undefined): void {
-    if (!turn || turn.logged || !turn.text.trim()) return;
-    turn.logged = true;
-    if (turn.role === "user") this.log(`user       <- ${turn.text.trim()}`);
-    else this.log(`  ${turn.wait == null ? "    -" : turn.wait.toFixed(2).padStart(5)} s  [${turn.models}] ${turn.text.trim()}`);
-  }
-
   private said(role: Said["role"], event: Transcript): void {
     const { c } = this;
     const last = this.turns.at(-1);
@@ -119,15 +85,11 @@ export class Live implements Engine {
       ? this.turns.findLast((t) => t.role === "user" && t.id === event.turn)
       : last?.role === role ? last : undefined;
     if (!turn) {
-      this.flush(last);
-      turn = { role, text: "", key: c.addTurn(role), start: event.start_ms, end: event.end_ms, id: event.turn };
+      turn = { role, text: "", key: c.addTurn(role), id: event.turn };
       if (role === "assistant") {
         turn.models = this.voice;
-        // How long after the user's last word the voice began: as the server measured it, or (GPT-Live, which the
-        // page hears directly) by the transcripts' own clocks.
-        const heard = this.turns.findLast((t) => t.role === "user");
+        // How long after the user's last word the voice began, as the server measured it.
         if (event.wait_ms != null) turn.wait = Math.max(event.wait_ms, 0) / 1000;
-        else if (heard?.end != null && event.start_ms != null && event.start_ms > heard.end) turn.wait = (event.start_ms - heard.end) / 1000;
         c.patchTurn(turn.key, { models: turn.models, wait: turn.wait });
       }
       this.turns.push(turn);
@@ -144,62 +106,12 @@ export class Live implements Engine {
       turn.text = turn.only = "";
     }
     turn.text += event.delta ?? "";
-    if (event.end_ms != null) turn.end = event.end_ms;
     c.patchTurn(turn.key, { text: turn.text, models: turn.models, name: turn.name, ...(other == null ? {} : { other }) });
     if (role === "assistant") c.scene.said(turn.key, turn.text, (turn.models ?? "").includes("opus"));
     else c.scene.heard(turn.key, turn.text, turn.name);
     c.setState(role === "user" ? "hearing" : "speaking");
     clearTimeout(this.quiet);
     this.quiet = setTimeout(() => c.setState("idle"), 1200);
-  }
-
-  private async delegated(delegation: { id: string; target: string }): Promise<void> {
-    if (delegation.target !== "client") return;
-    const { c } = this;
-    const began = performance.now();
-    c.setState("thinking");
-    c.activity({ text: "Opus に質問している", key: `ask-${delegation.id}` });
-    // The event names no task: the transcript so far is what there is to answer.
-    await new Promise((resolve) => setTimeout(resolve, 150)); // the last words' transcript may still be arriving
-    if (this.dropped) return;
-    const turns = this.turns.map(({ role, text }) => ({ role, text }));
-    let first = true;
-    try {
-      // Given up with the conversation: the server then asks opus no further.
-      const response = await fetch("api/live/delegate", { method: "POST", body: JSON.stringify({ turns, talk: this.talk }), signal: this.over.signal });
-      if (!response.ok || !response.body) throw new Error(`api/live/delegate ${response.status}`);
-      // One JSON line per part: the first sentence, then the rest. Each is handed over as it comes.
-      const lines = response.body.pipeThrough(new TextDecoderStream()).getReader();
-      let pending = "";
-      for (;;) {
-        const { value, done } = await lines.read();
-        if (done || this.dropped) break;
-        pending += value;
-        for (let end; (end = pending.indexOf("\n")) >= 0; pending = pending.slice(end + 1)) {
-          const { text, activity }: { text?: string; activity?: string } = JSON.parse(pending.slice(0, end));
-          if (activity) { c.activity({ text: activity }); continue; }
-          if (first) c.activity({ text: "Opus の答えが届いた。GPT-Live が伝える", key: `ask-${delegation.id}`, done: true });
-          if (first) c.setTiming(`opus ${((performance.now() - began) / 1000).toFixed(1)} 秒`);
-          first = false;
-          if (this.live?.events.readyState !== "open") return;
-          this.opus = true;
-          const answer = JSON.stringify({
-            type: "session.commentary.append", event_id: crypto.randomUUID(), delegation_id: delegation.id, content: text,
-          });
-          this.live.events.send(answer);
-          this.aside(answer);
-        }
-      }
-    } finally {
-      // However it ended, the question is no longer being asked: without this its clock, and the creature at the
-      // desk, would go on for the rest of the conversation.
-      if (first && !this.dropped) c.activity({ text: "Opus の答えは届かなかった", key: `ask-${delegation.id}`, done: true });
-      // The server is told too, in words of this page's own (the session knows none for it): the creature it sent
-      // to the desk would otherwise sit there.
-      const over = JSON.stringify({ type: "delegation.over", delegation_id: delegation.id });
-      if (this.live?.creature) this.aside(over);
-      else if (this.live?.events.readyState === "open") this.live.events.send(over);
-    }
   }
 
   // What came in is read; what cannot be read leaves the conversation in no state to go on from.
@@ -233,22 +145,12 @@ export class Live implements Engine {
     const { c } = this;
     this.earlier = event.earlier ? c.addTurn("summary", "前の話を要約しています…", { name: "ここまでの話" }) : null;
     for (const { role, text, name, id } of event.turns) {
-      this.turns.push({ role, text, key: c.addTurn(role, text, { name }), id, logged: true });
+      this.turns.push({ role, text, key: c.addTurn(role, text, { name }), id });
     }
-  }
-
-  // To this server only, where the session does not go through it (WebRTC).
-  private aside(text: string): void {
-    const { creature, waiting } = this.live ?? {};
-    if (creature?.readyState === 1) creature.send(text);
-    // The session may be there first, and a question handed over before the way is open would never be known of:
-    // kept until it is (the latest only, should it never open).
-    else if (creature?.readyState === 0 && waiting) waiting.push(text) > 200 && waiting.shift();
   }
 
   private event(event: LiveEvent): void {
     const { c } = this;
-    if (TOLD.has(event.type)) this.aside(JSON.stringify(event));
     if (event.type === "room.members") c.members(event, this.me);
     else if (event.type === "room.gate") c.gateNow(event.on);
     else if (event.type === "room.history") this.history(event);
@@ -261,19 +163,13 @@ export class Live implements Engine {
     else if (event.type === "session.input_transcript.delta") this.said("user", event);
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
     else if (event.type === "opus") this.opus = true;
-    else if (event.type === "talk.started") this.talk = event.id;
-    else if (event.type === "session.delegation.created") {
-      // (Given up because the conversation ended, it is nobody's problem.)
-      this.delegated(event.delegation).catch((error) => this.dropped || c.error(`裏の係に聞けませんでした: ${error}`));
-    } else if (event.type === "session.closed") {
+    else if (event.type === "session.closed") {
       if (event.usage?.seconds != null) c.setTiming(`利用 ${Math.round(event.usage.seconds)} 秒`);
-      this.log(`live session closed: ${JSON.stringify(event.usage ?? {})} ${event.reason ?? ""}`);
       this.drop();
     } else if (event.type === "error") {
       this.told = true;
       c.error(`${this.setup.label}: ${event.error?.message ?? JSON.stringify(event)}`);
-      this.log(`live error: ${JSON.stringify(event.error ?? event)}`);
-    } else if (event.type !== "session.started" && !(event.type as string).endsWith(".appended") && event.type !== "session.usage.updated") {
+    } else if (event.type !== "session.started") {
       console.log(event);
     }
   }
@@ -295,7 +191,7 @@ export class Live implements Engine {
         line += `  | ${report.mimeType} ${report.sdpFmtpLine ?? ""}`;
       }
     }
-    if (line) this.log(line);
+    if (line) console.log(line);
   }
 
   start(): Promise<void> {
@@ -313,7 +209,7 @@ export class Live implements Engine {
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
     mute(microphone, c.view.muted); // as chosen while it was being opened
     // Held from here on, so that whatever ends the conversation, or goes wrong on the way into it, lets go of it.
-    const session: Session = (this.live = { microphone, events: NONE });
+    const session: Session = (this.live = { microphone });
     const gone = () => this.live !== session;
     void c.listMics();
     const sound = await openSound(microphone);
@@ -351,12 +247,7 @@ export class Live implements Engine {
       : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sonic?room=${c.room}`);
     if (gone()) return socket.close(); // let go of while the socket's token was being got
     socket.binaryType = "arraybuffer";
-    session.events = {
-      get readyState() { return socket.readyState === 1 ? "open" : "closed"; },
-      send: (text) => socket.send(text),
-      close: () => socket.close(),
-      onclose: null,
-    };
+    session.socket = socket;
     this.turns = [];
     c.setState("connecting"); // until the session answers
 
@@ -504,7 +395,8 @@ export class Live implements Engine {
     });
   }
 
-  // GPT-Live over WebRTC: the browser carries the voice both ways, and plays it itself.
+  // GPT-Live over WebRTC: the browser carries the voice both ways, and plays it itself. The conversation is the
+  // room's all the same: the offer goes to it, the model's answer comes back from it, and so does all that is said.
   private async startPeer(): Promise<void> {
     const { c } = this;
     const { settings } = c.view;
@@ -512,12 +404,11 @@ export class Live implements Engine {
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
     mute(microphone, c.view.muted);
     // Held from here on, each thing as it is got, so that whatever goes wrong on the way lets go of what there is.
-    const session: Session = (this.live = { microphone, events: NONE });
+    const session: Session = (this.live = { microphone });
     void c.listMics();
     const peer = (session.peer = new RTCPeerConnection());
     const audio = (session.audio = new Audio());
     audio.autoplay = true;
-    const channel = (session.events = peer.createDataChannel("oai-events"));
     this.turns = [];
     c.setState("connecting"); // until the session answers
     peer.ontrack = (event) => {
@@ -525,19 +416,7 @@ export class Live implements Engine {
       audio.play().catch(() => c.error("音声を再生できません。ページをクリックしてからもう一度始めてください。"));
     };
     for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
-    channel.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
-    // The creature's server, which this conversation passes by: told what is said (event), it says where the
-    // creature is. Without it the conversation goes on, and the creature stays where it was.
-    const creature = (session.creature = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/live/creature`));
-    creature.onmessage = ({ data }) => this.read(() => this.event(JSON.parse(data)));
-    session.waiting = [];
-    creature.onopen = () => {
-      session.waiting?.forEach((text) => creature.send(text));
-      session.waiting = undefined;
-    };
-    channel.onclose = () => this.live === session && this.drop();
-    // The channel can stay open while nothing gets through any more (the network changed, or went): the connection
-    // itself says so.
+    // The connection itself says when nothing gets through any more (the network changed, or went).
     peer.onconnectionstatechange = () => {
       if (this.live !== session) return;
       const lost = () => {
@@ -574,25 +453,50 @@ export class Live implements Engine {
       });
     }
     signal.throwIfAborted(); // ended while it was being got ready: no session is asked for
-    const response = await fetch("api/live/session", {
-      method: "POST",
-      body: JSON.stringify({ sdp: peer.localDescription!.sdp, persona: settings.persona, voice: settings.speaker }),
-      signal,
+
+    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sonic?room=${c.room}`);
+    session.socket = socket;
+    let started = false;
+    session.deadline = setTimeout(() => {
+      if (this.live !== session || started) return;
+      c.error("会話を始められませんでした（サーバーが答えません）。");
+      this.drop();
+    }, STARTED);
+    socket.onopen = () => socket.send(JSON.stringify({
+      type: "start", persona: settings.persona, voice: settings.speaker, room: c.room, sdp: peer.localDescription!.sdp,
+    } satisfies LiveStart));
+    socket.onmessage = ({ data }) => this.read(() => {
+      if (typeof data !== "string") return; // (no voice comes this way)
+      const event: LiveEvent = JSON.parse(data);
+      if (event.type !== "session.started") return this.event(event);
+      started = true;
+      clearTimeout(session.deadline);
+      // A room that was begun otherwise has no answer for this page's offer.
+      if (!event.sdp) throw new Error("この部屋には WebRTC では入れません");
+      if (c.view.muted) this.setMuted(true); // muted while the session was being begun: it is told now
+      peer.setRemoteDescription({ type: "answer", sdp: event.sdp }).then(
+        () => this.live === session && c.setState("idle"),
+        (error) => {
+          if (this.live !== session) return;
+          c.error(`GPT-Live に接続できません: ${error}`);
+          this.drop();
+        },
+      );
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error ?? response.status);
-    if (this.live !== session) return; // stopped meanwhile
-    await peer.setRemoteDescription({ type: "answer", sdp: result.transport.sdp });
-    c.setState("idle");
+    socket.onclose = () => {
+      if (this.live !== session) return;
+      if (!started && !this.told) c.error("会話を始められませんでした（接続が閉じました）。"); // (unless the server said why)
+      this.drop();
+    };
   }
 
   setMuted(on: boolean): void {
     mute(this.live?.microphone, on);
-    if (!this.steady && this.live?.events.readyState === "open") this.live.events.send(JSON.stringify({ type: "session.mute", on }));
+    if (this.live?.socket?.readyState === 1) this.live.socket.send(JSON.stringify({ type: "session.mute", on }));
   }
 
   setGate(on: boolean): void {
-    if (this.live?.events.readyState === "open") this.live.events.send(JSON.stringify({ type: "session.gate", on }));
+    if (this.live?.socket?.readyState === 1) this.live.socket.send(JSON.stringify({ type: "session.gate", on }));
   }
 
   /** Ask the session to end, so its usage is reported; then let go of everything. */
@@ -600,8 +504,8 @@ export class Live implements Engine {
     const { live } = this;
     if (!live) return this.drop();
     if (live.peer) this.stats(live.peer).catch(() => {});
-    if (live.events.readyState === "open" && !this.closing) {
-      live.events.send(JSON.stringify({ type: "session.close" }));
+    if (live.socket?.readyState === 1 && !this.closing) {
+      live.socket.send(JSON.stringify({ type: "session.close" }));
       this.closing = setTimeout(() => this.drop(), 3000);
     } else {
       this.drop();
@@ -612,18 +516,15 @@ export class Live implements Engine {
     const ended = this.live;
     this.live = null;
     if (!ended) return;
-    this.flush(this.turns.at(-1));
     clearInterval(ended.frame);
     clearInterval(ended.stats);
     clearTimeout(ended.deadline);
     void ended.meter?.close();
     ended.codecs?.forEach((codec) => codec.close());
     ended.microphone.getTracks().forEach((track) => track.stop());
-    ended.events.onclose = null;
-    ended.events.close();
+    if (ended.socket) ended.socket.onclose = ended.socket.onmessage = null;
+    ended.socket?.close();
     ended.peer?.close();
-    if (ended.creature) ended.creature.onmessage = null;
-    ended.creature?.close();
     if (ended.audio) ended.audio.srcObject = null;
   }
 

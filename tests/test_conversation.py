@@ -29,7 +29,7 @@ class Room:
         self.pages.append(message)
 
     def brief(self) -> Brief:
-        return Brief("", self.voice_asked, many=False, meeting=self.meeting, own_voice=True, backchannel=True)
+        return Brief("", self.voice_asked, many=False, meeting=self.meeting, own_voice=True, backchannel=True, direct=None)
 
     def told(self) -> tuple[list[dict], str]:
         return [], ""

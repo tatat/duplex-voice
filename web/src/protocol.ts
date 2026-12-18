@@ -60,7 +60,8 @@ export interface CharacterState {
 }
 
 export type LiveEvent =
-  | { type: "session.started"; name?: string; room?: string; gate?: boolean | null }
+  /** `sdp`: GPT-Live's answer to the offer this page sent (WebRTC). */
+  | { type: "session.started"; name?: string; room?: string; gate?: boolean | null; sdp?: string }
   /** The room is a meeting from here on, or no longer one: whoever switched it. */
   | { type: "room.gate"; on: boolean }
   | { type: "clear" }
@@ -79,11 +80,8 @@ export type LiveEvent =
   | ({ type: "session.input_transcript.delta" } & Transcript)
   | ({ type: "session.output_transcript.delta" } & Transcript)
   | { type: "opus" }
-  | { type: "talk.started"; id: string } // GPT-Live: what the server calls its record of the conversation (live.py, TALKS)
-  | { type: "session.delegation.created"; delegation: { id: string; target: string } }
   | { type: "session.closed"; usage?: { seconds?: number }; reason?: string }
-  | { type: "error"; error?: { message?: string } }
-  | { type: "session.usage.updated" };
+  | { type: "error"; error?: { message?: string } };
 
 /** What the page sends as a conversation with such a model begins. */
 export interface LiveStart {
@@ -102,4 +100,6 @@ export interface LiveStart {
   opus?: boolean;
   /** The first pipeline: whether it makes short sounds of listening while one speaks. */
   backchannel?: boolean;
+  /** GPT-Live over WebRTC: this page's offer. Its voice then goes between it and the model, and none comes this way. */
+  sdp?: string;
 }

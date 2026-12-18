@@ -128,6 +128,9 @@ class Session:
         self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0}
         self.over = self.asides_how == "over"
 
+        # A page that exchanges its voice with the engine by itself (WebRTC): its offer, and the engine's answer to it.
+        self.offer: str | None = self.asked["sdp"] if isinstance(self.asked.get("sdp"), str) else None
+        self.answer: str | None = None
         self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation and outlives it (aside)
         self.working: set[asyncio.Future] = set()  # what is being done for the conversation, and ends with it (spawn)
         self.engine: Speaker = make(self) if make else Live(self, self.args) if self.args.live else Sonic(self, self.args)  # what talks
@@ -283,6 +286,7 @@ class Session:
             meeting=self.names[0] if self.names else None,
             own_voice=not self.tts,
             backchannel=self.asked.get("backchannel") is not False,
+            direct=self.offer,
         )
 
     def told(self) -> tuple[list[dict], str]:
@@ -339,6 +343,8 @@ class Session:
         print(f"room {self.room.key}: {p.name} came in ({len(self.members)} in the room)", flush=True)
         try:
             started = {"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name, "gate": self.room.gate}
+            if self.answer:  # for the page whose offer it answers: the first in
+                started["sdp"], self.answer = self.answer, None
             await self.room.send_json(started, to=[p])
             await self.room.send_json(self.avatar.state(), to=[p])  # where the creature is now, walking or not
             if len(self.people) > 1:
@@ -456,6 +462,9 @@ class Session:
         self.lines_said = [line for line in self.lines_said if line["unit"] != unit["key"]]  # heard: no cut takes it back
         if not self.units and not self.lines_said and self.lines.empty():  # nothing more is on its way: not a guess any more
             self.state["until"] = min(self.state["until"], time.monotonic())
+
+    def direct(self, answer: str) -> None:
+        self.answer = answer
 
     async def hold_voice(self, on: bool) -> None:
         await self.room.send_json({"type": "pause" if on else "resume"})
@@ -580,7 +589,9 @@ class Session:
         """
         while True:
             try:
-                p, message = await (asyncio.wait_for(self.room.inbox.get(), GRACE) if not self.members and self.people else self.room.inbox.get())
+                # (A room whose page reaches the engine by itself is over with that page: another offer begins another.)
+                grace = 0.0 if self.room.direct else GRACE
+                p, message = await (asyncio.wait_for(self.room.inbox.get(), grace) if not self.members and self.people else self.room.inbox.get())
             except TimeoutError:
                 print(f"room {self.room.key}: nobody came back", flush=True)
                 return

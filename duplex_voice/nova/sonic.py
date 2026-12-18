@@ -24,7 +24,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .. import character, transcript, voice
-from ..speaker import Listener
+from ..speaker import Listener, Unsupported
 from . import prompts, wire
 from .watcher import unasked
 
@@ -73,6 +73,8 @@ class Sonic:
 
     async def open(self) -> None:
         """The first stream, told the conversation so far; and from here on it is kept going."""
+        if self.on.brief().direct is not None:
+            raise Unsupported("Nova Sonic はページと直接には音声をやりとりできない")
         self.current = await self.connect(*self.told())
         self.began = time.monotonic()
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
