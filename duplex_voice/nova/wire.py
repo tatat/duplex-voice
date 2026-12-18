@@ -179,7 +179,16 @@ class Link:
             await self.stream.input_stream.close()
 
 
+OPENING = 15.0  # seconds a stream is given to open: one takes a second or so
+
+
 async def open(region: str, profile: str | None, told: list[dict] | None = None) -> Link:
     """A new stream to the model, with nothing said on it yet."""
     bedrock = await client(region, profile)
-    return Link(await bedrock.invoke_model_with_bidirectional_stream(InvokeModelWithBidirectionalStreamOperationInput(model_id=MODEL)), told)
+    try:
+        # With credentials that have expired the SDK neither opens a stream nor raises: it is not waited for forever.
+        async with asyncio.timeout(OPENING):
+            stream = await bedrock.invoke_model_with_bidirectional_stream(InvokeModelWithBidirectionalStreamOperationInput(model_id=MODEL))
+    except TimeoutError:
+        raise RuntimeError(f"no stream was opened in {OPENING:.0f} s (the AWS credentials may have expired)") from None
+    return Link(stream, told)

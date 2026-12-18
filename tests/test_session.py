@@ -7,12 +7,14 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from duplex_voice import expert, server
+from duplex_voice import character, expert, server
 from duplex_voice.nova import session as session_module
+from duplex_voice.nova import sonic as sonic_module
 from duplex_voice.nova import wire
 from duplex_voice.nova.opus import Packer
 from duplex_voice.nova.rooms import Participant, Room
 from duplex_voice.nova.session import FRAME, Session
+from duplex_voice.speaker import Speaker
 
 
 class Link:
@@ -79,8 +81,8 @@ async def begun(*flags: str) -> tuple[Session, Socket]:
     room, socket = Room("r"), Socket()
     room.members.append(Participant(cast(Any, socket), "A"))
     session = Session(room, {}, server.arguments(["--sonic", *flags]), None)
-    session.current = await session.connect([])
-    session.pumps[id(session.current)] = asyncio.ensure_future(session.pump(session.current))
+    session.sonic.current = await session.sonic.connect([], "")
+    session.sonic.pumps[id(session.sonic.current)] = asyncio.ensure_future(session.sonic.pump(session.sonic.current))
     return session, socket
 
 
@@ -93,11 +95,11 @@ async def settled(session: Session) -> None:
 def test_two_replacements_at_once_leave_one_stream_open(opened):
     async def run():
         session, _ = await begun()
-        assert await asyncio.gather(session.switch(), session.switch()) == [True, True]
+        assert await asyncio.gather(session.sonic.switch(), session.sonic.switch()) == [True, True]
         await settled(session)
-        assert len(opened) == 3 and session.current is opened[-1]
+        assert len(opened) == 3 and session.sonic.current is opened[-1]
         assert [link.closed for link in opened] == [True, True, False]  # the one between was let go of too
-        assert set(session.pumps) == {id(session.current)}
+        assert set(session.sonic.pumps) == {id(session.sonic.current)}
 
     asyncio.run(run())
 
@@ -105,7 +107,7 @@ def test_two_replacements_at_once_leave_one_stream_open(opened):
 def test_a_stream_that_cannot_be_told_how_to_begin_is_closed(opened, monkeypatch):
     async def run():
         session, _ = await begun()
-        first = cast(Link, session.current)
+        first = cast(Link, session.sonic.current)
 
         async def broken(region, profile, told=None):
             opened.append(Link(told, fail=True))
@@ -113,9 +115,9 @@ def test_a_stream_that_cannot_be_told_how_to_begin_is_closed(opened, monkeypatch
 
         monkeypatch.setattr(wire, "open", broken)
         with pytest.raises(RuntimeError):
-            await session.switch()
+            await session.sonic.switch()
         await settled(session)
-        assert opened[-1].closed and session.current is first and not first.closed
+        assert opened[-1].closed and session.sonic.current is first and not first.closed
 
     asyncio.run(run())
 
@@ -139,20 +141,20 @@ def test_an_answer_that_went_with_its_stream_is_brought_to_the_next(opened, monk
         monkeypatch.setattr(session_module.speech, "HOLD", {})
         session, _ = await begun()
         asked = session.note("user", "富士山の高さって何メートルだっけ")
-        session.state["opus"] = {"question": "富士山の高さは", "answer": "3776メートルです。", "after": asked["id"]}
-        assert not await session.switch(calm=True)  # in a quiet moment it waits for the answer to be said
-        assert session.state["opus"] and session.current is opened[0]
-        assert await session.switch()  # made to (the meeting turned on or off, the stream ended)
-        assert session.state["opus"] is False
+        session.sonic.opus = {"question": "富士山の高さは", "answer": "3776メートルです。", "after": asked["id"]}
+        assert not await session.sonic.switch(calm=True)  # in a quiet moment it waits for the answer to be said
+        assert session.sonic.opus and session.sonic.current is opened[0]
+        assert await session.sonic.switch()  # made to (the meeting turned on or off, the stream ended)
+        assert session.sonic.opus is False
         await asyncio.gather(*session.working)
-        link = cast(Link, session.current)
+        link = cast(Link, session.sonic.current)
         # The stream that asked is gone: this one is put the user's question, and is to speak though nobody has spoken to it.
         assert written(link) == ["富士山の高さって何メートルだっけ"] and not link.fresh
-        await session.written(cast(Any, link), {"content": "富士山の高さって何メートルだっけ"})  # its own echo of that: nobody said it
+        await session.sonic.written(cast(Any, link), {"content": "富士山の高さって何メートルだっけ"})  # its own echo of that: nobody said it
         assert len(session.turns) == 1
-        await session.expert({"toolUseId": "t2", "content": '{"question": "富士山の高さ"}'}, cast(Any, link))
+        await session.sonic.expert({"toolUseId": "t2", "content": '{"question": "富士山の高さ"}'}, cast(Any, link))
         assert results(link) == [{"answer": "3776メートルです。"}]  # at once, and not asked of the expert again
-        assert cast(dict, session.state["opus"])["after"] == asked["id"] and session.carried is None
+        assert cast(dict, session.sonic.opus)["after"] == asked["id"] and session.sonic.carried is None
 
     asyncio.run(run())
 
@@ -170,17 +172,17 @@ def test_an_answer_that_comes_after_its_stream_is_gone_is_brought_to_the_one_the
         monkeypatch.setattr(expert, "think", think)
         monkeypatch.setattr(session_module.speech, "HOLD", {})
         session, socket = await begun()
-        first = cast(Link, session.current)
+        first = cast(Link, session.sonic.current)
         session.note("user", "富士山の高さって何メートルだっけ")
-        asking = asyncio.ensure_future(session.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, first)))
+        asking = asyncio.ensure_future(session.sonic.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, first)))
         await asyncio.sleep(0.01)
-        assert await session.switch()  # the stream ended under the question
+        assert await session.sonic.switch()  # the stream ended under the question
         found.set()
         await asking
         await asyncio.gather(*session.working)
-        link = cast(Link, session.current)
+        link = cast(Link, session.sonic.current)
         assert not results(first) and written(link) == ["富士山の高さって何メートルだっけ"]
-        await session.expert({"toolUseId": "t2", "content": '{"question": "富士山の高さ"}'}, cast(Any, link))
+        await session.sonic.expert({"toolUseId": "t2", "content": '{"question": "富士山の高さ"}'}, cast(Any, link))
         assert results(link) == [{"answer": "3776メートルです。"}] and asks == ["富士山の高さは"]
         await asyncio.sleep(0.01)
         assert "聞き直させて伝える" in str(socket.got)
@@ -195,13 +197,13 @@ def test_an_answer_brought_to_a_stream_that_does_not_ask_for_it_is_not_another_q
     async def run():
         monkeypatch.setattr(expert, "think", think)
         monkeypatch.setattr(session_module.speech, "HOLD", {})
-        monkeypatch.setattr(session_module, "CARRIED", 0.01)
+        monkeypatch.setattr(sonic_module, "CARRIED", 0.01)
         session, _ = await begun()
         asked = session.note("user", "富士山の高さって何メートルだっけ")
-        await session.bring({"question": "富士山の高さは", "answer": "3776メートルです。", "after": asked["id"]})
+        await session.sonic.bring({"question": "富士山の高さは", "answer": "3776メートルです。", "after": asked["id"]})
         await asyncio.sleep(0.05)  # it said something else, or nothing
-        link = cast(Link, session.current)
-        await session.expert({"toolUseId": "t3", "content": '{"question": "エベレストの高さは"}'}, cast(Any, link))
+        link = cast(Link, session.sonic.current)
+        await session.sonic.expert({"toolUseId": "t3", "content": '{"question": "エベレストの高さは"}'}, cast(Any, link))
         assert results(link) == [{"answer": "8849メートルです。"}]
 
     asyncio.run(run())
@@ -220,11 +222,11 @@ def test_an_answer_that_could_not_be_given_is_not_marked_as_given(opened, monkey
         monkeypatch.setattr(expert, "think", think)
         monkeypatch.setattr(session_module.speech, "HOLD", {})
         session, socket = await begun()
-        link = cast(Link, session.current)
+        link = cast(Link, session.sonic.current)
         link.fail = True
         with pytest.raises(RuntimeError):
-            await session.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, link))
-        assert session.state["opus"] is False and session.talk.waiting == 0
+            await session.sonic.expert({"toolUseId": "t1", "content": '{"question": "富士山の高さは"}'}, cast(Any, link))
+        assert session.sonic.opus is False and session.talk.waiting == 0
         await asyncio.sleep(0.01)  # the pages are told beside the conversation
         assert "渡せなかった" in str(socket.got)
 
@@ -249,40 +251,40 @@ def test_a_voice_cut_in_on_between_two_frames_sends_no_more(opened):
 def test_what_the_model_writes_of_an_utterance_is_its_speakers_whoever_has_the_microphone_by_then(opened):
     async def run():
         session, _ = await begun()
-        link = cast(Any, session.current)
+        link = cast(Any, session.sonic.current)
         a = session.members[0]
         b = Participant(cast(Any, Socket()), "B")
         session.members.append(b)
         session.people.update({a.id: a, b.id: b})
         session.room.many = True
         session.give(a)
-        await session.speech_began(link, {})
-        session.recent.append(bytes(960))  # what A said, as a new stream would be played it
-        await session.speech_ended(link, {})
+        await session.sonic.speech_began(link, {})
+        session.sonic.recent.append(bytes(960))  # what A said, as a new stream would be played it
+        await session.sonic.speech_ended(link, {})
         await session.leave(a)  # gone before the model has written what it heard
         session.give(b)
-        assert not session.recent  # nor is A's voice the beginning of what B says
+        assert not session.sonic.recent  # nor is A's voice the beginning of what B says
         link.role = "USER"
-        await session.written(link, {"content": "では失礼します"})
+        await session.sonic.written(link, {"content": "では失礼します"})
         assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します")]
-        await session.speech_began(link, {})  # and from B's first words on, the stream's utterance is B's
-        await session.written(link, {"content": "続けましょう"})
+        await session.sonic.speech_began(link, {})  # and from B's first words on, the stream's utterance is B's
+        await session.sonic.written(link, {"content": "続けましょう"})
         assert [(turn["name"], turn["text"]) for turn in session.turns] == [("A", "では失礼します"), ("B", "続けましょう")]
 
 
 async def called(session: Session, announced: bool) -> Participant:
     """A meeting in which A has been answered and the model has stepped back; then B names it, on the same stream."""
-    link = cast(Any, session.current)
+    link = cast(Any, session.sonic.current)
     a = session.members[0]
     b = Participant(cast(Any, Socket()), "B")
     session.members.append(b)
     session.people.update({a.id: a, b.id: b})
     session.room.many = True
     session.give(a)
-    await session.speech_began(link, {})
+    await session.sonic.speech_began(link, {})
     link.role = "USER"
-    await session.written(link, {"content": "ずんだもん、明日の天気は"})
-    await session.speech_ended(link, {})
+    await session.sonic.written(link, {"content": "ずんだもん、明日の天気は"})
+    await session.sonic.speech_ended(link, {})
     link.ended -= 5  # a while ago
     session.gate["open"] = False
     session.shut()
@@ -293,12 +295,12 @@ async def called(session: Session, announced: bool) -> Participant:
     async def played(*events):
         await send(*events)
         if announced and len([event for event in link.sent if "audioInput" in event]) == 2:
-            await session.speech_began(link, {})  # while the tape is being played: the floor is not yet B's
+            await session.sonic.speech_began(link, {})  # while the tape is being played: the floor is not yet B's
 
     link.send = played
     await session.call(b, 1.0, 1.1)
-    assert session.current is link and session.floor["p"] is b
-    await session.written(link, {"content": "ずんだもん、会議室は空いてる"})
+    assert session.sonic.current is link and session.floor["p"] is b
+    await session.sonic.written(link, {"content": "ずんだもん、会議室は空いてる"})
     return b
 
 
@@ -400,7 +402,7 @@ def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
         assert session.room.gate is None
         await session.regate(True)
         await asyncio.sleep(0.01)
-        assert {"type": "room.gate", "on": False} in socket.got and session.current is opened[0]
+        assert {"type": "room.gate", "on": False} in socket.got and session.sonic.current is opened[0]
 
 
 MIC = bytes(960)  # 20 ms of a microphone, quiet
@@ -409,22 +411,22 @@ MIC = bytes(960)  # 20 ms of a microphone, quiet
 def test_a_microphone_frame_to_a_stream_just_ended_ends_the_stream_and_not_the_room(opened):
     async def run():
         session, _ = await begun()
-        dead = cast(Link, session.current)
+        dead = cast(Link, session.sonic.current)
         dead.fail, told = True, len(dead.sent)  # it takes no more, and its own end has not been heard yet
         for _ in range(3):
             await session.hear(session.members[0], MIC)  # raises nothing
-        reason = session.ended[0].result()
+        reason = session.sonic.ended[0].result()
         assert isinstance(reason, RuntimeError) and dead.gone and len(dead.sent) == told
         # Another is begun, as when a stream ends by itself; frames meanwhile, and the old one's end heard late, say nothing more.
-        session.ended[0] = session.loop.create_future()
+        session.sonic.ended[0] = asyncio.get_running_loop().create_future()
         await session.hear(session.members[0], MIC)
         await dead.close()
         await asyncio.sleep(0)
-        assert not session.ended[0].done()
-        assert await session.switch()
+        assert not session.sonic.ended[0].done()
+        assert await session.sonic.switch()
         await session.hear(session.members[0], MIC)
-        now = cast(Link, session.current)
-        assert now is opened[-1] and "audioInput" in now.sent[-1] and not session.ended[0].done()
+        now = cast(Link, session.sonic.current)
+        assert now is opened[-1] and "audioInput" in now.sent[-1] and not session.sonic.ended[0].done()
         await settled(session)
 
     asyncio.run(run())
@@ -603,10 +605,10 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
                     await asyncio.sleep(0)
 
         async def called(name: str, given: dict) -> list[str]:
-            await session.tool_used(cast(Any, link), {"toolName": name, "toolUseId": "t", "content": json.dumps(given)})
+            await session.sonic.tool_used(cast(Any, link), {"toolName": name, "toolUseId": "t", "content": json.dumps(given)})
             return results(link)[-1]["様子"].split("\n")
 
-        monkeypatch.setattr(session_module.character, "direct", direct)
+        monkeypatch.setattr(character, "direct", direct)
         session, _ = await begun("--sonic-body", "both")
         link, body, director = opened[0], session.avatar, cast(Any, session.director)
         offered = next(event["promptStart"] for event in link.sent if "promptStart" in event)["toolConfiguration"]["tools"]
@@ -614,37 +616,37 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
         one = session.room.members[0]
 
         # Reading on the sofa, and spoken to: it looks around, and is told how things are.
-        await session.user_said("いまどこにいる？", one)
+        await session.heard("いまどこにいる？", one)
         assert await called("look_around", {}) == ["いま　ソファにいる。していること：本を読む"]  # spoken to, it reads on
 
         # It says something, of which Haiku is asked, and then goes to make tea itself. It is told what else has
         # happened with that; and of what Haiku answers, even a turn late, only the face is done.
-        await session.about_to_say("のどが渇いたのだ")
+        await session.saying("のどが渇いたのだ")
         assert await called("do_action", {"do": "tea"}) == [
             "1 秒前　お茶を淹れるため、キッチンへ向かった",
             "いま　キッチンへ歩いている途中。着いたらすること：お茶を淹れる",
         ]
         session.note("user", "（ほかの人どうしの話）", one)  # heard by the ears alone: no turn of the model's
-        await session.about_to_say("お茶を淹れてくるのだ")
-        await session.user_said("外はどう？", one)
+        await session.saying("お茶を淹れてくるのだ")
+        await session.heard("外はどう？", one)
         await answered({"do": "look", "expression": "happy"})
         await answered({"do": "look"})  # and what it was asked meanwhile, of the same turn
         assert len(answers) == 2 and body.place == "kitchen" and body.state()["expression"] == "happy"
 
         # In this turn it names nothing: Haiku is asked, and what it says is done, and kept with what was said.
-        await session.about_to_say("見てみるのだ")
+        await session.saying("見てみるのだ")
         await answered({"do": "look"})
         assert body.place == "window" and session.turns[-1]["events"] == ["窓の外を眺めるため、窓辺へ向かった"]
 
         # A face of its own, and nothing to do: what to do is Haiku's to say, and the face is not.
-        await session.user_said("えっ、雪だよ", one)
+        await session.heard("えっ、雪だよ", one)
         await called("do_action", {"expression": "surprised"})
-        await session.about_to_say("ほんとなのだ")
+        await session.saying("ほんとなのだ")
         await answered({"do": "tea", "expression": "sleepy"})
         assert body.place == "kitchen" and body.state()["expression"] == "surprised"
 
         # A new stream is told what happened, with the words of the user's that it came after; and so is who reads the transcript.
-        await session.connect(session.history_of(session.turns))
+        await session.sonic.connect(session.history_of(session.turns), "")
         past = [event["textInput"]["content"] for event in opened[-1].sent if "textInput" in event and event["textInput"]["contentName"].startswith("past-")]
         assert past[0] == "いまどこにいる？\n<system-reminder>この発言のあとに部屋で起きたこと：お茶を淹れるため、キッチンへ向かった。</system-reminder>"
         told = session.history_of(session.turns)
@@ -656,8 +658,8 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
 
         # Told through a tool, a stream knows it; the one put in its place does not, and is told the last of it again.
         assert len(await called("look_around", {})) == 2 and len(await called("look_around", {})) == 1
-        assert await session.switch()
-        link = cast(Link, session.current)
+        assert await session.sonic.switch()
+        link = cast(Link, session.sonic.current)
         assert len(await called("look_around", {})) > 1
 
     asyncio.run(go())
@@ -669,7 +671,7 @@ def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_w
             pass
 
         noted: list[tuple[str, bool]] = []
-        body = session_module.character.Body(send, lambda line, kept: noted.append((line, kept)))
+        body = character.Body(send, lambda line, kept: noted.append((line, kept)))
         assert body.now() == "ソファにいる。していること：本を読む"
         body.heard()
         body.said("本を読んでいるのだ")  # spoken to and speaking, it reads on
@@ -682,7 +684,7 @@ def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_w
         await body.move({"do": "face", "expression": "happy"})
         await body.move({})
         assert body.place == "front" and body.mode == "talk"
-        body.start, body.place, body.act, body.mode = dict(session_module.character.PLACES["desk"]), "desk", "research", "think"
+        body.start, body.place, body.act, body.mode = dict(character.PLACES["desk"]), "desk", "research", "think"
         await body.move({"do": "write"})  # where it is already, and its own to be at from now on
         assert (body.act, body.mode) == ("write", "away")
         await body.move({"do": "doze"})
@@ -718,7 +720,6 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
             for _ in range(3):  # a few rounds of its life
                 await pause(0)
 
-        character = session_module.character
         clock, pause = [1000.0], asyncio.sleep
         monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
@@ -788,3 +789,93 @@ def test_a_question_given_up_while_the_pages_are_being_told_is_no_longer_asked()
         assert talk.heard("あのね")["id"] == 5
 
     asyncio.run(go())
+
+
+def test_what_the_model_is_to_know_is_told_with_the_next_thing_it_asks_for(opened):
+    async def run():
+        session, _ = await begun("--sonic-body", "both")
+        speaker: Speaker = session.sonic  # the model is what talks, in the shape the conversation asks for
+        link = opened[0]
+        await speaker.tell("窓が割れた")
+        assert not any("textInput" in event for event in link.sent[-1:])  # written to it, it would answer aloud
+        use = {"toolName": "look_around", "toolUseId": "t", "content": "{}"}
+        await session.sonic.tool_used(cast(Any, link), use)
+        assert results(link)[-1]["知らせ"] == "窓が割れた"
+        await session.sonic.tool_used(cast(Any, link), use)
+        assert "知らせ" not in results(link)[-1]  # once
+
+    asyncio.run(run())
+
+
+def test_what_the_model_is_to_know_is_kept_until_a_result_has_been_given_with_it(opened):
+    async def run():
+        session, _ = await begun("--sonic-body", "both")
+        link = opened[0]
+        use = {"toolName": "look_around", "toolUseId": "t", "content": "{}"}
+        await session.sonic.tell("窓が割れた")
+        link.fail = True
+        with pytest.raises(RuntimeError):
+            await session.sonic.tool_used(cast(Any, link), use)
+        link.fail = False
+        await session.sonic.tell("雨が降ってきた")
+        await session.sonic.give(cast(Any, link), "u", {"answer": "42"})  # the expert's answer carries it as well
+        assert results(link)[-1] == {"answer": "42", "知らせ": "窓が割れた\n雨が降ってきた"}
+        assert session.sonic.notes == []
+
+    asyncio.run(run())
+
+
+def test_a_voice_cut_short_while_asides_are_talked_over_is_still_played_to_its_end(opened):
+    class Faster:
+        def flush(self) -> bytes:
+            return b"\x01\x00" * 4
+
+        def reset(self) -> None: ...
+
+    async def run():
+        session, _ = await begun("--sonic-asides", "over")
+        session.faster, played = cast(Any, Faster()), []
+
+        async def play(pcm: bytes) -> None:
+            played.append(pcm)
+
+        session.play = play  # type: ignore[method-assign]
+        await session.sonic.content_ended(cast(Any, opened[0]), {"stopReason": "INTERRUPTED", "type": "AUDIO"})
+        assert played == [b"\x01\x00" * 4]
+        session.over, played[:] = False, []
+        await session.sonic.content_ended(cast(Any, opened[0]), {"stopReason": "INTERRUPTED", "type": "AUDIO"})
+        assert played == []  # dropped, with whatever else was waiting
+
+    asyncio.run(run())
+
+
+def test_a_result_being_given_does_not_share_what_the_model_is_to_know_with_another(opened):
+    async def run():
+        session, _ = await begun("--sonic-body", "both")
+        link = opened[0]
+        await session.sonic.tell("窓が割れた")
+        await asyncio.gather(session.sonic.give(cast(Any, link), "a", {"n": 1}), session.sonic.give(cast(Any, link), "b", {"n": 2}))
+        assert [result.get("知らせ") for result in results(link)[-2:]] == ["窓が割れた", None]
+
+    asyncio.run(run())
+
+
+def test_a_model_whose_stream_ends_is_given_another_once_and_then_cannot_go_on(opened):
+    async def run():
+        room, socket = Room("r"), Socket()
+        room.members.append(Participant(cast(Any, socket), "A"))
+        session = Session(room, {}, server.arguments(["--sonic"]), None)
+        await session.sonic.open()
+        failing = asyncio.ensure_future(session.sonic.failed())
+        session.sonic.over_for(session.sonic.current, RuntimeError("broken"))
+        async with asyncio.timeout(2):
+            while len(opened) < 2 or session.sonic.current is not opened[1]:
+                await asyncio.sleep(0)
+            assert not failing.done()
+            session.sonic.over_for(session.sonic.current, None)  # again, at once
+            assert isinstance(await failing, RuntimeError)
+        await session.sonic.close()
+        await settled(session)
+        assert [link.closed for link in opened] == [True, True] and all(task.done() for task in session.sonic.tasks)
+
+    asyncio.run(run())
