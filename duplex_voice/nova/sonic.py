@@ -33,6 +33,8 @@ DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody 
 RENEW = 6.5 * 60  # seconds after which a stream is replaced: the model ends one at 8 minutes
 NOTES = 20  # things for the model to know that are kept until it asks for something
 CARRIED = 20.0  # seconds an answer brought to a new stream waits for that stream to ask for it
+QUIET = 4.0  # seconds nobody has said anything, before it is told of something that happens (happened)
+APART = float(os.environ.get("DUPLEX_SONIC_NOTICE_APART", "60"))  # seconds between two things it is so told of
 LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 
 
@@ -49,6 +51,7 @@ class Sonic:
         self.asks = 0  # the questions it has put to the expert
         self.notes: list[tuple[int, str]] = []  # what it is to be told (tell), numbered, until it next asks for something
         self.noted = 0  # how many it has been told in all
+        self.noticed = 0.0  # when it was last told of something as it happened (happened)
         self.giving = asyncio.Lock()
         self.said = 0  # the things it has said
         self.unit: object = None  # the voice of the one it is saying now
@@ -140,6 +143,43 @@ class Sonic:
         if len(self.notes) > NOTES:
             print(f"  (never told, more having come since: {self.notes[0][1]})", flush=True)
             del self.notes[0]
+
+    async def happened(self, text: str) -> None:
+        """Written to it as if said now, which it answers aloud: marked as a note, it says a word of its own about
+        what the note tells (not the note, nor an answer to it), and knows it from then on.
+
+        Only in a quiet moment, for it takes anything written to it while it speaks as being cut in on; and not
+        again for a while, or it would be talking to itself all the time. Otherwise let go by: the next will do."""
+        if self.args.sonic_notice != "aloud":
+            return
+        now, body, link = time.monotonic(), self.talk.body, self.current
+        if (
+            link is None
+            or link.gone
+            or link.fresh  # told the conversation so far, and not yet spoken to: it would answer that
+            or self.log.last_user() is None  # nobody has said anything yet
+            or self.hearing
+            or self.talk.waiting
+            or self.opus  # an answer of the expert's it has yet to say
+            or self.carried
+            or not self.on.attending
+            or self.on.playing(QUIET)
+            or now - max(body.last_talk, body.talk_until) < QUIET
+            or now - self.noticed < APART
+        ):
+            return
+        last, self.noticed = self.noticed, now
+        self.on.unasked()  # before it is written: its word may come at once
+        try:
+            await link.send(*wire.text("noticed-" + uuid.uuid4().hex[:8], "USER", f"<system-reminder>{text}</system-reminder>", interactive=True))
+        except Exception as error:  # noqa: BLE001 - that stream is over: it was not told
+            self.noticed = last
+            self.on.unasked(False)
+            print(f"  (not told what happened, its stream being over ({error}): {text})", flush=True)
+            return
+        print(f"  [noticed] {text}", flush=True)
+        self.log.happened(text)  # with what was said: what it says next is of this
+        self.on.tell(f"Nova Sonic was told: {text}")
 
     async def give(self, link: wire.Link, use: str, result: dict) -> None:
         """A tool's result, to the stream that asked; and with it what the model is to know (tell), which is told
@@ -278,6 +318,7 @@ class Sonic:
             return
         self.carried = {**given, "until": time.monotonic() + CARRIED}
         self.watching["wrote"], link.fresh = words, False
+        self.on.unasked(False)  # a question is put to it: what it says next is an answer
         print(f"  (put to the new stream again, to be given the answer there is: {words})", flush=True)
         try:
             await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", words, interactive=True))
@@ -341,6 +382,7 @@ class Sonic:
                         self.watching["turn"], self.watching["wrote"] = last["id"], question
                         print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
                         self.on.tell(f"Haiku: the expert was not asked; putting the question to the voice again: {question}")
+                        self.on.unasked(False)  # a question is put to it: what it says next is an answer
                         await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", question, interactive=True))
                     elif question:
                         print(f"  (the watcher's question came too late to be put: {question})", flush=True)

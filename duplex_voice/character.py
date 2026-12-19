@@ -246,9 +246,9 @@ class Body:
     """
 
     def __init__(self, send, note=None) -> None:
-        # ``note(line, kept)``: what happens to it, as it happens; ``kept``: something it did on the conversation's
-        # account, which belongs with what was said.
-        self.send, self.note = send, note or (lambda line, kept: None)
+        # ``note(line, kept, whim)``: what happens to it, as it happens; ``kept``: something it did on the
+        # conversation's account, which belongs with what was said; ``whim``: something it took up by itself.
+        self.send, self.note = send, note or (lambda line, kept, whim=False: None)
         sofa = PLACES["sofa"]
         self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
         self.place: str | None = None  # where it is going (or is): None, standing where it stopped
@@ -327,7 +327,7 @@ class Body:
             places = [k for k in PLACES if k != "front" and not (self._at(k) and self.arrived())]
             place = random.choice(places)
             act = random.choice([a for a in PLACES[place]["acts"] if a != "research"])
-            self.note(f"{self._going(act)}, of its own accord", False)
+            self.note(f"{self._going(act)}, of its own accord", False, True)
             await self._go(place, act, "life")
             walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there
             next_at = now + 3 * walk + 5 + random.random() * 6

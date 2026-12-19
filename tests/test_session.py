@@ -931,3 +931,83 @@ def test_the_pages_say_what_they_play_and_what_none_began_to_play_is_not_kept_as
         assert said["text"] == "まえに やあ ところで "
 
     asyncio.run(run())
+
+
+def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet_moment_and_not_often(opened, monkeypatch):
+    import time
+
+    from duplex_voice.nova import sonic
+
+    async def run(*args: str) -> tuple[Any, Link]:
+        session, _ = await begun(*args)
+        return session, opened[-1]
+
+    def notes(link: Link) -> list[str]:
+        return [e["textInput"]["content"] for e in link.sent if "textInput" in e and e["textInput"]["contentName"].startswith("noticed-")]
+
+    async def scenario():
+        session, link = await run()
+        body = session.talk.body
+        quiet = time.monotonic() - sonic.QUIET - 1
+        body.last_talk = body.talk_until = quiet
+        session.talk.happened("the creature headed to the window to look out, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert notes(link) == []  # nobody has said anything yet: it does not begin the talk
+        session.talk.heard("こんにちは")
+        body.last_talk = body.talk_until = quiet
+        session.sonic.opus = {"question": "q", "answer": "a", "after": 1}
+        session.talk.happened("the creature headed to the window to look out, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert notes(link) == []  # it has an answer of the expert's to say first
+        session.sonic.opus = False
+        link.fail = True
+        session.talk.happened("the creature headed to the window to look out, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert not session.state["unasked"] and not session.sonic.noticed and not session.turns[-1].get("events")  # not told: nothing says it was
+        link.fail = False
+        body.last_talk = body.talk_until = time.monotonic()
+        session.talk.happened("the creature headed to the window to look out, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert notes(link) == []  # someone has just spoken: let go by
+        body.last_talk = body.talk_until = time.monotonic() - sonic.QUIET - 1
+        session.talk.happened("the creature decided to write", True)  # what it did because it said so: not news to it
+        await asyncio.sleep(0.01)
+        assert notes(link) == []
+        session.talk.happened("the creature headed to the kitchen to make tea, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert notes(link) == ["<system-reminder>the creature headed to the kitchen to make tea, of its own accord</system-reminder>"]
+        assert session.state["unasked"]  # what it says of this is not an answer that was waited for
+        told: list[dict] = []
+
+        async def keep(data: dict, to: Any = None) -> None:
+            told.append(data)
+
+        monkeypatch.setattr(session.room, "send_json", keep)
+        directed: list[int] = []
+        monkeypatch.setattr(session.talk, "direct", lambda: directed.append(1))
+        await session.saying("お茶淹れてくるね")
+        assert not directed  # its body is already at what it speaks of: nothing is read into the words
+        assert [event["wait_ms"] for event in told if event["type"] == "session.output_transcript.delta"] == [None]
+        body.last_talk = body.talk_until = time.monotonic() - sonic.QUIET - 1
+        session.state["until"] = 0
+        session.talk.happened("the creature headed to the sofa to doze, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert len(notes(link)) == 1  # not again so soon
+        monkeypatch.setattr(sonic, "APART", 0.0)
+        session.talk.happened("the creature headed to the sofa to doze, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert len(notes(link)) == 2
+        session.speech(False)
+        assert not session.state["unasked"]  # what follows a person's words is an answer again
+        session.unasked()
+        await session.sonic.bring({"question": "q", "answer": "a", "after": 1})
+        assert not session.state["unasked"]  # and so is what follows a question put to it in writing
+        # And where it is asked not to be:
+        session, link = await run("--sonic-notice", "quiet")
+        session.talk.heard("こんにちは")
+        session.talk.body.last_talk = session.talk.body.talk_until = time.monotonic() - sonic.QUIET - 1
+        session.talk.happened("the creature headed to the kitchen to make tea, of its own accord", False, True)
+        await asyncio.sleep(0.01)
+        assert notes(link) == []
+
+    asyncio.run(scenario())

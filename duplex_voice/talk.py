@@ -56,6 +56,7 @@ class Talk:
         # Where the creature is, the same on every page; and what has happened to it lately (seen).
         self.body = character.Body(send, self.happened)
         self.journal: deque[tuple[float, str]] = deque(maxlen=JOURNAL)
+        self.noticed: Callable[[str], object] = lambda line: None
         self.director = character.Director(self.directed) if haiku else None
         self.turn = 0  # the last turn of a user's that the voice itself heard (other ears may hear more)
         # the one of those in which the voice last named, through its tool, something for the creature to do; a face for it
@@ -94,10 +95,12 @@ class Talk:
         self.body.heard()
         return turn
 
-    def saying(self, text: str, end: str = "") -> dict:
-        """What the voice is about to say: kept (with ``end`` after it), read for something to go and do, and said."""
+    def saying(self, text: str, end: str = "", aside: bool = False) -> dict:
+        """What the voice is about to say: kept (with ``end`` after it), read for something to go and do, and said.
+        ``aside``: a word about what its body has just taken up by itself, which is not read for anything to do."""
         turn = self.note("assistant", text + end)
-        self.direct()
+        if not aside:
+            self.direct()
         self.body.said(text)
         return turn
 
@@ -113,12 +116,15 @@ class Talk:
 
     # ---- the creature
 
-    def happened(self, line: str, kept: bool) -> None:
+    def happened(self, line: str, kept: bool, whim: bool = False) -> None:
         """Something has happened to the creature (Body's ``note``): for the voice when it looks around, and, what it
-        did on the conversation's account, kept with what was said."""
+        did on the conversation's account, kept with what was said. What it took up by itself (``whim``) is for
+        whoever would have the voice notice it (``noticed``)."""
         self.journal.append((time.monotonic(), line))
         if kept:
             self.log.happened(line)
+        if whim:
+            self.noticed(line)
 
     def seen(self) -> dict:
         """What a tool's result tells the voice of its body and the room: what has happened since it was last told,

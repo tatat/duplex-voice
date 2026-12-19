@@ -81,6 +81,10 @@ class Listener(Protocol):
     def think(self, question: str) -> AsyncGenerator[str]:
         """The expert's answer to ``question``, a part at a time."""
 
+    def unasked(self, on: bool = True) -> None:
+        """What the engine says next is said of its own accord, not in answer to anyone: no wait is counted for it.
+        Until a person's utterance is next over, or the engine is put a question some other way (``on`` false)."""
+
     async def hold(self) -> None:
         """The expert is being asked and the engine says nothing meanwhile: the conversation plays a holding phrase."""
 
@@ -150,6 +154,12 @@ class Speaker(Protocol):
 
         It may come to know it later than now (Nova Sonic: with the result of the next tool it calls). What has not
         been delivered when the conversation closes is dropped."""
+
+    async def happened(self, text: str) -> None:
+        """Something has just happened in the room, which the engine may say a word about, as one who notices it.
+
+        Of this moment only: an engine that cannot be told now, or cannot be told without a way of its own to speak
+        of it, lets it go by."""
 
     async def renew(self) -> None:
         """``Listener.brief`` has changed: begin again with it, keeping the conversation."""
