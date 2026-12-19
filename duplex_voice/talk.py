@@ -4,8 +4,9 @@ words (Memory), the creature in the pages' room and what happens to it (characte
 Whatever talks (Nova Sonic, GPT-Live, the fast model with ears and a mouth of its own) tells this what goes on,
 as a speech model would put it: someone was heard (``heard``), something is about to be said (``saying``), a tool was
 called (``used``), the expert is being asked (``asking``, ``think``). What follows from it is done here, once: the
-creature is moved, on the voice's words (Haiku: Director) or by the voice's own tool; what happens to it is written
-down, for the voice to be told when it looks around (``seen``) and kept with what was said; and the transcript
+creature is moved, on the voice's words (Haiku: Director) or by the voice's own tool; what it does on the talk's
+account is kept with what was said, and the voice is told what has happened to it when it looks around (``seen``);
+and the transcript
 anyone is shown (``script``) is this one.
 """
 
@@ -15,14 +16,13 @@ import asyncio
 import contextlib
 import json
 import time
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
 from . import character, expert, transcript
 from .memory import Memory
 from .transcript import Speaker, Transcript
 
-# What has happened to the creature, as the voice is told it: so many lines at most, none older than so many seconds.
+# What the creature has taken up, as the voice is told it: so many lines at most, none older than so many seconds.
 JOURNAL = 8
 FRESH = 180.0
 
@@ -53,9 +53,7 @@ class Talk:
         self.log = Transcript(clock or (lambda who: 0.0), turns)
         self.turns = self.log.turns
         self.memory = Memory(self.log, self.many, tell or (lambda *said, **how: None), *digest) if digest else None
-        # Where the creature is, the same on every page; and what has happened to it lately (seen).
-        self.body = character.Body(send, self.happened)
-        self.journal: deque[tuple[float, str]] = deque(maxlen=JOURNAL)
+        self.body = character.Body(send, self.happened)  # where the creature is, the same on every page
         self.noticed: Callable[[str], object] = lambda line: None
         self.director = character.Director(self.directed) if haiku else None
         self.turn = 0  # the last turn of a user's that the voice itself heard (other ears may hear more)
@@ -116,14 +114,12 @@ class Talk:
 
     # ---- the creature
 
-    def happened(self, line: str, kept: bool, whim: bool = False) -> None:
-        """Something has happened to the creature (Body's ``note``): for the voice when it looks around, and, what it
-        did on the conversation's account, kept with what was said. What it took up by itself (``whim``) is for
-        whoever would have the voice notice it (``noticed``)."""
-        self.journal.append((time.monotonic(), line))
-        if kept:
+    def happened(self, line: str, why: str) -> None:
+        """The creature has taken something up (Body's ``note``). What it did because the voice said so is kept with
+        what was said; what it took up by itself is for whoever would have the voice notice it (``noticed``)."""
+        if why == "said":
             self.log.happened(line)
-        if whim:
+        elif why == "whim":
             self.noticed(line)
 
     def seen(self) -> dict:
@@ -135,7 +131,7 @@ class Talk:
             seconds = int(now - at)
             return f"{seconds // 60} min ago" if seconds >= 60 else f"{max(seconds, 1)} s ago"
 
-        lines = [f"{ago(at)}: {line}" for at, line in self.journal if at > max(self.told, now - FRESH)]
+        lines = [f"{ago(at)}: {line}" for at, line in self.body.since(max(self.told, now - FRESH))[-JOURNAL:]]
         self.told = now
         return {"situation": "\n".join([*lines, f"now: {self.body.now()}"])}
 

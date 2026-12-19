@@ -6,8 +6,8 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
+from duplex_voice import character, server
 from duplex_voice import conversation as conversation_module
-from duplex_voice import server
 from duplex_voice.conversation import Conversation, Options
 from duplex_voice.speaker import Brief, Speaker, Unsupported
 from duplex_voice.talk import Talk
@@ -182,10 +182,10 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         written["move"] = {"type": "character", "do": "tea"}
         made, room = await begun(Recognizer())
         talk = room.talk
-        assert not talk.body.last_talk
+        of = lambda kind: [event for event in talk.body.history if isinstance(event, kind)]  # noqa: E731
+        assert not of(character.Heard)
         await turn(made)
-        heard = talk.body.last_talk
-        assert heard and not talk.body.talk_until  # spoken to: when is kept, for how long it stays at what it went to do
+        assert of(character.Heard) and not of(character.Said)  # spoken to: when is kept, for how long it stays at what it went to do
         # The model is told where its body is, with what was said; what is kept of the conversation is the words alone.
         assert written["told"][-1]["content"] == "今日はいい天気だね\n<system-reminder>Your body now: at the sofa; doing: read a book</system-reminder>"
         assert made.history[-1] == {"role": "user", "content": "今日はいい天気だね"} and talk.turns[-1]["text"] == "今日はいい天気だね"
@@ -193,13 +193,13 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         count = len(room.creature())  # nothing said yet, as far as a page has played
         made.played(unit, False)
         await asyncio.sleep(0)
-        assert talk.body.talk_until > heard and talk.turns[-1]["text"] == "そうだね。"  # as it begins to be heard
+        assert of(character.Said) and talk.turns[-1]["text"] == "そうだね。"  # as it begins to be heard
         # Haiku reads what was said for something to go and do, and that is done, and kept with what was said.
         async with asyncio.timeout(2):
             while talk.director and talk.director.busy:
                 await asyncio.sleep(0)
         told = room.creature()
-        assert len(told) > count and (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
+        assert len(told) > count and (told[-1]["to"], told[-1]["act"], told[-1]["why"]) == ("kitchen", "tea", "said")
         assert [t["text"] for t in written["directed"][0]] == ["今日はいい天気だね", "そうだね。"]
         assert talk.turns[-1]["events"] == ["the creature headed to the kitchen to make tea"]
         # A piece of a phrase that comes without words (the rest of one being made) is nothing said.
@@ -211,10 +211,10 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         guess = conversation_module.Draft(AUDIO)
         async with made._desk(guess):
             await asyncio.sleep(0)
-            assert room.creature()[-1]["mode"] == "away" and not talk.waiting  # a guess: nobody is asked yet
+            assert room.creature()[-1]["why"] == "said" and not talk.waiting  # a guess: nobody is asked yet
             guess.committed.set()
             async with asyncio.timeout(2):
-                while room.creature()[-1]["mode"] != "think":
+                while room.creature()[-1]["why"] != "asked":
                     await asyncio.sleep(0)
             assert room.creature()[-1]["to"] == "desk" and talk.waiting == 1
         assert not talk.waiting and not talk.body.thinking

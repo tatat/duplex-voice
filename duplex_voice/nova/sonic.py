@@ -152,7 +152,7 @@ class Sonic:
         again for a while, or it would be talking to itself all the time. Otherwise let go by: the next will do."""
         if self.args.sonic_notice != "aloud":
             return
-        now, body, link = time.monotonic(), self.talk.body, self.current
+        now, link = time.monotonic(), self.current
         if (
             link is None
             or link.gone
@@ -164,7 +164,7 @@ class Sonic:
             or self.carried
             or not self.on.attending
             or self.on.playing(QUIET)
-            or now - max(body.last_talk, body.talk_until) < QUIET
+            or now - self.talk.body.talked() < QUIET
             or now - self.noticed < APART
         ):
             return
