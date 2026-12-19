@@ -143,14 +143,6 @@ def test_a_new_stream_is_told_the_last_turns_the_users_first():
     assert len(transcript.history(long)) == transcript.REMEMBERED and transcript.history(long)[-1]["text"] == str(len(long) - 1)
 
 
-def test_the_script_has_what_the_expert_was_asked_and_answered():
-    script = transcript.script(
-        [{"role": "user", "text": "高さは"}, {"role": "assistant", "text": "三千七百メートル", "asked": [{"question": "富士山の高さ", "answer": "3776m"}]}]
-    )
-    assert "<user>高さは</user>" in script and '<tool_use name="ask_expert">{"question": "富士山の高さ"}</tool_use>' in script
-    assert script.index("<tool_result>") < script.index("<assistant>")
-
-
 def test_of_what_happens_in_one_turn_the_last_is_kept():
     log = Transcript(lambda who: 0.0)
     log.happened("before anything was said")  # nothing to keep it with

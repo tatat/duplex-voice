@@ -34,6 +34,7 @@ FRAME = 24000  # bytes of the voice in one message to the page: half a second
 OUTSTANDING = 100  # units of the voice, and things said, kept waiting for a page to report having played them
 GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
+LINGER = 4.0  # seconds without a word after an exchange in a meeting, after which the gate closes (if the model has not stepped back by itself)
 TRAIL = 0.6  # seconds of quiet after which one's microphone is no longer passed on to the others: its voice, and not its silence
 
 
@@ -81,18 +82,14 @@ class Session:
         self.members = self.room.members
         self.people: dict[str, Participant] = {}  # everyone who has been in the room, by id: their turns are closed on their own clocks
         self.floor: dict = {"p": None, "was": None}  # whose microphone the model hears now, and last
-        # What is done with one's short sounds while the voice plays is Nova Sonic's to need: it stops at any sound.
-        self.asides_how = self.args.sonic_asides if self.args.sonic else "pass"
-        self.asides = [Asides(kept=self.asides_how == "keep")]  # of whoever has the floor
+        self.asides = [Asides()]  # of whoever has the floor
 
         # What the conversation is, whoever talks (talk.py): the transcript, for Opus and for the next stream, and
         # what is kept of its older turns in fewer words; the creature in the pages' room, the same on every page.
-        # Who moves it: Haiku on what the voice says, the voice itself through its tool (--sonic-body sonic), or
-        # both: what the voice names in a turn is the voice's, and Haiku adds what it left unnamed.
+        # Haiku moves it, on what the voice says.
         digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
         self.talk = Talk(
             self.room.send_json,
-            haiku=not self.args.sonic or self.args.sonic_body in ("haiku", "both"),
             digest=(digest_over, keep),
             clock=lambda who: self.people[who].at() if who in self.people else 0.0,
             turns=transcript.seeded(),
@@ -126,7 +123,9 @@ class Session:
         self.acked = False  # a page has said what it plays
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
         self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0}
-        self.over = self.asides_how == "over"
+        # Nova Sonic stops at any sound, and what it had begun to say is gone from its side: it is said to the end over
+        # one's short sounds (asides), and put down for a sound that lasts. The other engines put their own voice down.
+        self.over = bool(self.args.sonic)
 
         # A page that exchanges its voice with the engine by itself (WebRTC): its offer, and the engine's answer to it.
         self.offer: str | None = self.asked["sdp"] if isinstance(self.asked.get("sdp"), str) else None
@@ -276,7 +275,7 @@ class Session:
         if p:
             self.floor["was"], p.quiet = p, 0.0
             self.engine.facing(p)
-            self.asides[0] = Asides(kept=self.asides_how == "keep")
+            self.asides[0] = Asides()
         if self.room.many:
             print(f"floor: {p.name if p else 'nobody'}", flush=True)
             self.present()
@@ -763,17 +762,14 @@ class Session:
             if len(self.members) > 1 and p.quiet > RELEASE and not self.engine.hearing:
                 self.give(None)  # after this frame
         playing = time.monotonic() < self.state["until"]
-        frames = self.asides[0].feed(data, playing)
-        if self.asides_how != "keep":
-            frames = [data]  # the model hears everything; "over": the asides are only told from interruptions
+        self.asides[0].feed(data, playing)
         if self.asides[0].meant:
-            # More than an aside: the voice stops now, before the model has even heard why.
+            # More than an aside: the voice is put down now, without waiting for the model to say it was cut in on.
             self.asides[0].meant = False
-            if playing and self.asides_how != "pass":
+            if playing and self.over:
                 await self.hush()
-        for frame in frames:
-            await self.engine.hear(frame)
-            self.mark("the first frame to the model")
+        await self.engine.hear(data)  # the model hears everything
+        self.mark("the first frame to the model")
 
     async def regate(self, on: bool) -> None:
         """A meeting from here on (the model answers only when named), or a conversation with one person again."""
@@ -885,7 +881,7 @@ class Session:
         """A tool the model called that is done at once: the creature's, or (in a meeting) to step back."""
         if name == prompts.LEAVE:
             return await self.step_back(content)
-        return await self.talk.used(name, content)
+        return self.talk.used(name)
 
     async def step_back(self, content: object) -> dict | None:
         """The model takes the exchange to be over, or the words not to be for it: it hears no more until it is named again."""
@@ -977,12 +973,12 @@ class Session:
             if not self.names:
                 continue
             busy = self.talk.waiting or self.engine.busy or self.engine.hearing
-            if self.gate["open"] and not busy and time.monotonic() - max(self.gate["touched"], self.state["until"]) > self.args.sonic_gate_linger:
+            if self.gate["open"] and not busy and time.monotonic() - max(self.gate["touched"], self.state["until"]) > LINGER:
                 self.gate["open"] = False
                 self.shut()
                 print("gate closed", flush=True)
                 self.tell("The exchange is over: only listening again")
-            elif not self.gate["open"] and not self.gate["opening"] and not busy and self.args.sonic_gate_spare:
+            elif not self.gate["open"] and not self.gate["opening"] and not busy:
                 quiet = all(p.at() - p.ear["reach"] > 1.5 and not p.ear["partial"] for p in self.members if p.ears)
                 if quiet:
                     try:

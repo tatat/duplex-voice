@@ -152,8 +152,6 @@ class Sonic:
         again for a while, or it would be talking to itself all the time. What it is written is not this one thing
         but all that has happened to its body since it was last told, and how things are now (as a tool's result
         tells it: Talk.seen): what was not the moment to speak of, it comes to know with the next that is."""
-        if self.args.sonic_notice != "aloud":
-            return
         now, link = time.monotonic(), self.current
         if (
             link is None
@@ -216,12 +214,13 @@ class Sonic:
         brief = self.on.brief()  # as things stand once it is open: who is in the room may have changed meanwhile
         self.own_voice = brief.own_voice
         past: list[dict] = []
-        how = self.args.sonic_history
-        for index, turn in enumerate(history if how != "script" else []):
+        # The API's own history has two voices and nothing else: told that way alone, a new stream sees questions
+        # answered offhand, and takes to answering offhand. So what else happened is noted with the user's words.
+        for index, turn in enumerate(history):
             said = turn["text"]
-            if how == "reminder" and turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
+            if turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
                 said += "\n<system-reminder>ask_expert was called for this, and the answer it brought was said.</system-reminder>"
-            if how == "reminder" and turn["role"] == "user" and (events := transcript.after(history, index)):
+            if turn["role"] == "user" and (events := transcript.after(history, index)):
                 # Put with the user's words, as the note above is: a note in its own would be its to say again.
                 said += f"\n<system-reminder>What happened in the room after this: {'; '.join(events)}.</system-reminder>"
             past += wire.text(f"past-{index}", "USER" if turn["role"] == "user" else "ASSISTANT", said)
@@ -240,8 +239,6 @@ class Sonic:
                     {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]},
                 )
             )
-        if self.args.sonic_body in ("sonic", "both"):
-            tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
         # Its body moves by itself too, whoever else moves it: it can find out where it is and what it has been doing.
         tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
         await self._begin(
@@ -249,7 +246,7 @@ class Sonic:
             {
                 "sessionStart": {
                     "inferenceConfiguration": {"maxTokens": 1024, "topP": 0.9, "temperature": 0.7},
-                    "turnDetectionConfiguration": {"endpointingSensitivity": self.args.sonic_endpointing},
+                    "turnDetectionConfiguration": {"endpointingSensitivity": "LOW"},
                 }
             },
             {
@@ -265,11 +262,10 @@ class Sonic:
                 "system",
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
-                + (character.BODY if self.args.sonic_body == "haiku" else character.BODY_TOOL)
+                + character.BODY
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
                 + (prompts.ROOM if brief.many else "")
-                + (transcript.script(history) if how == "script" and history else "")
                 + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else ""),
             ),
             *past,

@@ -68,7 +68,7 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
         def __init__(self, brief: Brief) -> None:
             async def send(state) -> None: ...
 
-            self.talk, self.given = Talk(send, haiku=False), brief
+            self.talk, self.given = Talk(send), brief
             self.said: list[tuple] = []
             self.works: list[asyncio.Future] = []
 

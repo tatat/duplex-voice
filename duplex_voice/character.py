@@ -3,7 +3,7 @@ and the pages are told (Body): they draw it, and decide nothing.
 
 What it goes and does on its words is the fast model's to say: after each thing the voice says, Haiku reads the last
 few turns and names something to do, and a face, or nothing (Director). The voice models are given no
-tool for it, so that their timing stays their own (but for Nova Sonic, where asked: OWN).
+tool for it, so that their timing stays their own.
 
 The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
 here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
@@ -40,17 +40,13 @@ def _doable() -> str:
     return "\n".join(f"{act}: {label}（{place['name']}）" for place in PLACES.values() for act, label in place["acts"].items())
 
 
-def _description(whose: str) -> str:
-    return (
-        f"部屋の中にいる{whose}体で何かをする。すること、表情を、合うものだけ指定する。何もしないなら何も指定しない。"
-        "することを指定すると、体はそれをする場所へ行く。\nすること:\n"
-        + _doable()
-        + "\n表情: "
-        + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
-    )
-
-
-DESCRIPTION = _description("assistant の")
+DESCRIPTION = (
+    "部屋の中にいる assistant の体で何かをする。すること、表情を、合うものだけ指定する。何もしないなら何も指定しない。"
+    "することを指定すると、体はそれをする場所へ行く。\nすること:\n"
+    + _doable()
+    + "\n表情: "
+    + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
+)
 SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -60,9 +56,7 @@ SCHEMA: dict[str, object] = {
 }
 TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
-# For a voice that moves the creature itself (Nova Sonic with --sonic-body sonic, both): the same tool, as its own.
-OWN = _description("自分の")
-# And one by which Nova Sonic finds out how things are with its body, which moves by itself whoever else moves it:
+# One by which Nova Sonic finds out how things are with its body, which moves by itself whoever else moves it:
 # nothing can be written into its conversation without its answering aloud, but what a tool it called comes back
 # with, it knows. What comes back is what has happened since it was last told, as it was written down, and how
 # things are now (Talk.seen).
@@ -97,11 +91,6 @@ BODY = (
     + "、".join(label for key, place in PLACES.items() for act, label in place["acts"].items() if act != "research" and key != "front")
     + "は本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。"
     "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
-)
-# The same, for a voice that moves itself.
-BODY_TOOL = BODY.replace(
-    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。",
-    "体は do_action で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。",
 )
 
 
@@ -161,20 +150,19 @@ class Director:
 
     def __init__(self, send) -> None:
         self.send, self.busy = send, False
-        self.next: tuple[list[dict], int | None] | None = None  # what was said meanwhile, to be looked at next
-        self.of: int | None = None  # which turn what is being sent was asked about, as whoever asked numbers them
+        self.next: list[dict] | None = None  # what was said meanwhile, to be looked at next
         self.asking: asyncio.Task | None = None
         self.closed = False
 
-    def said(self, turns: list[dict], of: int | None = None) -> None:
+    def said(self, turns: list[dict]) -> None:
         if self.closed:
             return
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
         if self.busy:
-            self.next = (recent, of)
+            self.next = recent
             return
         self.busy = True
-        self.asking = asyncio.ensure_future(self._run((recent, of)))
+        self.asking = asyncio.ensure_future(self._run(recent))
 
     async def close(self) -> None:
         """Nothing is asked, and nothing told, from here on."""
@@ -183,10 +171,9 @@ class Director:
             self.asking.cancel()
             await asyncio.gather(self.asking, return_exceptions=True)
 
-    async def _run(self, asked: tuple[list[dict], int | None] | None) -> None:
+    async def _run(self, recent: list[dict] | None) -> None:
         try:
-            while asked:
-                recent, of = asked
+            while recent:
                 began = time.monotonic()
                 try:
                     moved = await direct(recent)
@@ -199,11 +186,10 @@ class Director:
                         flush=True,
                     )
                     try:
-                        self.of = of
                         await self.send(moved)
                     except Exception as error:  # noqa: BLE001 - nor does what was said meanwhile wait behind it
                         print(f"  (the creature's move was not told: {error})", flush=True)
-                asked, self.next = self.next, None
+                recent, self.next = self.next, None
         finally:
             self.busy = False
 
@@ -322,11 +308,11 @@ class Body:
 
     # ---- what the history says
 
-    def walk(self, upto: int | None = None) -> Walk:
-        """The walk it is on, or has ended (as of the first ``upto`` things that happened). Something else to do at
-        the place it is at, or is going to, is no new walk: the one there is goes on."""
+    def walk(self) -> Walk:
+        """The walk it is on, or has ended. Something else to do at the place it is at, or is going to, is no new
+        walk: the one there is goes on."""
         walk: Walk | None = None
-        for event in self.history[:upto]:
+        for event in self.history:
             if not isinstance(event, Did):
                 continue
             if walk is None:  # where it begins
@@ -383,13 +369,10 @@ class Body:
             return f"at {AT[walk.did.place]}; doing: {DID[walk.did.act]}"
         return f"walking to {AT[walk.did.place]}; to do there: {DID[walk.did.act]}"
 
-    def told(self, index: int) -> str:
-        """What it took up (the thing that happened at ``index``, a Did), in words."""
-        did = self.history[index]
-        assert isinstance(did, Did)
-        if not index:
+    def told(self, did: Did, before: Did | None) -> str:
+        """What it took up, in words (``before``: what it was doing till then; None: it is where it was to begin with)."""
+        if before is None:
             return f"the creature was at {AT[did.place]}, to {DID[did.act]}"
-        before = self.walk(index).did
         if did.why == "asked":
             return "the creature headed to the desk to look something up while the expert's answer is waited for"
         if did.place == before.place:
@@ -400,13 +383,21 @@ class Body:
 
     def since(self, at: float) -> list[tuple[float, str]]:
         """What it has taken up since ``at``: when, and in words."""
-        return [(event.at, self.told(index)) for index, event in enumerate(self.history) if isinstance(event, Did) and event.at > at]
+        lines: list[tuple[float, str]] = []
+        before: Did | None = None
+        for event in self.history:
+            if isinstance(event, Did):
+                if event.at > at:
+                    lines.append((event.at, self.told(event, before)))
+                before = event
+        return lines
 
     # ---- what happens
 
     async def _took(self, act: str, why: str, stay: float = 0.0) -> None:
-        self.history.append(Did(time.monotonic(), act, why, stay))
-        self.note(self.told(len(self.history) - 1), why)
+        did, before = Did(time.monotonic(), act, why, stay), self.walk().did
+        self.history.append(did)
+        self.note(self.told(did, before), why)
         await self.send(self.state())
 
     async def live(self) -> None:

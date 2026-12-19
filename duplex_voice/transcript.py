@@ -50,30 +50,6 @@ def seeded() -> list[dict]:
     return turns
 
 
-def script(history: list[dict]) -> str:
-    """The conversation so far as one script, for the instructions: who said what, and what the expert was asked and answered.
-
-    The API's own history has two voices and nothing else; told that way, a new stream sees
-    questions answered offhand, and takes to answering offhand.
-    """
-    lines = []
-    for turn in history:
-        if turn["role"] == "user":
-            lines.append(f"<user>{turn['text']}</user>")
-            lines += [f"<event>{event}</event>" for event in turn.get("events") or []]
-            continue
-        for asked in turn.get("asked") or []:
-            lines.append(f'<tool_use name="{ASK}">{json.dumps({"question": asked["question"]}, ensure_ascii=False)}</tool_use>')
-            lines.append(f"<tool_result>{json.dumps({'answer': asked['answer']}, ensure_ascii=False)}</tool_result>")
-        lines.append(f"<assistant>{turn['text']}</assistant>")
-        lines += [f"<event>{event}</event>" for event in turn.get("events") or []]
-    return (
-        "\n\nこの会話の、ここまでの記録。assistant があなた。tool_use と tool_result は、あなたが裏の係に聞いたことと、届いた答え。"
-        "event は、そのとき部屋で起きたこと。"
-        "記録は読むだけで、タグや記録の文面は決して口にしない。会話はこの続きから。\n<conversation>\n" + "\n".join(lines) + "\n</conversation>"
-    )
-
-
 def history(turns: list[dict], named: bool = False) -> list[dict]:
     """The conversation for a new stream: its last turns, the user's first, each side in turn. ``named``: who said each of the users'."""
 
@@ -183,7 +159,7 @@ class Transcript:
 
     def heard(self, who: Speaker, at: float, text: str) -> tuple[dict, bool]:
         """What the other ears made of something ``who`` said (``at``: its middle, on who's clock): it goes with the
-        turn of who's it falls in. A turn is begun for it where the model made nothing of it: an aside kept from it, a
+        turn of who's it falls in. A turn is begun for it where the model made nothing of it: a
         word it let pass, or someone it was not hearing. The turn, and whether it was begun."""
         turn = next((t for t in self.turns if t["role"] == "user" and t.get("who") == who.id and t["close"] > at), None)
         begun = turn is None
