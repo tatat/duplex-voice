@@ -157,7 +157,7 @@ resource "aws_iam_role_policy" "runtime" {
         Action   = "bedrock-agentcore:InvokeWebSearch"
         Resource = "arn:aws:bedrock-agentcore:${var.region}:aws:tool/web-search.v1"
       },
-      ], [
+      ], local.files_statements, [
       # A token from AWS STS saying who this is, traded for Anthropic's (anthropic.tf).
       for _ in local.federated : { Sid = "Federation", Effect = "Allow", Action = "sts:GetWebIdentityToken", Resource = "*" }
     ])
@@ -186,7 +186,7 @@ resource "aws_bedrockagentcore_agent_runtime" "app" {
 
   environment_variables = merge({
     AWS_REGION    = var.region
-    DUPLEX_ARGS   = var.app_args
+    DUPLEX_ARGS   = "${var.app_args} --files s3://${aws_s3_bucket.files.bucket} --code-interpreter"
     VOICEVOX_ARGS = var.voicevox_args
     # VOICEVOX as a Lambda function (voicevox_lambda.tf): the Runtime's 2 vCPUs read slower than they speak.
     DUPLEX_TTS_URL = aws_lambda_function_url.voicevox["arm64"].function_url
