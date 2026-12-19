@@ -96,7 +96,7 @@ class Sonic:
                 return reason or RuntimeError("the stream keeps ending")
             recovered = time.monotonic()
             print(f"sonic stream ended by itself ({why(reason)}): starting another", flush=True)
-            self.on.tell("接続が切れたので、つなぎ直している", "renew")
+            self.on.tell("The stream was lost: connecting again", "renew")
             try:
                 await self.switch()
             except Exception as error:  # noqa: BLE001
@@ -147,7 +147,7 @@ class Sonic:
         async with self.giving:  # one at a time: two results being given at once would both carry the same notes
             notes = list(self.notes)
             if notes:
-                result = {**result, "知らせ": "\n".join(text for _, text in notes)}
+                result = {**result, "notices": "\n".join(text for _, text in notes)}
             await link.send(*wire.tool_result(use, result, "tool-" + uuid.uuid4().hex[:8]))
             if notes:
                 self.notes = [note for note in self.notes if note[0] > notes[-1][0]]
@@ -175,10 +175,10 @@ class Sonic:
         for index, turn in enumerate(history if how != "script" else []):
             said = turn["text"]
             if how == "reminder" and turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
-                said += "\n<system-reminder>この発言には ask_expert を呼んで、届いた答えを伝えた。</system-reminder>"
+                said += "\n<system-reminder>ask_expert was called for this, and the answer it brought was said.</system-reminder>"
             if how == "reminder" and turn["role"] == "user" and (events := transcript.after(history, index)):
                 # Put with the user's words, as the note above is: a note in its own would be its to say again.
-                said += f"\n<system-reminder>この発言のあとに部屋で起きたこと：{'。'.join(events)}。</system-reminder>"
+                said += f"\n<system-reminder>What happened in the room after this: {'; '.join(events)}.</system-reminder>"
             past += wire.text(f"past-{index}", "USER" if turn["role"] == "user" else "ASSISTANT", said)
         tools = [
             wire.tool(
@@ -340,7 +340,7 @@ class Sonic:
                     ):
                         self.watching["turn"], self.watching["wrote"] = last["id"], question
                         print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
-                        self.on.tell(f"Haiku: 裏の係に聞いていなかったので、聞き直させた: {question}")
+                        self.on.tell(f"Haiku: the expert was not asked; putting the question to the voice again: {question}")
                         await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", question, interactive=True))
                     elif question:
                         print(f"  (the watcher's question came too late to be put: {question})", flush=True)
@@ -498,7 +498,7 @@ class Sonic:
                 f"sonic stream renewed at {int(time.monotonic() - self.began)} s, with {len(history)} turns{' and a summary' if summary else ''}",
                 flush=True,
             )
-            self.on.tell(f"接続をつなぎ直した（直近 {len(history)} 発言{'と要約' if summary else ''}を引き継ぎ）", "renew", done=True)
+            self.on.tell(f"Stream renewed (carrying the last {len(history)} turns{' and a summary' if summary else ''})", "renew", done=True)
         self.on.aside(self.retire(old))
         return True
 
@@ -517,7 +517,7 @@ class Sonic:
         while True:
             await asyncio.sleep(every)
             patience = time.monotonic() + 60
-            self.on.tell("接続のつなぎ直しを待っている（会話の切れ目で行う）", "renew")
+            self.on.tell("Waiting to renew the stream (at a gap in the talk)", "renew")
             try:
                 while True:
                     while time.monotonic() < patience and (self.talk.waiting or self.opus or self.hearing or self.on.playing(0.5)):
@@ -527,7 +527,7 @@ class Sonic:
                     print("  (the conversation went on while a new stream was being opened: trying again)", flush=True)
             except Exception as error:  # noqa: BLE001 - the old stream goes on for as long as it lasts
                 print(f"sonic stream not renewed: {error}", flush=True)
-                self.on.tell(f"つなぎ直せなかった（今の接続を使い続ける）: {error}", "renew", done=True)
+                self.on.tell(f"Could not renew the stream (the present one stays in use): {error}", "renew", done=True)
 
     async def expert(self, use: dict, link: wire.Link) -> None:
         """Opus answers what the model asked, as the tool's result.
@@ -554,11 +554,11 @@ class Sonic:
             if brought and time.monotonic() < brought["until"]:
                 # Asked already, of a stream that is gone, and answered: this stream was put the question to be given it.
                 question, after = brought["question"], brought["after"]
-                self.on.tell(f"Opus の答えは届いている。Nova Sonic に渡す: {question}", key)
+                self.on.tell(f"Opus has answered already; giving it to Nova Sonic: {question}", key)
                 answer = asyncio.get_running_loop().create_future()
                 answer.set_result(brought["answer"])
             else:
-                self.on.tell(f"Opus に質問: {question}", key)
+                self.on.tell(f"Asking Opus: {question}", key)
                 answer = self.on.spawn(_whole(self.on.think(question)))  # ends with the conversation, as this does
                 brought = None
             if not brought:
@@ -568,7 +568,7 @@ class Sonic:
                 await asyncio.sleep(float(os.environ.get("DUPLEX_EXPERT_DELAY", "0")))  # for trying out a slow answer
             if link is not self.current:
                 print("  (the answer came after the stream that asked was replaced: brought to the one there is now)", flush=True)
-                self.on.tell("Opus の答えが届いたが、つなぎ直しと重なった。今の接続に聞き直させて伝える", key, done=True)
+                self.on.tell("Opus answered as the stream was renewed: the new stream is made to ask again, and says it", key, done=True)
                 self.on.spawn(self.bring({"question": question, "answer": found, "after": after}))
                 return
             # Marked before it is given, for the model may begin to say it at once; unmarked if it could not be given.
@@ -578,9 +578,9 @@ class Sonic:
             except BaseException:
                 if self.opus is given:
                     self.opus = False
-                self.on.tell("Opus の答えが届いたが、Nova Sonic に渡せなかった", key, done=True)
+                self.on.tell("Opus answered, but the answer could not be given to Nova Sonic", key, done=True)
                 raise
-            self.on.tell("Opus の答えが届いた。Nova Sonic が伝える", key, done=True)
+            self.on.tell("Opus answered; Nova Sonic says it", key, done=True)
 
     async def address(self, who: Any, before: Callable[[], None], tape: Callable[[float], list[tuple[float, bytes]]], after: float, check: Callable[[], None]):
         """``who`` has named the model in a meeting: it is given who's microphone from where that utterance began

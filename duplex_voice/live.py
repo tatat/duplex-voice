@@ -273,7 +273,7 @@ class Live:
                         self.on.spawn(self._delegated(delegation["id"]))
                 elif kind == "error":
                     print(f"live session error: {json.dumps(event.get('error'), ensure_ascii=False)[:300]}", flush=True)
-                    self.on.tell(f"GPT-Live からエラーが届いた: {str((event.get('error') or {}).get('message'))[:200]}")
+                    self.on.tell(f"GPT-Live sent an error: {str((event.get('error') or {}).get('message'))[:200]}")
                 elif kind == "session.closed":
                     await self._said()
                     self._over(RuntimeError(f"GPT-Live がセッションを閉じた（{event.get('reason')}）"))
@@ -293,7 +293,7 @@ class Live:
     async def _delegated(self, delegation: str) -> None:
         """A question handed over: the expert answers from the record, and each part is passed on as it comes."""
         key, asked = f"ask-{delegation}", {"question": "", "answer": ""}
-        self.on.tell("Opus に質問している", key)
+        self.on.tell("Asking Opus", key)
         try:
             async with self.on.talk.asking():
                 # The last words of the question may be written after it is handed over: until none has come for a moment.
@@ -303,7 +303,7 @@ class Live:
                 async with contextlib.aclosing(self.on.think("")) as parts:
                     async for part in parts:
                         if not asked["answer"]:
-                            self.on.tell("Opus の答えが届いた。GPT-Live が伝える", key, done=True)
+                            self.on.tell("Opus answered; GPT-Live says it", key, done=True)
                             self.pending += 1
                             self.given = asked  # of what it says next, once: the rest of the answer is added to the same
                         asked["answer"] += part
@@ -312,7 +312,7 @@ class Live:
             if asked["answer"]:
                 self.pending -= 1
             else:
-                self.on.tell("Opus の答えは届かなかった", key, done=True)
+                self.on.tell("Opus did not answer", key, done=True)
 
 
 def _input(history: list[dict]) -> list[dict]:

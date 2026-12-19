@@ -99,7 +99,7 @@ def spoken(turn: dict, many: bool) -> str:
 
 def told(turn: dict, many: bool) -> str:
     """The same, and under it what happened in the room once the turn had begun."""
-    return spoken(turn, many) + "".join(f"\n出来事: {event}" for event in turn.get("events") or [])
+    return spoken(turn, many) + "".join(f"\nevent: {event}" for event in turn.get("events") or [])
 
 
 def after(history: list[dict], index: int) -> list[str]:

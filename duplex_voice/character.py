@@ -76,6 +76,21 @@ DOING = {act: label for place in PLACES.values() for act, label in place["acts"]
     "face": "相手のすぐ前で向き合っている",
     "stand": "立っている",
 }
+# The same, and the places, in what is written down of it (Body's ``note``, ``now``): a record for the models to
+# read, not words for them to say, and so in English, as the tool's own names are.
+DID = {
+    "tea": "make tea",
+    "browse": "pick a book",
+    "read": "read a book",
+    "doze": "doze",
+    "look": "look out",
+    "write": "write",
+    "research": "look something up",
+    "face": "be right in front of the user",
+    "stand": "stand",
+}
+AT = {"kitchen": "the kitchen", "shelf": "the bookshelf", "sofa": "the sofa", "window": "the window", "desk": "the desk", "front": "right in front of the user"}
+assert set(DID) == set(DOING) and set(AT) == set(PLACES), "something it does, or somewhere it goes, has no name in the record"
 
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
 BODY = (
@@ -269,14 +284,14 @@ class Body:
     def now(self) -> str:
         """Where it is and what it does, in words."""
         if self.place is not None:
-            name = PLACES[self.place]["name"]
+            name = AT[self.place]
             if self.arrived():
-                return f"{name}にいる。していること：{DOING[self.act]}"
-            return f"{name}へ歩いている途中。着いたらすること：{DOING[self.act]}"
+                return f"at {name}; doing: {DID[self.act]}"
+            return f"walking to {name}; to do there: {DID[self.act]}"
         # Standing where it stopped: at a place, if it had got to one.
         here = self.start
-        at = next((p["name"] for p in PLACES.values() if abs(p["i"] - here["i"]) + abs(p["j"] - here["j"]) < 0.05), "部屋の中ほど")
-        return f"{at}にいる。していること：{DOING[self.act]}"
+        at = next((AT[key] for key, p in PLACES.items() if abs(p["i"] - here["i"]) + abs(p["j"] - here["j"]) < 0.05), "the middle of the room")
+        return f"at {at}; doing: {DID[self.act]}"
 
     async def _tell(self) -> None:
         await self.send(self.state())
@@ -304,7 +319,7 @@ class Body:
             now = time.monotonic()
             # Quiet since the last word heard, and since the voice's own words came to their end (talk_until).
             if self.mode != "life" and not self.thinking and now - max(self.last_talk, self.talk_until) > QUIET:
-                self.note("話が途切れたので、自分のことに戻った", False)
+                self.note("the creature went back to its own life, the talk having gone quiet", False)
                 await self._stop("stand", "life")
                 next_at = now + 1
             if self.mode != "life" or now < next_at or not self.arrived():
@@ -312,7 +327,7 @@ class Body:
             places = [k for k in PLACES if k != "front" and not (self._at(k) and self.arrived())]
             place = random.choice(places)
             act = random.choice([a for a in PLACES[place]["acts"] if a != "research"])
-            self.note(f"ひとりでに、{self._going(act)}", False)
+            self.note(f"{self._going(act)}, of its own accord", False)
             await self._go(place, act, "life")
             walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there
             next_at = now + 3 * walk + 5 + random.random() * 6
@@ -336,11 +351,11 @@ class Body:
         self.thinking = on
         self.last_talk = time.monotonic()
         if on:
-            self.note("裏の係の答えを待つあいだ、机で調べものをすることにした", False)
+            self.note("the creature headed to the desk to look something up while the expert's answer is waited for", False)
             await self._go("desk", "research", "think")
 
     def _going(self, act: str) -> str:
-        return "相手のすぐ前へ向かった" if act == "face" else f"{DOING[act]}ため、{PLACES[WHERE[act]]['name']}へ向かった"
+        return "the creature headed right in front of the user" if act == "face" else f"the creature headed to {AT[WHERE[act]]} to {DID[act]}"
 
     async def move(self, event: dict) -> None:
         """What the voice's words, or the voice itself, ask for (``event``): something to do, which is done at its
@@ -360,7 +375,7 @@ class Body:
             # is doing already is left as it is; but if that was a whim of its own life, it is now what it said it
             # would do, and it stays at it as long.
             if act != self.act:
-                self.note(f"{DOING[act]}ことにした", True)
+                self.note(f"the creature decided to {DID[act]}", True)
                 self.act, self.mode, self.last_talk = act, mode, time.monotonic()
             elif self.mode == "life":
                 self.mode, self.last_talk = mode, time.monotonic()

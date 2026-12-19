@@ -187,7 +187,7 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         heard = talk.body.last_talk
         assert heard and not talk.body.talk_until  # spoken to: when is kept, for how long it stays at what it went to do
         # The model is told where its body is, with what was said; what is kept of the conversation is the words alone.
-        assert written["told"][-1]["content"] == "今日はいい天気だね\n<system-reminder>あなたの体のいま：ソファにいる。していること：本を読む</system-reminder>"
+        assert written["told"][-1]["content"] == "今日はいい天気だね\n<system-reminder>Your body now: at the sofa; doing: read a book</system-reminder>"
         assert made.history[-1] == {"role": "user", "content": "今日はいい天気だね"} and talk.turns[-1]["text"] == "今日はいい天気だね"
         unit = room.units()[0]
         count = len(room.creature())  # nothing said yet, as far as a page has played
@@ -201,7 +201,7 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         told = room.creature()
         assert len(told) > count and (told[-1]["to"], told[-1]["act"], told[-1]["mode"]) == ("kitchen", "tea", "away")
         assert [t["text"] for t in written["directed"][0]] == ["今日はいい天気だね", "そうだね。"]
-        assert talk.turns[-1]["events"] == ["お茶を淹れるため、キッチンへ向かった"]
+        assert talk.turns[-1]["events"] == ["the creature headed to the kitchen to make tea"]
         # A piece of a phrase that comes without words (the rest of one being made) is nothing said.
         made.units[99] = ""
         made.played(99, False)
@@ -267,7 +267,7 @@ def test_what_it_is_told_goes_to_the_model_with_the_next_turn_and_is_known_from_
         made, room = await begun(Recognizer())
         await made.tell("部屋にもう 1 人入ってきた。")
         await turn(made)
-        assert written["told"][-1]["content"].endswith("していること：本を読む\n部屋にもう 1 人入ってきた。</system-reminder>")
+        assert written["told"][-1]["content"].endswith("doing: read a book\n部屋にもう 1 人入ってきた。</system-reminder>")
         assert not made.notes  # given with a turn that was taken
         await turn(made)
         assert "入ってきた" not in written["told"][-1]["content"]

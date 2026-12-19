@@ -127,11 +127,11 @@ class Talk:
 
         def ago(at: float) -> str:
             seconds = int(now - at)
-            return f"{seconds // 60} 分前" if seconds >= 60 else f"{max(seconds, 1)} 秒前"
+            return f"{seconds // 60} min ago" if seconds >= 60 else f"{max(seconds, 1)} s ago"
 
-        lines = [f"{ago(at)}　{line}" for at, line in self.journal if at > max(self.told, now - FRESH)]
+        lines = [f"{ago(at)}: {line}" for at, line in self.journal if at > max(self.told, now - FRESH)]
         self.told = now
-        return {"様子": "\n".join([*lines, f"いま　{self.body.now()}"])}
+        return {"situation": "\n".join([*lines, f"now: {self.body.now()}"])}
 
     def renewed(self) -> None:
         """The voice is another from here on (a new stream), which knows what was said and what was done on the
@@ -171,7 +171,7 @@ class Talk:
         if name == character.LOOK:
             # How things are with its body, which Haiku and its own life move too: as words it then knows.
             found = self.seen()
-            print("  [look_around] " + found["様子"].replace("\n", " / "), flush=True)
+            print("  [look_around] " + found["situation"].replace("\n", " / "), flush=True)
             return found
         return None
 

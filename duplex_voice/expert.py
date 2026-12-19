@@ -170,6 +170,6 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
     except Exception as error:  # noqa: BLE001 - the voice still has to say something
         print(f"delegate failed: {error}", flush=True)
         if tell:
-            tell(f"Opus に聞けなかった: {error}")
+            tell(f"Opus could not be asked: {error}")
         if not first:
             yield said("いま調べられなかった。")

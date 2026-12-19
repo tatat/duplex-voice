@@ -319,9 +319,9 @@ class Session:
             # it hears cannot be corrected; but what is kept of the conversation can be Transcribe's.
             p.ears = TranscribeSession(self.args.aws_region, self.args.aws_profile, vocabulary=self.args.transcribe_vocabulary)
             p.ears.on_result = lambda start, end, text, partial: self.by_ear(p, start, end, text, partial)
-            whose = lambda: f"{p.name} の " if self.room.many else ""  # noqa: E731 - asked when it happens: the room may have filled since
-            p.ears.on_lost = lambda why: self.tell(f"{whose()}Transcribe が切れた。つなぎ直している（{why}）")
-            p.ears.on_back = lambda: self.tell(f"{whose()}Transcribe につなぎ直した")
+            whose = lambda: f"{p.name}'s " if self.room.many else ""  # noqa: E731 - asked when it happens: the room may have filled since
+            p.ears.on_lost = lambda why: self.tell(f"{whose()}Transcribe was lost; connecting again ({why})")
+            p.ears.on_back = lambda: self.tell(f"{whose()}Transcribe is connected again")
         # What is told to everyone from here on waits for this page until it has been given the talk so far (as it
         # stands at this moment): otherwise a turn being said just now would reach it twice, as it is said and in the past.
         p.held = []
@@ -332,7 +332,11 @@ class Session:
         if first:
             self.room.many = True  # from here on, who said what is kept; the model is told so when a stream next begins
             if self.args.live:  # which begins once: it is told now
-                self.spawn(self.engine.tell("部屋にもう 1 人入ってきた。ここからは何人かと話す。誰が話しているかは声からは伝えられない。"))
+                self.spawn(
+                    self.engine.tell(
+                        "Another person has come into the room. From here on there are several people to talk with. Who is speaking cannot be told from the audio."
+                    )
+                )
         # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
         cut = max(0, len(self.turns) - RECENT)
         past = [
@@ -354,16 +358,16 @@ class Session:
         if len(self.people) > 1:
             if cut:
                 self.spawn(self.catch_up(p, cut))
-            self.tell(f"{p.name} が入った（声と人物は、この部屋を始めた人の設定のまま）")
+            self.tell(f"{p.name} came in (the voice and the persona stay as whoever began the room set them)")
         else:
-            self.tell(f"{self.name} につながった" + ("（Transcribe も聞いている）" if self.args.sonic_transcribe else ""))
+            self.tell(f"Connected to {self.name}" + (" (Transcribe is listening too)" if self.args.sonic_transcribe else ""))
         if first and self.callable_by and not self.names:
             # The first time there are several: they have each other to talk to, and the model would answer everything
             # they say. Once: whoever switches it back means it, and it is theirs from then on.
-            self.tell("何人かになったので、会議モードにする（スイッチでいつでも戻せる）")
+            self.tell("Several people now: turning the meeting mode on (the switch turns it back at any time)")
             self.spawn(self.regate(True))
         if not p.number:
-            self.unheard(p, "部屋がいっぱいで、あなたの声はほかの人に届かない（誰かが出ると届く）")
+            self.unheard(p, "The room is full: the others do not hear your voice (they will once someone leaves)")
         self.post(self.roster())
 
     def unheard(self, p: Participant, text: str) -> None:
@@ -380,7 +384,7 @@ class Session:
             if not one.number:
                 self.room.number(one)
                 if one.number:
-                    self.unheard(one, "あなたの声がほかの人に届くようになった")
+                    self.unheard(one, "The others hear your voice now")
         self.log.close_open(of=p.id)
         if self.floor["p"] is p:
             self.give(None)
@@ -389,7 +393,7 @@ class Session:
             closing.add_done_callback(lambda task: task.cancelled() or task.exception())
         print(f"room {self.room.key}: {p.name} left ({len(self.members)} in the room)", flush=True)
         if self.members:
-            self.tell(f"{p.name} が出た")
+            self.tell(f"{p.name} left")
             self.post(self.roster())
 
     def now(self) -> int:
@@ -757,7 +761,7 @@ class Session:
         """A meeting from here on (the model answers only when named), or a conversation with one person again."""
         if on == bool(self.names) or (on and not self.callable_by):
             if on and not self.callable_by:
-                self.tell("会議モードにできない（サーバーに呼び名が設定されていない）")
+                self.tell("The meeting mode cannot be turned on (the server has no name set for the voice to be called by)")
             # Nothing changes: the page that asked is told how it is, as are the others.
             await self.room.send_json({"type": "room.gate", "on": bool(self.names)})
             return
@@ -769,7 +773,7 @@ class Session:
         for p in self.members:
             p.tape.clear()
         print(f"gate {'on: the model answers when named' if on else 'off: the model hears everything'}", flush=True)
-        self.tell("会議モードにした（名前を呼ばれたときだけ答える）" if on else "1 対 1 に戻した（すべての発言に答える）")
+        self.tell("Meeting mode on (the voice answers only when called by name)" if on else "Back to one to one (the voice answers everything said)")
         try:
             await self.engine.renew()  # the instructions and the tools of a meeting are the model's from its beginning
         except Exception as error:  # noqa: BLE001
@@ -876,13 +880,13 @@ class Session:
             # Named, and it steps back without a word (going by how the talk before had ended): it is told to answer.
             print(f"  (the model would step back just after being named: told to answer instead: {reason})", flush=True)
             self.gate["answered"] = True
-            return {"error": "いま名前を呼ばれたところなので、下がれない。呼ばれたことに声で応える。"}
+            return {"error": "Cannot step back: the name has just been called. Answer aloud to having been called."}
         elif self.gate["open"] and self.names:
             self.gate["open"] = False
             self.sonic.still()  # and whatever it says after all goes unsaid
             self.shut()
             print(f"gate closed by the model {(self.now() - self.state['heard']) / 1000:.2f} s after the last words: {reason}", flush=True)
-            self.tell(f"Nova Sonic が下がった（聞くだけに戻った）: {reason}")
+            self.tell(f"Nova Sonic stepped back (only listening again): {reason}")
         return None
 
     async def think(self, question: str) -> AsyncGenerator[str]:
@@ -917,9 +921,9 @@ class Session:
 
         def there() -> None:  # the one who called may have gone meanwhile, or the meeting ended
             if p not in self.members:
-                raise RuntimeError(f"{p.name} は出ていった")
+                raise RuntimeError(f"{p.name} has left")
             if not self.names:
-                raise RuntimeError("会議モードではなくなった")
+                raise RuntimeError("the meeting mode is off")
 
         try:
             ready, told, opened, played = await self.sonic.address(
@@ -934,11 +938,11 @@ class Session:
                 flush=True,
             )
             self.tell(
-                f"{f'{p.name} に' if self.room.many else ''}呼ばれたので Nova Sonic に聞かせている（{'予備の接続' if ready else f'接続に {opened - seen:.1f} 秒'}）"
+                f"Called{f' by {p.name}' if self.room.many else ''}: Nova Sonic is listening ({'the spare stream' if ready else f'a stream opened in {opened - seen:.1f} s'})"
             )
         except Exception as error:  # noqa: BLE001
             print(f"gate not opened: {error}", flush=True)
-            self.tell(f"呼ばれたが、Nova Sonic に聞かせられなかった: {error}")
+            self.tell(f"Called, but Nova Sonic could not be made to listen: {error}")
         finally:
             self.gate["opening"] = False
 
@@ -958,7 +962,7 @@ class Session:
                 self.gate["open"] = False
                 self.shut()
                 print("gate closed", flush=True)
-                self.tell("やりとりが終わったので、聞くだけに戻った")
+                self.tell("The exchange is over: only listening again")
             elif not self.gate["open"] and not self.gate["opening"] and not busy and self.args.sonic_gate_spare:
                 quiet = all(p.at() - p.ear["reach"] > 1.5 and not p.ear["partial"] for p in self.members if p.ears)
                 if quiet:

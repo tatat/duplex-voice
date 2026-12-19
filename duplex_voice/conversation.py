@@ -223,7 +223,7 @@ class Conversation:
         except (TypeError, ValueError) as error:  # not a voice there is
             raise Unsupported(f"その声では始められません: {error}") from None
         self.recognizer = self._recognizer()
-        self.recognizer.on_lost = lambda why: self.on.tell(f"聞き取りが切れました。つなぎ直しています（{why}）")
+        self.recognizer.on_lost = lambda why: self.on.tell(f"The recognizer was lost; connecting again ({why})")
         self.backchannel = brief.backchannel
         history, summary = self.on.told()
         self.base = (
@@ -379,7 +379,7 @@ class Conversation:
             turns.append({"role": "assistant", "content": spoken})
         # With where its body is now, and what it is doing: it is asked about that, and its body moves by itself too.
         known = "".join(f"\n{note}" for note in self.notes)  # what it was to be told (tell)
-        turns.append({"role": "user", "content": f"{text}\n<system-reminder>あなたの体のいま：{self.talk.body.now()}{known}</system-reminder>"})
+        turns.append({"role": "user", "content": f"{text}\n<system-reminder>Your body now: {self.talk.body.now()}{known}</system-reminder>"})
         merged: list[dict[str, str]] = []
         for turn in turns:  # an interrupted reply nobody heard leaves two user turns in a row
             if merged and merged[-1]["role"] == turn["role"]:
