@@ -118,7 +118,7 @@ def test_when_it_cannot_be_asked_the_voice_still_has_something_to_say(opus):
     opus(Reply([RuntimeError("no connection")]))
     told: list[str] = []
     assert parts(tell=told.append) == ["いま調べられなかった。"]
-    assert told == ["Opus に聞けなかった: no connection"]
+    assert told == ["Opus could not be asked: no connection"]
 
 
 def test_cut_off_after_its_first_sentence_it_says_no_more(opus):

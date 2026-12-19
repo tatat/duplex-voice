@@ -71,7 +71,7 @@ def test_the_notes_are_written_once_enough_turns_have_gathered(haiku):
         assert (memory.text, memory.upto) == ("覚え書き", 4)  # all but the last three
         asked = fake.asked[0]["messages"][0]["content"]
         assert "相手: 発言0" in asked and "話し手: 返事3" in asked and "発言4" not in asked and "これまでの覚え書き" not in asked
-        assert told[0] == (("Haiku が古い会話を要約している", "digest"), {}) and told[-1][1] == {"done": True}
+        assert told[0] == (("Haiku is summarizing the older turns", "digest"), {}) and told[-1][1] == {"done": True}
 
     asyncio.run(run())
 
@@ -83,7 +83,7 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         memory, _ = make(log)
         await memory.digest()
         log.turns.extend(talk(8).turns[:6])
-        log.happened("お茶を淹れるため、キッチンへ向かった")  # with the last turn, which is said back to the one before
+        log.happened("the creature headed to the kitchen to make tea")  # with the last turn, which is said back to the one before
         log.turns.extend(talk(4).turns[:3])
         await memory.digest()
         # All but the last three, and on to the next turn of a user's: a new stream is told the rest from one, so
@@ -91,7 +91,7 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         assert (memory.text, memory.upto) == ("二回目", 13) and log.turns[12]["events"] and log.turns[13]["role"] == "user"
         asked = fake.asked[1]["messages"][0]["content"]
         assert asked.startswith("これまでの覚え書き:\n一回目\n\n書き起こし:\n") and asked.count("発言0") == 1  # only the turns since
-        assert asked.endswith("話し手: 返事5\n出来事: お茶を淹れるため、キッチンへ向かった")
+        assert asked.endswith("話し手: 返事5\nevent: the creature headed to the kitchen to make tea")
 
     asyncio.run(run())
 
@@ -104,7 +104,7 @@ def test_notes_that_could_not_be_written_are_not_tried_again_at_once(haiku, repl
         memory, told = make(log)
         await memory.digest()
         assert (memory.text, memory.upto) == ("", 0)
-        assert told[-1] == (("要約できなかった（発言はそのまま残る）", "digest"), {"done": True})
+        assert told[-1] == (("Could not summarize (the turns stay as they are)", "digest"), {"done": True})
         memory.grown()
         assert memory._task is None and len(fake.asked) == 1  # not at every turn
         log.turns.extend(talk(memory_module.RETRY).turns)
