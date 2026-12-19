@@ -1,4 +1,4 @@
-"""The small things around the conversation: what is read out, what is kept from the model, what goes over the wire."""
+"""The small things around the conversation: what is read out, what is told from an interruption, what goes over the wire."""
 
 import base64
 import json
@@ -26,25 +26,33 @@ def test_a_frame_with_a_voice_in_it():
     assert is_loud(LOUD) and not is_loud(QUIET) and not is_loud(b"")
 
 
-def test_nothing_is_held_back_while_the_voice_is_not_playing():
+def test_a_sound_while_the_voice_is_not_playing_cuts_in_on_nothing():
     asides = Asides()
-    assert asides.feed(LOUD, playing=False) == [LOUD]
+    for _ in range(50):
+        asides.feed(LOUD, playing=False)
+    assert not asides.meant
 
 
-def test_a_short_sound_while_the_voice_plays_never_reaches_the_model():
+def test_a_short_sound_while_the_voice_plays_is_not_meant_to_cut_in():
     asides = Asides()
-    heard = [asides.feed(LOUD, playing=True) for _ in range(10)]  # 0.2 s of voice
-    heard += [asides.feed(QUIET, playing=True) for _ in range(25)]  # then quiet: it is over
-    assert all(frames == [bytes(len(LOUD))] for frames in heard) and not asides.meant
-    assert asides.feed(QUIET, playing=True) == [QUIET]
+    for _ in range(10):  # 0.2 s of voice
+        asides.feed(LOUD, playing=True)
+    for _ in range(26):  # then quiet: it is over
+        asides.feed(QUIET, playing=True)
+    assert not asides.meant and not asides.sounding
 
 
-def test_a_sound_that_lasts_is_let_through_from_its_beginning():
+def test_a_sound_that_lasts_while_the_voice_plays_is_meant_once():
     asides = Asides()
-    heard = [asides.feed(LOUD, playing=True) for _ in range(35)]  # 0.7 s: meant
-    assert heard[:34] == [[bytes(len(LOUD))]] * 34
-    assert heard[34] == [LOUD] * 35 and asides.meant  # all that was held, at once
-    assert asides.feed(LOUD, playing=True) == [LOUD]  # and what follows as it comes
+    for _ in range(34):
+        asides.feed(LOUD, playing=True)
+    assert not asides.meant
+    asides.feed(LOUD, playing=True)  # 0.7 s: meant
+    assert asides.meant
+    asides.meant = False  # (as whoever puts the voice down does)
+    for _ in range(50):
+        asides.feed(LOUD, playing=True)  # the same sound going on
+    assert not asides.meant
 
 
 def test_events_for_the_wire():

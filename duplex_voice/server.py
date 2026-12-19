@@ -425,46 +425,6 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default="on",
         help="with --sonic-gate: whether a conversation begins as a meeting; the page can switch at any time",
     )
-    sonic.add_argument(
-        "--sonic-gate-linger",
-        type=float,
-        default=4.0,
-        metavar="SECONDS",
-        help="with --sonic-gate: without a word for this long after an exchange, the gate closes (if the model has not stepped back by itself)",
-    )
-    sonic.add_argument(
-        "--sonic-gate-spare",
-        action="store_true",
-        help="with --sonic-gate: in pauses, a stream that has been told the talk so far is opened ahead of being called",
-    )
-    sonic.add_argument(
-        "--sonic-asides",
-        choices=("keep", "pass", "over"),
-        default="keep",
-        help="with --sonic: the user's short sounds while the voice is playing are kept from the model (which stops speaking at any sound); passed to it like everything else; or passed to it, while what it had begun to say is said to the end over them",
-    )
-    sonic.add_argument(
-        "--sonic-notice",
-        choices=("aloud", "quiet"),
-        default="aloud",
-        help="with --sonic: what the creature takes up by itself in a quiet moment is written to the model as it happens, and the model says a word about it; or is not",
-    )
-    sonic.add_argument(
-        "--sonic-history",
-        choices=("events", "reminder", "script"),
-        default="reminder",
-        help="with --sonic: how a new stream is told the conversation so far: as the API's own history (what each side said, and nothing of the expert having been asked); the same, with a note after each question the expert was asked; or as one script in the instructions, the expert's part included",
-    )
-    sonic.add_argument(
-        "--sonic-body",
-        choices=("haiku", "sonic", "both"),
-        default="haiku",
-        help="with --sonic: who moves the creature in the pages' room: Haiku, reading what Nova Sonic said; Nova Sonic itself, through a tool; "
-        "or both: what Nova Sonic names through its tool is done, Haiku adds what it left unnamed, and Nova Sonic can look around to be told what has happened to its body",
-    )
-    sonic.add_argument(
-        "--sonic-endpointing", choices=("HIGH", "MEDIUM", "LOW"), default="LOW", help="how soon Nova Sonic takes a pause for the end of a turn (HIGH: soonest)"
-    )
 
     claude = parser.add_argument_group("Claude")
     claude.add_argument(

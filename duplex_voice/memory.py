@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Callable
 
 from . import llm
-from .transcript import Transcript, told
+from .transcript import Transcript
 
 SUMMARY = """音声会話の書き起こしの古い部分を、会話を続ける話し手のための覚え書きにまとめる。
 
@@ -37,8 +37,9 @@ class Memory:
     ``keep``. And a summary for people (``recalled``), for a page coming into a room where the talk has been going on.
     """
 
-    def __init__(self, log: Transcript, many: Callable[[], bool], tell: Callable[..., None], over: int, keep: int) -> None:
-        self.log, self.many, self.tell, self.over, self.keep = log, many, tell, over, keep
+    def __init__(self, log: Transcript, script: Callable[[], list[dict]], tell: Callable[..., None], over: int, keep: int) -> None:
+        # ``script``: the turns as a reader is shown them, a line to a turn (Talk.script).
+        self.log, self.script, self.tell, self.over, self.keep = log, script, tell, over, keep
         self.memo: dict = {"text": "", "upto": 0}
         # What a page coming in is told: it goes on from the last one made, or from the notes where they reach further.
         self.recap: dict = {"text": "", "upto": 0, "readers": True}
@@ -72,8 +73,7 @@ class Memory:
         For the model to go on from (the notes), or, with ``readers``, for people coming into the room.
         """
         user, voice = ("話した人", "声の主") if readers else ("相手", "話し手")
-        many = self.many()
-        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {told(t, many)}" for t in self.log.turns[base["upto"] : upto])
+        script = "\n".join(f"{user if t['role'] == 'user' else voice}: {t['text']}" for t in self.script()[base["upto"] : upto])
         known = ("ここまでの話" if base.get("readers") else "これまでの覚え書き") if base["text"] else ""
         reply = await llm.client().messages.create(
             model=llm.FAST,

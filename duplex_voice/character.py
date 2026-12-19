@@ -3,7 +3,7 @@ and the pages are told (Body): they draw it, and decide nothing.
 
 What it goes and does on its words is the fast model's to say: after each thing the voice says, Haiku reads the last
 few turns and names something to do, and a face, or nothing (Director). The voice models are given no
-tool for it, so that their timing stays their own (but for Nova Sonic, where asked: OWN).
+tool for it, so that their timing stays their own (but for Nova Sonic, which has the tool too: OWN).
 
 The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
 here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
@@ -60,18 +60,20 @@ SCHEMA: dict[str, object] = {
 }
 TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
-# For a voice that moves the creature itself (Nova Sonic with --sonic-body sonic, both): the same tool, as its own.
+# For a voice that moves the creature itself (Nova Sonic): the same tool, as its own.
 OWN = _description("自分の")
-# And one by which it finds out how things are around it (--sonic-body both), its body being moved by others too:
+# And one by which Nova Sonic finds out how things are with its body, which moves by itself whoever else moves it:
 # nothing can be written into its conversation without its answering aloud, but what a tool it called comes back
 # with, it knows. What comes back is what has happened since it was last told, as it was written down, and how
 # things are now (Talk.seen).
-# It is told of the tool by this description alone, and in Japanese: so told, it calls it when it is asked about
-# itself; told in English, or told when to call it, it did not, or called it at every turn. The description says
-# what it is asked in the words it is asked in (where it is, what it is doing): one that spoke of "how things are
-# with the room" instead was called in one conversation of three.
+# The description says what it is asked in the words it is asked in (where it is, what it is doing): one that spoke
+# of "how things are with the room" instead was called in one conversation of three. By the description alone it
+# calls the tool when asked what it was doing before, and when asked what it is doing now it makes something up
+# (which its body is then moved to match): its instructions say to look first (LOOKS). So told, it looks when asked
+# what it is doing, was doing, or where it is, and not when asked something else.
 LOOK = "look_around"
 LOOKING = "自分の体がいま部屋のどこにいて、何をしているか、少し前から部屋で何が起きたかを確かめる。"
+LOOKS = f"体は、話していないときも自分で動いている。いま何をしているか、さっきまで何をしていたかを聞かれたら、答える前に {LOOK} で確かめる。"
 # What it does, and the places, in what is told of it (Body.told, now): a record for the models to
 # read, not words for them to say, and so in English, as the tool's own names are.
 DID = {
@@ -88,19 +90,16 @@ AT = {"kitchen": "the kitchen", "shelf": "the bookshelf", "sofa": "the sofa", "w
 assert set(DID) == set(WHERE) and set(AT) == set(PLACES), "something it does, or somewhere it goes, has no name in the record"
 
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
-BODY = (
+_ROOM = (
     "\n- あなたは小さな部屋に住む生きもので、相手からはその姿が見えている。部屋には"
     + "、".join(place["name"] for key, place in PLACES.items() if key != "front")
     + "がある。"
     + "、".join(label for key, place in PLACES.items() for act, label in place["acts"].items() if act != "research" and key != "front")
     + "は本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。"
-    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
 )
-# The same, for a voice that moves itself.
-BODY_TOOL = BODY.replace(
-    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。",
-    "体は do_action で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。",
-)
+BODY = _ROOM + "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
+# The same, for a voice that moves itself as well (what it names is done as it says; Haiku adds what it left unnamed).
+BODY_TOOL = _ROOM + "体は do_action で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。"
 
 
 def event(given) -> dict | None:
@@ -159,12 +158,12 @@ class Director:
 
     def __init__(self, send) -> None:
         self.send, self.busy = send, False
-        self.next: tuple[list[dict], int | None] | None = None  # what was said meanwhile, to be looked at next
-        self.of: int | None = None  # which turn what is being sent was asked about, as whoever asked numbers them
+        self.next: tuple[list[dict], int] | None = None  # what was said meanwhile, to be looked at next
+        self.of = 0  # which turn what is being sent was asked about, as whoever asked numbers them
         self.asking: asyncio.Task | None = None
         self.closed = False
 
-    def said(self, turns: list[dict], of: int | None = None) -> None:
+    def said(self, turns: list[dict], of: int) -> None:
         if self.closed:
             return
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
@@ -181,7 +180,7 @@ class Director:
             self.asking.cancel()
             await asyncio.gather(self.asking, return_exceptions=True)
 
-    async def _run(self, asked: tuple[list[dict], int | None] | None) -> None:
+    async def _run(self, asked: tuple[list[dict], int] | None) -> None:
         try:
             while asked:
                 recent, of = asked
@@ -234,7 +233,8 @@ def long(points: list[dict]) -> float:
     return sum(((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5 for a, b in itertools.pairwise(points))
 
 
-# What happens to the creature, each with when. Nothing else is kept of it (Body).
+# What happens to the creature, each with when. Nothing else is kept of it (Body), and these are kept with what is
+# said, in the conversation's one history (transcript.py).
 @dataclasses.dataclass(frozen=True)
 class Did:
     """It takes something up, which is done at one place (WHERE): it goes there, or is there. ``why``: of its own
@@ -278,6 +278,9 @@ class Asked:
     on: bool
 
 
+Happened = Did | Faced | Heard | Said | Asked
+
+
 @dataclasses.dataclass(frozen=True)
 class Walk:
     """Where it is going, or is: from ``start``, set off at ``began``, to do what ``did`` says there."""
@@ -298,9 +301,10 @@ class Body:
     """The creature as a conversation's pages see it (everyone in a room, the same): where it is and what it does,
     decided here and told to every page.
 
-    All that is kept is what has happened to it, in order (``history``): what it took up and why, the faces it made,
-    when it was spoken to and spoke, when the expert was asked. Where it is, what it is doing, what face it has, how
-    long the talk has been quiet and what it should do next are all worked out from that, whenever they are asked.
+    All that is kept is what has happened to it, in order: what it took up and why, the faces it made, when it was
+    spoken to and spoke, when the expert was asked. Where it is, what it is doing, what face it has, how long the
+    talk has been quiet and what it should do next are all worked out from that, whenever they are asked. It is kept
+    in ``history``, which is the conversation's where there is one: what is said is in it too, and is passed over here.
 
     It is always at something somewhere, or on its way there. What gives it something to do: its own life (``live``);
     a question with the expert (the desk); and what the voice's words or the voice itself ask for (``move``). They
@@ -313,18 +317,18 @@ class Body:
     is told the same.
     """
 
-    def __init__(self, send, note=None) -> None:
+    def __init__(self, send, history: list[Happened | dict], note=None) -> None:
         # ``note(line, why)``: what it took up, in words, as it does (``why``: Did's).
-        self.send, self.note = send, note or (lambda line, why: None)
-        self.history: list[Did | Faced | Heard | Said | Asked] = [Did(time.monotonic(), "read", "whim", 4.0)]  # it begins there, reading
+        self.send, self.history, self.note = send, history, note or (lambda line, why: None)
+        self.history.append(Did(time.monotonic(), "read", "whim", 4.0))  # it begins there, reading
 
     # ---- what the history says
 
-    def walk(self, upto: int | None = None) -> Walk:
-        """The walk it is on, or has ended (as of the first ``upto`` things that happened). Something else to do at
-        the place it is at, or is going to, is no new walk: the one there is goes on."""
+    def walk(self) -> Walk:
+        """The walk it is on, or has ended. Something else to do at the place it is at, or is going to, is no new
+        walk: the one there is goes on."""
         walk: Walk | None = None
-        for event in self.history[:upto]:
+        for event in self.history:
             if not isinstance(event, Did):
                 continue
             if walk is None:  # where it begins
@@ -352,11 +356,11 @@ class Body:
     def talked(self) -> float:
         """When the talk last was: the last word heard, the end of the voice's own words, what was done on its
         account. (Nothing yet: when the room began.)"""
-        last, until = self.history[0].at, 0.0
+        last, until = next(event.at for event in self.history if isinstance(event, Did)), 0.0
         for event in self.history:
             if isinstance(event, Said):
                 until = max(until, event.at) + event.seconds
-            if not (isinstance(event, Did) and event.why == "whim") and not isinstance(event, Faced):
+            if isinstance(event, (Heard, Said, Asked)) or (isinstance(event, Did) and event.why != "whim"):
                 last = event.at
         return max(last, until)
 
@@ -381,10 +385,11 @@ class Body:
             return f"at {AT[walk.did.place]}; doing: {DID[walk.did.act]}"
         return f"walking to {AT[walk.did.place]}; to do there: {DID[walk.did.act]}"
 
-    def told(self, index: int) -> str:
-        """What it took up (the thing that happened at ``index``, a Did), in words."""
-        did, before = self.history[index], self.walk(index).did
-        assert isinstance(did, Did)
+    @staticmethod
+    def told(did: Did, before: Did | None) -> str:
+        """What it took up, in words (``before``: what it was doing till then; None: it is where it was to begin with)."""
+        if before is None:
+            return f"the creature was at {AT[did.place]}, to {DID[did.act]}"
         if did.why == "asked":
             return "the creature headed to the desk to look something up while the expert's answer is waited for"
         if did.place == before.place:
@@ -393,15 +398,22 @@ class Body:
             line = "the creature headed right in front of the user" if did.act == "face" else f"the creature headed to {AT[did.place]} to {DID[did.act]}"
         return f"{line}, of its own accord" if did.why == "whim" else line
 
-    def since(self, at: float) -> list[tuple[float, str]]:
-        """What it has taken up since ``at``: when, and in words."""
-        return [(event.at, self.told(index)) for index, event in enumerate(self.history) if index and isinstance(event, Did) and event.at > at]
+    def taken(self) -> list[tuple[Did, str]]:
+        """All it has taken up, each with what that was in words."""
+        lines: list[tuple[Did, str]] = []
+        before: Did | None = None
+        for event in self.history:
+            if isinstance(event, Did):
+                lines.append((event, self.told(event, before)))
+                before = event
+        return lines
 
     # ---- what happens
 
     async def _took(self, act: str, why: str, stay: float = 0.0) -> None:
-        self.history.append(Did(time.monotonic(), act, why, stay))
-        self.note(self.told(len(self.history) - 1), why)
+        did, before = Did(time.monotonic(), act, why, stay), self.walk().did
+        self.history.append(did)
+        self.note(self.told(did, before), why)
         await self.send(self.state())
 
     async def live(self) -> None:

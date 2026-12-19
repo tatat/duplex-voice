@@ -1,13 +1,13 @@
-"""What a conversation is, whoever does the talking: what has been said (Transcript), what is kept of it in fewer
-words (Memory), the creature in the pages' room and what happens to it (character.py), and the expert behind the voice.
+"""What a conversation is, whoever does the talking: all that happens in it, in order (``history``: what is said,
+Transcript's turns, and between them what happens to the creature in the pages' room, character.py), what is kept
+of it in fewer words (Memory), and the expert behind the voice.
 
 Whatever talks (Nova Sonic, GPT-Live, the fast model with ears and a mouth of its own) tells this what goes on,
 as a speech model would put it: someone was heard (``heard``), something is about to be said (``saying``), a tool was
 called (``used``), the expert is being asked (``asking``, ``think``). What follows from it is done here, once: the
-creature is moved, on the voice's words (Haiku: Director) or by the voice's own tool; what it does on the talk's
-account is kept with what was said, and the voice is told what has happened to it when it looks around (``seen``);
-and the transcript
-anyone is shown (``script``) is this one.
+creature is moved, on the voice's words (Haiku: Director) or by the voice's own tool; the voice is told what has happened to it when it looks
+around (``seen``); and the transcript anyone is shown (``script``) is read from the one history, with what the
+creature took up where it did.
 """
 
 from __future__ import annotations
@@ -22,25 +22,19 @@ from . import character, expert, transcript
 from .memory import Memory
 from .transcript import Speaker, Transcript
 
-# What the creature has taken up, as the voice is told it: so many lines at most, none older than so many seconds.
-JOURNAL = 8
-FRESH = 180.0
-
 
 class Talk:
     """One conversation's: the transcript, the notes, the creature, and what is asked of the expert.
 
-    ``send`` tells the pages where the creature is. ``haiku``: the fast model reads what is said for something the
-    creature should go and do. ``digest`` (over, keep): with more turns than ``over`` not yet in the notes, all but the
-    last ``keep`` are put there (None: no notes are kept). ``since`` says how long after the last words heard a line
-    of the log is printed.
+    ``send`` tells the pages where the creature is. ``digest`` (over, keep): with more turns than ``over`` not yet in
+    the notes, all but the last ``keep`` are put there (None: no notes are kept). ``since`` says how long after the
+    last words heard a line of the log is printed.
     """
 
     def __init__(
         self,
         send: Callable[[dict], Awaitable[None]],
         *,
-        haiku: bool = True,
         digest: tuple[int, int] | None = None,
         clock: Callable[[str], float] | None = None,
         turns: list[dict] | None = None,
@@ -50,18 +44,23 @@ class Talk:
     ) -> None:
         self.many = many or (lambda: False)
         self.since = since or (lambda: " " * 7)
-        self.log = Transcript(clock or (lambda who: 0.0), turns)
-        self.turns = self.log.turns
-        self.memory = Memory(self.log, self.many, tell or (lambda *said, **how: None), *digest) if digest else None
-        self.body = character.Body(send, self.happened)  # where the creature is, the same on every page
+        # All that happens, in order: what is said (the log's turns) and what happens to the creature (the body's).
+        self.history: list[character.Happened | dict] = []
+        self.log = Transcript(clock or (lambda who: 0.0), self.history, turns)
+        self.memory = Memory(self.log, self.script, tell or (lambda *said, **how: None), *digest) if digest else None
+        self.body = character.Body(send, self.history, self.happened)  # where the creature is, the same on every page
         self.noticed: Callable[[str], object] = lambda line: None
-        self.director = character.Director(self.directed) if haiku else None
+        self.director = character.Director(self.directed)
         self.turn = 0  # the last turn of a user's that the voice itself heard (other ears may hear more)
         # the one of those in which the voice last named, through its tool, something for the creature to do; a face for it
         self.named: dict[str, int | None] = {"do": None, "expression": None}
         self.told = 0.0  # when the voice was last told what had happened to the creature (seen)
         self.waiting = 0  # the questions the expert is being asked
         self.life: asyncio.Future | None = None
+
+    @property
+    def turns(self) -> list[dict]:
+        return self.log.turns
 
     async def start(self) -> None:
         """The creature's own life begins: it goes on while it talks."""
@@ -74,8 +73,7 @@ class Talk:
         for task in working:
             task.cancel()
         await asyncio.gather(*working, return_exceptions=True)
-        if self.director:
-            await self.director.close()
+        await self.director.close()
 
     # ---- what is said
 
@@ -104,22 +102,35 @@ class Talk:
 
     def direct(self) -> None:
         """Haiku reads what has just been said for something the creature should go and do."""
-        if self.director:
-            self.director.said(self.turns, self.turn)
+        self.director.said(self.turns, self.turn)
 
-    def script(self, turns: list[dict] | None = None) -> list[dict]:
-        """The transcript as anyone asked about the conversation is shown it: with what happened in the room."""
-        many = self.many()
-        return [{"role": turn["role"], "text": transcript.told(turn, many)} for turn in (self.turns if turns is None else turns)]
+    def events(self) -> dict[int | None, list[str]]:
+        """What the creature took up once each turn had begun and before the next did, in words, by the turn (its
+        id()); and, by None, what it took up before anything was said."""
+        words = {id(did): line for did, line in self.body.taken()}
+        between = {turn: [words[id(entry)] for entry in entries if id(entry) in words] for turn, entries in self.log.between().items()}
+        return {turn: lines for turn, lines in between.items() if lines}
+
+    def script(self, partials: dict[str, tuple[float, str]] | None = None) -> list[dict]:
+        """The transcript as anyone asked about the conversation is shown it, a line to a turn: what was said and,
+        under it, what the creature took up before the next thing was (under the first, what it took up before
+        anything was). ``partials``: what the other ears have heard so far of words not yet final
+        (Transcript.with_partials)."""
+        many, events, turns = self.many(), self.events(), self.turns
+        shown = self.log.with_partials(partials) if partials else turns
+        rows: list[dict] = []
+        for turn, as_heard in zip(turns, shown, strict=True):
+            before = [f"event (before this): {event}" for event in ([] if rows else events.get(None, []))]
+            after = [f"event: {event}" for event in events.get(id(turn), [])]
+            rows.append({"role": turn["role"], "text": "\n".join([transcript.spoken(as_heard, many), *before, *after])})
+        return rows
 
     # ---- the creature
 
     def happened(self, line: str, why: str) -> None:
-        """The creature has taken something up (Body's ``note``). What it did because the voice said so is kept with
-        what was said; what it took up by itself is for whoever would have the voice notice it (``noticed``)."""
-        if why == "said":
-            self.log.happened(line)
-        elif why == "whim":
+        """The creature has taken something up (Body's ``note``). What it took up by itself is for whoever would have
+        the voice notice it (``noticed``)."""
+        if why == "whim":
             self.noticed(line)
 
     def seen(self, told: bool = True) -> dict:
@@ -131,15 +142,15 @@ class Talk:
             seconds = int(now - at)
             return f"{seconds // 60} min ago" if seconds >= 60 else f"{max(seconds, 1)} s ago"
 
-        lines = [f"{ago(at)}: {line}" for at, line in self.body.since(max(self.told, now - FRESH))[-JOURNAL:]]
+        lines = [f"{ago(did.at)}: {line}" for did, line in self.body.taken() if did.at > self.told]
         if told:
             self.told = now
         return {"situation": "\n".join([*lines, f"now: {self.body.now()}"])}
 
-    def renewed(self) -> None:
-        """The voice is another from here on (a new stream), which knows what was said and what was done on the
-        conversation's account, and of the rest nothing: it is told the last of it over again when it looks."""
-        self.told = 0.0
+    def renewed(self, at: float) -> None:
+        """The voice is another from here on (a new stream), which was told the conversation as it was at ``at``, and
+        with it what the creature had taken up till then: when it looks, it is told what has happened since."""
+        self.told = at
 
     async def moved(self, event: dict) -> None:
         """The creature is to move, by the voice's words or by the voice itself."""
@@ -149,9 +160,9 @@ class Talk:
     async def directed(self, event: dict) -> None:
         """What Haiku would have the creature do on the voice's words: but for what the voice has named itself,
         something to do or a face, in the turn those words were said in or since (Haiku's answer may come a turn late)."""
-        of = self.director.of if self.director else None
+        of = self.director.of
         for key, named in self.named.items():
-            if key in event and named is not None and of is not None and named >= of:
+            if key in event and named is not None and named >= of:
                 print(f"  (the voice has named its own: not {key} {event[key]})", flush=True)
                 event = {k: v for k, v in event.items() if k != key}
         if len(event) < 2:  # nothing but its type
@@ -159,8 +170,9 @@ class Talk:
         await self.moved(event)
 
     async def used(self, name: str | None, content: object) -> dict | None:
-        """A tool of the creature's, called by the voice: done at once, and what the voice is told of it (with what
-        else has happened to its body), so that it need not wait to go on. None: not one of the creature's."""
+        """A tool of the creature's, called by the voice: done at once, and what the voice is told of it (what has
+        happened to its body since it was last told, and how things are now), so that it need not wait to go on.
+        None: not one of the creature's."""
         if name == character.NAME:
             event = character.event(content)
             if event:
@@ -172,7 +184,6 @@ class Talk:
                 print(f"  (do_action with nothing to do: {content})", flush=True)
             return self.seen()
         if name == character.LOOK:
-            # How things are with its body, which Haiku and its own life move too: as words it then knows.
             found = self.seen()
             print("  [look_around] " + found["situation"].replace("\n", " / "), flush=True)
             return found

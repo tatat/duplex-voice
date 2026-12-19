@@ -158,6 +158,10 @@ class Room:
         """To everyone in the room, or to those named (who get it at once, held or not).
 
         Nothing is waited for here (nor in ``send_bytes`` and ``release``): each page is written to by its own task."""
+        self.put_json(data, to)
+
+    def put_json(self, data: dict, to: list[Participant] | None = None) -> None:
+        """``send_json``, synchronously: queued for each page before this returns."""
         text = json.dumps(data)
         for one in list(self.members if to is None else to):
             if data.get("type") == "clear":  # what waits to be played is dropped: so is what waits to be sent

@@ -41,9 +41,13 @@ LATE = 1.0  # seconds after an utterance is taken to be over in which what the m
 class Sonic:
     """The streams of one conversation with the model, and what goes on on the one that is the conversation's now."""
 
+    @property
+    def turns(self) -> list[dict]:
+        return self.talk.turns
+
     def __init__(self, on: Listener, args) -> None:
         self.on, self.args = on, args
-        self.talk, self.log, self.turns = on.talk, on.talk.log, on.talk.turns
+        self.talk, self.log = on.talk, on.talk.log
         self.told = on.told
         self.hearing = False
         self.opus: Any = False  # an answer of the expert's given to the model and not yet said: {question, answer, after}
@@ -79,6 +83,7 @@ class Sonic:
         if self.on.brief().direct is not None:
             raise Unsupported("Nova Sonic はページと直接には音声をやりとりできない")
         self.current = await self.connect(*self.told())
+        self.talk.renewed(self.current.knew)  # (it may be told a conversation to begin from)
         self.began = time.monotonic()
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
         self.keeping = asyncio.ensure_future(self._keep())
@@ -152,8 +157,6 @@ class Sonic:
         again for a while, or it would be talking to itself all the time. What it is written is not this one thing
         but all that has happened to its body since it was last told, and how things are now (as a tool's result
         tells it: Talk.seen): what was not the moment to speak of, it comes to know with the next that is."""
-        if self.args.sonic_notice != "aloud":
-            return
         now, link = time.monotonic(), self.current
         if (
             link is None
@@ -183,7 +186,6 @@ class Sonic:
         if link is self.current:  # (another stream since: that one knows nothing of it)
             self.talk.told = max(self.talk.told, now)
         print("  [noticed] " + situation.replace("\n", " / "), flush=True)
-        self.log.happened(text)  # with what was said: what it says next is of this
         self.on.tell(f"Nova Sonic was told: {text}")
 
     async def give(self, link: wire.Link, use: str, result: dict) -> None:
@@ -212,16 +214,23 @@ class Sonic:
 
     async def connect(self, history: list[dict], summary: str) -> wire.Link:
         """A stream to the model, told who it is and what has been said so far, and listening."""
+        # The history is as it was read just now: what happens while the stream opens is not in it. (Told none, it
+        # knows of nothing that has happened: nobody has said anything yet.)
+        knew = time.monotonic() if history else 0.0
         link = await wire.open(self.args.aws_region, self.args.aws_profile, told=history)
+        link.knew = knew
         brief = self.on.brief()  # as things stand once it is open: who is in the room may have changed meanwhile
         self.own_voice = brief.own_voice
         past: list[dict] = []
-        how = self.args.sonic_history
-        for index, turn in enumerate(history if how != "script" else []):
+        # The API's own history has two voices and nothing else: told that way alone, a new stream sees questions
+        # answered offhand, and takes to answering offhand. So what else happened is noted with the user's words.
+        for index, turn in enumerate(history):
             said = turn["text"]
-            if how == "reminder" and turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
+            if turn.get("before"):
+                said = f"<system-reminder>What happened in the room before this: {'; '.join(turn['before'])}.</system-reminder>\n{said}"
+            if turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
                 said += "\n<system-reminder>ask_expert was called for this, and the answer it brought was said.</system-reminder>"
-            if how == "reminder" and turn["role"] == "user" and (events := transcript.after(history, index)):
+            if turn["role"] == "user" and (events := transcript.after(history, index)):
                 # Put with the user's words, as the note above is: a note in its own would be its to say again.
                 said += f"\n<system-reminder>What happened in the room after this: {'; '.join(events)}.</system-reminder>"
             past += wire.text(f"past-{index}", "USER" if turn["role"] == "user" else "ASSISTANT", said)
@@ -240,16 +249,15 @@ class Sonic:
                     {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]},
                 )
             )
-        if self.args.sonic_body in ("sonic", "both"):
-            tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
-        if self.args.sonic_body == "both":
-            tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))  # moved by others too, it can find out where it is
+        # Its body moves by itself too, whoever else moves it: it can find out where it is and what it has been doing.
+        tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
+        tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
         await self._begin(
             link,
             {
                 "sessionStart": {
                     "inferenceConfiguration": {"maxTokens": 1024, "topP": 0.9, "temperature": 0.7},
-                    "turnDetectionConfiguration": {"endpointingSensitivity": self.args.sonic_endpointing},
+                    "turnDetectionConfiguration": {"endpointingSensitivity": "LOW"},
                 }
             },
             {
@@ -265,10 +273,10 @@ class Sonic:
                 "system",
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
-                + (character.BODY if self.args.sonic_body == "haiku" else character.BODY_TOOL)
+                + character.BODY_TOOL
+                + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
                 + (prompts.ROOM if brief.many else "")
-                + (transcript.script(history) if how == "script" and history else "")
                 + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else ""),
             ),
             *past,
@@ -531,7 +539,7 @@ class Sonic:
             self.on.aside(fresh.close())  # never the conversation's: nobody else would close it
             raise
         self.current = fresh
-        self.talk.renewed()  # of what has happened to the creature, this one has been told nothing through a tool
+        self.talk.renewed(fresh.knew)
         self.hearing = False
         unsaid, self.opus = self.opus, False
         self.pumps[id(fresh)] = asyncio.ensure_future(self.pump(fresh))
@@ -665,7 +673,7 @@ class Sonic:
                 raise
             if link is not old:
                 self.current = link
-                self.talk.renewed()
+                self.talk.renewed(link.knew)
                 self.pumps[id(link)] = asyncio.ensure_future(self.pump(link))
                 self.on.aside(self.retire(old))
             link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to

@@ -23,7 +23,7 @@ variable "image_tag" {
 variable "app_args" {
   description = "More flags for the server: see python -m duplex_voice --help."
   type        = string
-  default     = "--sonic-transcribe --transcribe-vocabulary duplex-voice-names --sonic-asides over --web-search --sonic-gate ずんだもん,ずんだ,積んだもん,つんだもん,すんだもん,住んだもん --sonic-gate-start off --sonic-gate-spare"
+  default     = "--sonic-transcribe --transcribe-vocabulary duplex-voice-names --web-search --sonic-gate ずんだもん,ずんだ,積んだもん,つんだもん,すんだもん,住んだもん --sonic-gate-start off"
 }
 
 variable "voicevox_args" {
