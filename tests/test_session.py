@@ -501,12 +501,20 @@ def test_one_who_comes_into_a_full_room_is_told_so_and_is_heard_once_somebody_go
         assert [page.number for page in pages[:255]] == list(range(1, 256)) and pages[255].number == pages[256].number == 0
         await session.leave(pages[9])
         assert (pages[255].number, pages[256].number) == (10, 0)  # in the order they came
+        # Who the number is now is waiting to be written already: before any frame marked with it can be passed on.
+        roster = json.loads(cast(str, pages[0].outbox[-1]))
+        assert roster["type"] == "room.members" and (pages[255].id, 10) in zip(roster["ids"], roster["voices"], strict=True)
+        session.mute(pages[0], True)  # each is written as it happens: the last a page gets is how it is now
+        await session.leave(pages[20])
+        await asyncio.sleep(0.01)
+        last = [event for event in sockets[0].got if isinstance(event, dict) and event.get("type") == "room.members"][-1]
+        assert pages[20].id not in last["ids"] and last["muted"] == ["P0"] and (pages[256].id, 21) in zip(last["ids"], last["voices"], strict=True)
         for page in pages[255:]:
             async with asyncio.timeout(2):
                 while page.outbox or page.waiting:
                     await asyncio.sleep(0)
         told = [[event["text"] for event in socket.got if event.get("type") == "activity" and "your voice" in event["text"]] for socket in sockets[255:]]
-        assert [len(texts) for texts in told] == [2, 1] and "hear your voice now" in told[0][1]
+        assert [len(texts) for texts in told] == [2, 2] and all("hear your voice now" in texts[1] for texts in told)
 
     asyncio.run(run())
 
@@ -541,6 +549,9 @@ def test_a_muted_microphone_lets_go_of_the_model_is_waited_for_by_nothing_and_is
         await asyncio.sleep(0.01)
         rosters = [m for m in to_b.got if isinstance(m, dict) and m.get("type") == "room.members"]
         assert rosters[-1]["muted"] == ["A", "B"]
+        # Who each one is, and what their frames are marked with; and each page is told which of them it is.
+        assert rosters[-1]["ids"] == [a.id, b.id] and rosters[-1]["voices"] == [a.number, b.number] and a.number != b.number
+        assert [m["id"] for m in to_b.got if isinstance(m, dict) and m.get("type") == "session.started"] == [b.id]
         session.mute(a, False)
         await session.hear(a, loud)
         assert session.floor["p"] is a and session.pacer() is a

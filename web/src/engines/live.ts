@@ -219,11 +219,11 @@ export class Live implements Engine {
     if (gone()) return;
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
     // phrase at once, and says when what is waiting should be thrown away.
-    // In a room the others' voices come too, where this page asks for them: every frame then says first whose it is.
+    // The others' voices come too: every frame then says first whose it is, and those the person has said not to
+    // play here are left out.
     // Sound goes packed (Opus) where the browser can: this page's microphone to the room, which unpacks it for the
     // model and passes it on as it is; and the others' voices to this page. (Found out before the socket is there:
     // once it is, nothing is waited for until it is listened to.)
-    const voices = settings.voices;
     const codecs: { close(): void }[] = (session.codecs = []);
     let packer: Packer | null = null;
     {
@@ -239,7 +239,7 @@ export class Live implements Engine {
       if (gone()) return void packer?.close();
       if (packer) codecs.push(packer);
     }
-    const unpacks = voices && (await canUnpack());
+    const unpacks = await canUnpack();
     if (gone()) return;
     const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
     const socket = direct
@@ -304,7 +304,7 @@ export class Live implements Engine {
       // As chosen now, not as it was when the microphone was asked for: it may have been switched meanwhile.
       type: "start", persona: settings.persona, voice: settings.speaker, gate: this.setup.gate ? c.view.settings.gate : undefined,
       room: c.room, name: settings.name.trim() || undefined,
-      voices: voices ? (unpacks ? "opus" : true) : undefined,
+      voices: unpacks ? "opus" : true,
       opus: packer !== null || undefined, // (as it is now: one that failed before this is said never packed)
       backchannel: this.setup.nods ? settings.backchannel : undefined,
     } satisfies LiveStart));
@@ -313,6 +313,7 @@ export class Live implements Engine {
         const event: LiveEvent = JSON.parse(data);
         if (event.type === "session.started") {
           this.me = event.name ?? null;
+          c.am(event.id);
           if (event.gate != null) c.gateNow(event.gate); // the room's, which one who came in later did not choose
           started = true;
           clearTimeout(session.deadline);
@@ -346,8 +347,9 @@ export class Live implements Engine {
         }
         return this.event(event);
       }
-      const from = voices ? new Uint8Array(data, 0, 1)[0] ?? 0 : 0;
+      const from = new Uint8Array(data, 0, 1)[0] ?? 0;
       if (from) {
+        if (c.hushes(from)) return;
         // Somebody in the room: heard as it comes, whatever the model is saying.
         if (new Uint8Array(data, 1, 1)[0] === 0) return sound.hear(from, toFloat(new Int16Array(data.slice(2))).samples);
         let unpacker = unpackers.get(from);
@@ -357,7 +359,7 @@ export class Live implements Engine {
         }
         return unpacker.unpack(data.slice(2));
       }
-      const { samples, peak } = toFloat(new Int16Array(voices ? data.slice(1) : data));
+      const { samples, peak } = toFloat(new Int16Array(data.slice(1)));
       if (!running) {
         running = true;
         pushed = AHEAD * 24000;

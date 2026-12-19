@@ -5,7 +5,7 @@
 import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
-import type { ActivityEvent, Present, Speakers } from "./protocol";
+import type { ActivityEvent, Present, Roster, Speakers } from "./protocol";
 import { RoomScene } from "./room/scene";
 import { Store } from "./store";
 
@@ -43,8 +43,6 @@ export interface Settings {
   gate: boolean;
   transport: "ws" | "webrtc";
   name: string;
-  /** In a room: whether the others' voices are heard here (not where they are in the same place, and heard as they are). */
-  voices: boolean;
 }
 
 /** What the server is, as it answered when the page opened. */
@@ -80,6 +78,13 @@ export interface View {
   members: string[];
   /** Whose microphones are muted, as the room says (this page's own: `muted`). */
   mutes: string[];
+  /** In the order of `members`: who each one is, and the number their voice comes marked with for now (0: it is not passed on). */
+  ids: string[];
+  voices: number[];
+  /** Whose voices are not played here, as the person chose in the conversation, one by one. */
+  hushed: string[];
+  /** Which of `ids` this page is. */
+  mine: string | null;
   floor: string | null;
   me: string | null;
   mics: { id: string; label: string }[];
@@ -100,10 +105,10 @@ export class Conversation {
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], floor: null, me: null, mics: [], held: false,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], held: false,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
-      transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "", voices: localStorage.voices !== "0",
+      transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
     },
   });
   /** How loud the microphone is, to whoever draws it: told at every frame, so not through the store. */
@@ -223,7 +228,6 @@ export class Conversation {
     // Whether the page is in a room goes with the transport (GPT-Live): it is set up again, as it is when it is opened.
     if (transport && this.view.setup?.engine === "gpt-live") location.reload();
     if (patch.name != null) localStorage.name = patch.name.trim();
-    if (patch.voices != null) localStorage.voices = patch.voices ? "1" : "0";
     if (patch.gate != null) {
       localStorage.gate = patch.gate ? "1" : "0";
       this.engine?.setGate?.(patch.gate); // the meeting mode changes at once, in the conversation too
@@ -279,7 +283,7 @@ export class Conversation {
     if (this.engine || !setup) return;
     this.store.set({
       notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false,
-      ...(setup.inRoom ? { members: [], mutes: [], floor: null, me: null } : {}),
+      ...(setup.inRoom ? { members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null } : {}),
     });
     this.scene.start();
     const engine = (this.engine = new Live(this, setup));
@@ -347,8 +351,27 @@ export class Conversation {
   }
 
   /** Who is in the room; `me`: what the room calls this page. */
-  members({ members, floor, muted }: Present, me: string | null = null): void {
-    this.store.set({ members, floor, me, mutes: muted ?? [] });
+  members(present: Present | Roster, me: string | null = null): void {
+    const { members, floor, muted } = present;
+    const { ids, voices }: Pick<Roster, "ids" | "voices"> = "ids" in present ? present : { ids: [], voices: [] }; // (before the conversation: names only)
+    // One who has gone is forgotten: the number their voice was marked with is the next one's.
+    this.store.set({ members, floor, me, mutes: muted ?? [], ids, voices, hushed: this.view.hushed.filter((id) => ids.includes(id)) });
+  }
+
+  /** Which of the room's people this page is, as the room says once it is let in. */
+  am(mine: string): void {
+    this.store.set({ mine });
+  }
+
+  /** The voice of `id` is not played here from now on (`on`), or is again. */
+  hush(id: string, on: boolean): void {
+    this.store.set({ hushed: on ? [...new Set([...this.view.hushed, id])] : this.view.hushed.filter((one) => one !== id) });
+  }
+
+  /** Whether the voice that comes marked `number` is left out here. */
+  hushes(number: number): boolean {
+    const id = this.view.ids[this.view.voices.indexOf(number)];
+    return id != null && this.view.hushed.includes(id);
   }
 
   // What goes on behind the voice (a question to opus, a search, a summary, a new connection), as the server tells it:

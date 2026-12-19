@@ -248,6 +248,11 @@ class Session:
     def named(self, turn: dict) -> dict:
         return {"name": turn["name"]} if self.room.many and turn.get("name") else {}
 
+    def present(self) -> None:
+        """The roster, to every page. Queued synchronously: rosters reach a page in the order the room changed, and one
+        that gives a voice number to another person is queued before any frame of sound marked with that number."""
+        self.room.put_json(self.roster())
+
     def roster(self) -> dict:
         return {
             "type": "room.members",
@@ -255,6 +260,10 @@ class Session:
             "members": [p.name for p in self.members],
             "floor": self.floor["p"].name if self.floor["p"] else None,
             "muted": [p.name for p in self.members if p.muted],
+            # Who each one is, and what their voice is marked with for now, in the order of the names: a page
+            # leaves a voice out by who it is, the number being the next one's once its owner has gone.
+            "ids": [p.id for p in self.members],
+            "voices": [p.number for p in self.members],
             "many": self.room.many,
         }
 
@@ -270,7 +279,7 @@ class Session:
             self.asides[0] = Asides(kept=self.asides_how == "keep")
         if self.room.many:
             print(f"floor: {p.name if p else 'nobody'}", flush=True)
-            self.post(self.roster())
+            self.present()
 
     def history_of(self, those: list[dict]) -> list[dict]:
         return transcript.history(those, named=self.room.many)
@@ -355,7 +364,7 @@ class Session:
         ]
         print(f"room {self.room.key}: {p.name} came in ({len(self.members)} in the room)", flush=True)
         try:
-            started = {"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name, "gate": self.room.gate}
+            started = {"type": "session.started", "session": {"id": "sonic"}, "room": self.room.key, "name": p.name, "id": p.id, "gate": self.room.gate}
             if self.answer:  # for the page whose offer it answers: the first in
                 started["sdp"], self.answer = self.answer, None
             await self.room.send_json(started, to=[p])
@@ -377,7 +386,7 @@ class Session:
             self.spawn(self.regate(True))
         if not p.number:
             self.unheard(p, "The room is full: the others do not hear your voice (they will once someone leaves)")
-        self.post(self.roster())
+        self.present()
 
     def unheard(self, p: Participant, text: str) -> None:
         """Told to ``p`` alone, about its own voice and the others."""
@@ -403,7 +412,7 @@ class Session:
         print(f"room {self.room.key}: {p.name} left ({len(self.members)} in the room)", flush=True)
         if self.members:
             self.tell(f"{p.name} left")
-            self.post(self.roster())
+            self.present()
 
     def now(self) -> int:
         return int((time.monotonic() - self.began) * 1000)
@@ -663,7 +672,7 @@ class Session:
                 p.ears.feed(np.zeros(24000, dtype=np.float32))
                 p.ears.pause()
         print(f"room {self.room.key}: {p.name} {'muted' if on else 'unmuted'}", flush=True)
-        self.post(self.roster())
+        self.present()
 
     def pacer(self) -> Participant | None:
         """Whose microphone keeps the stream going while the model is listening to nobody: the first that sends one."""

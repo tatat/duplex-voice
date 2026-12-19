@@ -16,6 +16,13 @@ export interface Speakers {
   signed?: string;
 }
 
+/** Who is in a conversation, as its pages are told: also, in the order of `members`, who each one is, and the number
+ *  their voice comes marked with for now (0: it is not passed on). */
+export interface Roster extends Present {
+  ids: string[];
+  voices: number[];
+}
+
 export interface Present {
   members: string[];
   floor: string | null;
@@ -61,7 +68,7 @@ export interface CharacterState {
 
 export type LiveEvent =
   /** `sdp`: GPT-Live's answer to the offer this page sent (WebRTC). */
-  | { type: "session.started"; name?: string; room?: string; gate?: boolean | null; sdp?: string }
+  | { type: "session.started"; name?: string; id: string; room?: string; gate?: boolean | null; sdp?: string }
   /** The room is a meeting from here on, or no longer one: whoever switched it. */
   | { type: "room.gate"; on: boolean }
   | { type: "clear" }
@@ -71,7 +78,7 @@ export type LiveEvent =
   | { type: "voice.unit"; id: number; end?: boolean }
   | { type: "pause" }
   | { type: "resume" }
-  | ({ type: "room.members"; many?: boolean } & Present)
+  | ({ type: "room.members"; many?: boolean } & Roster)
   | { type: "room.history"; turns: { role: "user" | "assistant"; text: string; name?: string; id?: number }[]; earlier: boolean }
   | { type: "room.summary"; text: string }
   | { type: "session.input_transcript.other"; turn: number; text: string; same: boolean; name?: string }
@@ -91,9 +98,9 @@ export interface LiveStart {
   gate?: boolean;
   room?: string;
   name?: string;
-  /** In a room: the others' voices are sent too, and every frame of sound then says first whose it is (0: the
-   *  model's), and one of somebody's, next, how it is sent (0: 16-bit samples, 1: an Opus packet). "opus": packets
-   *  are taken, from those whose pages make them. */
+  /** The others' voices are sent too, and every frame of sound then says first whose it is (0: the model's), and
+   *  one of somebody's, next, how it is sent (0: 16-bit samples, 1: an Opus packet). "opus": packets are taken, from
+   *  those whose pages make them. The page always asks for them, and plays those it has not been told to leave out. */
   voices?: boolean | "opus";
   /** In a room: this page sends its microphone as Opus packets, one for each frame, and not as samples (until it
    *  says it cannot any more: `session.packs`, `on: false`). */
