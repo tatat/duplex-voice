@@ -325,16 +325,31 @@ async def read_file(id: str, tool_context: ToolContext) -> Any:
 
 
 @tool(context=True)
-async def attach_file(name: str, text: str, tool_context: ToolContext) -> str:
-    """テキストのファイル（Markdown、CSV、コードなど）を作って会話に添付する。相手はダウンロードできる。
+async def attach_file(name: str, tool_context: ToolContext, text: str | None = None, path: str | None = None) -> str:
+    """ファイルを会話に添付する。相手は見たりダウンロードしたりできる。中身は text か path のどちらか一方で渡す。
 
     Args:
         name: 拡張子つきのファイル名。
-        text: ファイルの中身。
+        text: ファイルの中身（Markdown、CSV、コードなどのテキスト）。
+        path: run_script が out/ の下に作ったファイルのパス（out/plot.png など）。画像などテキストでないものはこちらで渡す。
     """
+    from .sandbox import Failed  # (it takes its limits from here)
+
+    state = tool_context.invocation_state
+    if (text is None) == (path is None):
+        return "text か path のどちらか一方を渡す。"
+    if path is None:
+        data = str(text).encode("utf-8")
+    elif not state["talk"].sandbox:
+        return "スクリプトの実行環境がない。text で渡す。"
+    else:
+        try:
+            data = await state["talk"].sandbox.fetch(path.strip().removeprefix("./"))
+        except Failed as failed:
+            return f"添付できなかった: {failed}"
     try:
-        file = await _files(tool_context).add(name, text.encode("utf-8"))
+        file = await _files(tool_context).add(name, data)
     except Refused as refused:
         return f"添付できなかった: {refused}"
-    tool_context.invocation_state["note"](f"ファイルを添付: {file.name}")
+    state["note"](f"ファイルを添付: {file.name}")
     return f"添付した: {file.name}（id {file.id}）"

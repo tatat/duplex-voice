@@ -183,11 +183,12 @@ def test_a_picture_is_read_as_a_picture(tmp_path, monkeypatch):
 
 class Interpreter:
     """Stands in for AgentCore's code interpreter: keeps the files it is given, and runs nothing: ``ran`` is what each
-    script is taken to have printed and left under out/."""
+    script is taken to have printed and written under out/."""
 
     def __init__(self, *ran: tuple[str, dict[str, bytes]], lost: int = 0) -> None:
         self.ran, self.sessions, self.lost = list(ran), 0, lost
         self.files: dict[str, bytes] = {}  # what is under out/
+        self.written: dict[str, float] = {}  # when each was last written
         self.kept: dict[str, bytes] = {}  # what it was given
         self.calls: list[tuple[str, str]] = []
 
@@ -205,14 +206,15 @@ class Interpreter:
         if name == "writeFiles":
             self.kept |= {one["path"]: one["blob"] for one in arguments["content"]}
         elif name == "executeCode" and arguments["code"] == sandbox._LEFT:
-            listed = {path: [len(data), 1.0 + len(self.calls)] for path, data in self.files.items()}
+            listed = {path: [len(data), self.written[path]] for path, data in self.files.items()}
             result["structuredContent"] = {"stdout": json.dumps(listed) + "\n"}
         elif name == "executeCode":
             if self.lost:
                 self.lost -= 1
                 raise ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "the session has ended"}}, "InvokeCodeInterpreter")
             printed, left = self.ran.pop(0)
-            self.files = {f"out/{path}": data for path, data in left.items()}
+            self.files |= {f"out/{path}": data for path, data in left.items()}  # (what it wrote: the rest stays as it was)
+            self.written |= {f"out/{path}": float(len(self.calls)) for path in left}
             result["structuredContent"] = {"stdout": printed, "stderr": "", "exitCode": 0}
         elif name == "readFiles":
             result["content"] = [
@@ -221,8 +223,8 @@ class Interpreter:
         return {"stream": [{"result": result}]}
 
 
-def test_a_script_is_given_the_files_named_and_what_it_leaves_is_attached(tmp_path, monkeypatch):
-    aws = Interpreter(("合計 3\n", {"plot.png": b"\x89PNG", "sub/table.csv": b"x,y"}), ("もう一度\n", {"plot.png": b"\x89PNG"}), lost=1)
+def test_a_script_is_given_the_files_named_and_what_it_leaves_is_attached_when_the_expert_says_so(tmp_path, monkeypatch):
+    aws = Interpreter(("合計 3\n", {"plot.png": b"\x89PNG", "sub/table.csv": b"x,y"}), ("もう一度\n", {"plot.png": b"\x89PN2"}), lost=1)
     box = sandbox.Sandbox(lambda: aws)
     talk, sent = talk_with(tmp_path, box)
     assert talk.files
@@ -233,15 +235,31 @@ def test_a_script_is_given_the_files_named_and_what_it_leaves_is_attached(tmp_pa
         monkeypatch,
         Reply([], stop="tool_use", content=[call("run_script", code="print(1 + 2)", files=[file.id, other.id, file.id])]),
         Reply([], stop="tool_use", content=[call("run_script", code="print('again')")]),
+        Reply(
+            [],
+            stop="tool_use",
+            content=[
+                call("attach_file", name="グラフ.png", path="out/plot.png"),
+                call("attach_file", name="nothing.png", path="out/nothing.png"),
+                call("attach_file", name="passwd", path="/etc/passwd"),
+                call("attach_file", name="both.txt", path="out/plot.png", text="x"),
+            ],
+        ),
         Reply(["合計は3。"]),
     )
     assert said == ["合計は3。"] and fake.asked[0]["tools"][-1] == "run_script" and "run_script" in fake.asked[0]["system"]
     assert aws.kept == {"in/data.csv": b"a\n1\n2", f"in/{other.id[:6]}-data.csv": b"b"}
     assert aws.sessions == 2  # the first was gone when the script was to run: begun again, once
     first = results(fake.asked[1])[0]["content"][0]["text"]
-    assert "標準出力:\n合計 3" in first and "plot.png" in first and "table.csv" in first
+    assert "標準出力:\n合計 3" in first and "out/plot.png（4 バイト）" in first and "out/sub/table.csv" in first
+    second = results(fake.asked[2])[0]["content"][0]["text"]
+    assert "out/plot.png（4 バイト）" in second and "table.csv" not in second  # written again, of the same size: told; the other, not
+    # Nothing is attached by a script: only what the expert names, and only from under out/.
     attached = [event["file"] for event in sent if event["type"] == "attachment"][2:]
-    assert [(one["name"], one["mime"]) for one in attached] == [("plot.png", "image/png"), ("table.csv", "text/csv"), ("plot.png", "image/png")]
+    assert [(one["name"], one["mime"]) for one in attached] == [("グラフ.png", "image/png")]
+    assert asyncio.run(talk.files.read(attached[0]["id"]))[1] == b"\x89PN2"
+    told = sorted(result["content"][0]["text"] for result in results(fake.asked[3]))
+    assert [one[:6] for one in told] == ["text か", "添付した: ", "添付できなか", "添付できなか"] and [name for name, _ in aws.calls].count("readFiles") == 1
     asyncio.run(box.close())
     assert aws.calls[-1] == ("stop", "s2")
 
@@ -263,7 +281,7 @@ def test_a_script_that_cannot_be_run_is_told_to_the_expert_and_scripts_are_count
     assert "スクリプトの実行はここまで" in one and "実行できなかった: AccessDeniedException" in two
 
 
-def test_a_script_is_not_run_again_once_it_may_have_run_and_no_session_is_begun_after_the_end(tmp_path):
+def test_a_file_that_cannot_be_brought_back_is_said_so_and_no_session_is_begun_after_the_end(tmp_path):
     class Broken(Interpreter):
         def invoke_code_interpreter(self, *, name: str, arguments: dict, sessionId: str, **asked: Any) -> dict:
             if name == "readFiles":
@@ -271,17 +289,31 @@ def test_a_script_is_not_run_again_once_it_may_have_run_and_no_session_is_begun_
             return super().invoke_code_interpreter(name=name, arguments=arguments, sessionId=sessionId, **asked)
 
     async def scenario():
-        aws = Broken(("一度\n", {"a.txt": b"a"}), ("二度\n", {"a.txt": b"a"}))
+        aws = Broken(("一度\n", {"a.txt": b"a"}))
         box = sandbox.Sandbox(lambda: aws)
+        ran = await box.run("print('once')")
+        assert ran["left"] == [("out/a.txt", 1)] and aws.sessions == 1
         with pytest.raises(sandbox.Failed, match="readFiles"):
-            await box.run("print('once')")
-        assert aws.sessions == 1 and len(aws.ran) == 1  # run once, in the one session
-        # What is listed and not given when asked for is said to be missing, and is looked for again the next time.
+            await box.fetch("out/a.txt")
+        # What is listed and not given when asked for is said so.
         aws.invoke_code_interpreter = lambda **asked: (  # type: ignore[method-assign]
             {"stream": [{"result": {"content": []}}]} if asked["name"] == "readFiles" else Interpreter.invoke_code_interpreter(aws, **asked)
         )
-        ran = await box.run("print('twice')")
-        assert ran["made"] == [] and ran["missed"] == ["a.txt"] and box.left == {}
+        with pytest.raises(sandbox.Failed, match="取り出せなかった"):
+            await box.fetch("out/a.txt")
+        # A list that names anything not under out/ is not taken, and what was listed before is no longer read.
+        for forged in ('{"in/data.csv": [1, 1.0]}', '{"out/../in/x": [1, 1.0]}', '{"/etc/passwd": [1, 1.0]}', '{"out/a.txt": "x"}', "[]"):
+            aws.ran.append(("", {}))
+            aws.invoke_code_interpreter = lambda forged=forged, **asked: (  # type: ignore[method-assign]
+                {"stream": [{"result": {"content": [], "structuredContent": {"stdout": forged}}}]}
+                if asked["arguments"].get("code") == sandbox._LEFT
+                else Interpreter.invoke_code_interpreter(aws, **asked)
+            )
+            with pytest.raises(sandbox.Failed, match="could not be listed"):
+                await box.run("print('forged')")
+            assert box.left == {}
+            with pytest.raises(sandbox.Failed, match="の下にない"):
+                await box.fetch("out/a.txt")
         await box.close()
         with pytest.raises(sandbox.Failed):  # nothing is asked of it any more
             await box.run("print('late')")
