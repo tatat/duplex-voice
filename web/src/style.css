@@ -114,7 +114,6 @@ body:not([data-screen="call"]) .incall { display: none; }
 /* what was said */
 .log { flex: 1; min-height: 0; padding: 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
 .log .empty { color: var(--muted); margin: auto; text-align: center; font-size: 14px; }
-.side .log > :first-child { margin-top: auto; } /* the first words at the bottom, as the latest always are */
 .side .turn { max-width: 90%; }
 .turn { max-width: 82%; padding: 8px 12px; border-radius: 12px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .turn.user { align-self: flex-end; background: var(--soft); }
