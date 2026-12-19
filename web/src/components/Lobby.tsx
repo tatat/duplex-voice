@@ -67,7 +67,7 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
 
       <section id="past" className="past" hidden={!view.past}>
         <div className="section-title">さっきの会話</div>
-        {view.past && <Log turns={view.turns} />}
+        {view.past && <Log turns={view.turns} doings={view.doings} />}
       </section>
     </div>
   );

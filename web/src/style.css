@@ -73,13 +73,14 @@ textarea { resize: vertical; }
 
 /* the conversation just ended, under the lobby's card */
 .past { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 8px; flex: none; }
+.past .logbar { padding: 0 4px; }
 .past .log { max-height: 50vh; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
 
 /* in a conversation: the bar says how it is going; under it the room, and beside the room what is said */
 body:not([data-screen="call"]) .incall { display: none; }
 #call { flex: 1; min-height: 0; }
 .stage { flex: 1; min-width: 0; position: relative; container-type: size; display: flex; align-items: center; justify-content: center; padding: 0 12px; }
-.side { flex: none; width: clamp(320px, 34vw, 480px); min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); }
+.side { flex: none; position: relative; width: var(--side, clamp(320px, 34vw, 480px)); min-width: 260px; max-width: calc(100vw - 260px); min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); }
 .state { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .state[data-state="hearing"], .state[data-state="speaking"] { color: var(--accent); }
 .state[data-state="thinking"] { color: var(--warn); }
@@ -122,22 +123,27 @@ body:not([data-screen="call"]) .incall { display: none; }
 .turn.summary { align-self: stretch; max-width: none; font-size: 13px; color: var(--muted); background: none; border: 1px dashed var(--line); }
 .turn.summary::before { content: attr(data-name); display: block; font-size: 11px; }
 .turn.error { align-self: center; color: var(--warn); font-size: 13px; background: none; }
-.turn .meta { display: block; font-size: 11px; color: var(--muted); }
-.turn .meta:empty { display: none; }
-.turn .meta .opus { color: var(--warn); }
 .turn .other { display: block; font-size: 12px; color: var(--muted); }
 .turn .other:empty { display: none; }
 
-/* what goes on behind the voice */
-.behind { border-top: 1px solid var(--line); background: var(--panel); padding: 8px 16px; font-size: 12px; color: var(--muted); }
-.behind summary { cursor: pointer; }
-#busy { color: var(--warn); font-variant-numeric: tabular-nums; }
-.behind ol { list-style: none; margin: 6px 0 0; padding: 0; max-height: 7.2em; overflow-y: auto; font-variant-numeric: tabular-nums; }
-.behind li { display: flex; gap: 8px; }
-.behind li time { flex: none; }
-.behind li span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.behind li b { flex: none; font-weight: normal; }
-.behind li.busy { color: var(--warn); }
+/* what goes on behind the voice: between the lines, small and faint, with nothing drawn around it */
+.behind { align-self: stretch; margin-top: 4px; font-size: 11px; line-height: 1.6; color: var(--muted); font-variant-numeric: tabular-nums; }
+.behind summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.behind summary:hover { color: var(--text); }
+.behind[open] summary { white-space: normal; }
+.behind .row { display: flex; gap: 8px; }
+details.behind .row { padding-left: 13px; }
+.behind .row time { flex: none; }
+.behind .row span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.behind .row b { flex: none; font-weight: normal; }
+.behind .busy { color: var(--warn); }
+.logbar { flex: none; display: flex; justify-content: flex-end; padding: 6px 16px 0; }
+.logbar button { background: none; border: 0; padding: 0; font: inherit; font-size: 11px; color: var(--muted); cursor: pointer; }
+.logbar button:hover { color: var(--text); }
+
+/* the edge of what is said, to be dragged */
+.edge { position: absolute; z-index: 2; top: 0; bottom: 0; left: -5px; width: 9px; cursor: col-resize; touch-action: none; }
+.edge:hover, .edge:active { background: color-mix(in srgb, var(--accent) 25%, transparent); }
 
 /* No room for two columns (a phone, a narrow or an upright window): the room on top, what is said under it. */
 @media (max-width: 860px), (orientation: portrait) {
@@ -146,7 +152,8 @@ body:not([data-screen="call"]) .incall { display: none; }
   .peoplebar { position: static; max-width: none; align-self: stretch; flex-direction: row; align-items: center; padding: 8px 16px 0; }
   .peoplebar .hint { margin-left: auto; }
   .room { width: min(100%, calc(48vh * 1.7)); }
-  .side { flex: 1; width: auto; border-left: 0; border-top: 1px solid var(--line); }
+  .side { flex: 1; width: auto; min-width: 0; max-width: none; border-left: 0; border-top: 1px solid var(--line); }
+  .edge { display: none; }
 }
 @media (max-width: 520px) {
   .bar { padding-left: 12px; padding-right: 12px; }

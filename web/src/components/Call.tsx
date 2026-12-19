@@ -1,8 +1,9 @@
 // In the conversation: talk and listen. Only the meeting mode can be changed here (on the bar).
-// The room takes most of the screen, with who is in it over its corner; what is said runs down the side.
+// The room takes most of the screen, with who is in it over its corner; what is said runs down the side, as wide as
+// the person makes it.
 
-import { useEffect, useRef } from "react";
-import type { Conversation, Doing, View } from "../conversation";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
+import type { Conversation, View } from "../conversation";
 import { Log } from "./Log";
 import { People } from "./People";
 
@@ -16,28 +17,51 @@ function Room({ c }: { c: Conversation }) {
   return <div id="room" className="room" ref={room} />;
 }
 
-// What goes on behind the voice.
-function Activity({ doings, busy }: { doings: Doing[]; busy: string }) {
-  const list = useRef<HTMLOListElement>(null);
-  const last = doings.at(-1);
+const NARROWEST = 260; // of what is said, and of the room beside it, in px
+const STEP = 24;
+
+// The edge between the room and what is said: dragged (or moved with the arrow keys) to give one more of the width,
+// which the page keeps. Twice clicked: as it was to begin with.
+function Edge({ set }: { set: (width: number | null) => void }) {
+  const edge = useRef<HTMLDivElement>(null);
+  // How wide the column is drawn (which is the style sheet's to say, by the window), and how wide it may be.
+  const [drawn, setDrawn] = useState({ now: NARROWEST, most: NARROWEST });
   useEffect(() => {
-    if (list.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [doings.length, last?.text]);
+    const measured = new ResizeObserver(([side]) => setDrawn({
+      now: Math.round(side!.contentRect.width), most: Math.max(window.innerWidth - NARROWEST, NARROWEST),
+    }));
+    measured.observe(edge.current!.parentElement!);
+    return () => measured.disconnect();
+  }, []);
+  const fit = (to: number) => set(Math.round(Math.max(NARROWEST, Math.min(to, window.innerWidth - NARROWEST))));
   return (
-    <details id="activity" className="behind" hidden={!doings.length} open>
-      <summary>裏の動き <span id="busy">{busy}</span></summary>
-      <ol ref={list}>
-        {doings.map((doing) => (
-          <li key={doing.id} className={doing.busy ? "busy" : undefined}>
-            <time>{doing.at}</time><span>{doing.text}</span><b>{doing.took}</b>
-          </li>
-        ))}
-      </ol>
-    </details>
+    <div
+      className="edge" role="separator" aria-orientation="vertical" aria-label="発言の欄の幅" tabIndex={0} ref={edge}
+      aria-valuenow={drawn.now} aria-valuemin={NARROWEST} aria-valuemax={drawn.most} aria-valuetext={`${drawn.now} px`}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) fit(window.innerWidth - event.clientX);
+      }}
+      onDoubleClick={() => set(null)}
+      onKeyDown={(event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        fit(drawn.now + (event.key === "ArrowLeft" ? STEP : -STEP));
+      }}
+    />
   );
 }
 
 export function Call({ c, view }: { c: Conversation; view: View }) {
+  const [width, setWidth] = useState<number | null>(() => Number(localStorage.side) || null);
+  const set = (to: number | null) => {
+    setWidth(to);
+    if (to) localStorage.side = String(to);
+    else localStorage.removeItem("side");
+  };
   return (
     <div id="call" className="screen">
       <div className="stage">
@@ -47,9 +71,9 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
         </div>
         <Room c={c} />
       </div>
-      <div className="side">
-        <Log turns={view.turns} empty="話しかけてください。イヤホンの利用をおすすめします。" />
-        <Activity doings={view.doings} busy={view.busy} />
+      <div className="side" style={width ? ({ "--side": `${width}px` } as CSSProperties) : undefined}>
+        <Edge set={set} />
+        <Log turns={view.turns} doings={view.doings} empty="話しかけてください。イヤホンの利用をおすすめします。" />
       </div>
     </div>
   );

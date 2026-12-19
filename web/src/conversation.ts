@@ -18,7 +18,7 @@ export interface Turn {
   text: string;
   /** Who said it, with several in the room; or what a summary is of. */
   name?: string;
-  /** Which models wrote it ("haiku → opus"), under an answer. */
+  /** Which models wrote it ("haiku → opus"), over an answer. */
   models?: string;
   /** Seconds between the last word heard and the first said. */
   wait?: number;
@@ -77,7 +77,6 @@ export interface View {
   /** Back in the lobby, with the conversation just ended to look at. */
   past: boolean;
   doings: Doing[];
-  busy: string;
   members: string[];
   /** Whose microphones are muted, as the room says (this page's own: `muted`). */
   mutes: string[];
@@ -101,7 +100,7 @@ export class Conversation {
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], busy: "", members: [], mutes: [], floor: null, me: null, mics: [], held: false,
+    turns: [], past: false, doings: [], members: [], mutes: [], floor: null, me: null, mics: [], held: false,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "", voices: localStorage.voices !== "0",
@@ -279,7 +278,7 @@ export class Conversation {
     const { setup } = this.view;
     if (this.engine || !setup) return;
     this.store.set({
-      notice: "", timing: "", turns: [], past: false, doings: [], busy: "", inCall: true, muted: false,
+      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false,
       ...(setup.inRoom ? { members: [], mutes: [], floor: null, me: null } : {}),
     });
     this.scene.start();
@@ -374,8 +373,7 @@ export class Conversation {
   private ticking = (): void => {
     const going = new Map([...this.doing.values()].map(({ id, began }) => [id, `${((performance.now() - began) / 1000).toFixed(1)} 秒…`]));
     const doings = this.view.doings.map((doing) => (going.has(doing.id) ? { ...doing, took: going.get(doing.id)! } : doing));
-    const last = [...this.doing.values()].at(-1);
-    this.store.set({ doings, busy: last ? `・ ${doings.find((doing) => doing.id === last.id)?.text.slice(0, 40) ?? ""}` : "" });
+    this.store.set({ doings });
     if (this.doing.size && !this.tick) this.tick = setInterval(this.ticking, 100);
     else if (!this.doing.size && this.tick) {
       clearInterval(this.tick);
