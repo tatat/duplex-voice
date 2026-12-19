@@ -331,3 +331,50 @@ def test_a_file_that_cannot_be_brought_back_is_said_so_and_no_session_is_begun_a
         assert aws.sessions == 1
 
     asyncio.run(scenario())
+
+
+def test_the_watcher_reads_what_the_voice_said_around_something_written_as_one_answer(monkeypatch):
+    from duplex_voice import llm
+    from duplex_voice.nova import watcher
+
+    # As the history keeps it: the voice answered the second question itself, the expert wrote in the chat, and the
+    # voice then told the answer to the first.
+    asked = [{"question": "売上を集計して"}]
+    turns: list[dict] = [
+        {"role": "user", "text": "売上を集計して"},
+        {"role": "assistant", "text": "ちょっと考えるのだ"},
+        {"role": "user", "text": "ところで好きな食べ物は何"},
+        {"role": "assistant", "text": "ずんだもちが一番好きなのだ"},
+        {"role": "assistant", "text": "合計は九百五だったのだ", "asked": asked},
+    ]
+    assert watcher.joined(turns)[1:] == [
+        {"role": "assistant", "text": "ちょっと考えるのだ"},
+        {"role": "user", "text": "ところで好きな食べ物は何"},
+        {"role": "assistant", "text": "ずんだもちが一番好きなのだ 合計は九百五だったのだ", "asked": asked},
+    ]
+    assert "asked" not in turns[3]  # (the turns themselves are as they were)
+    read: list[str] = []
+
+    reports: list[dict] = []  # what the fast model is taken to report, in turn
+
+    class Messages:
+        async def create(self, **given: Any) -> Any:
+            read.append(given["messages"][0]["content"])
+            report = type("Block", (), {"type": "tool_use", "input": reports.pop(0)})() if reports else None
+            return type("Response", (), {"content": [report] if report else []})()
+
+    monkeypatch.setattr(llm, "client", lambda: type("Client", (), {"messages": Messages()})())
+    assert asyncio.run(watcher.unasked(turns)) == ("", "")
+    # What it reports is taken as before: a question let go by is; a promise is not, of an answer the expert was asked for.
+    reports += [{"kind": "B", "question": "好きな食べ物を教えて"}, {"kind": "A", "question": "売上を、もう一度調べて"}]
+    assert asyncio.run(watcher.unasked(turns)) == ("B", "好きな食べ物を教えて")
+    assert asyncio.run(watcher.unasked(turns)) == ("", "")
+    reports += [{"kind": "A", "question": "天気を、もう一度調べて"}]
+    assert asyncio.run(watcher.unasked([{"role": "user", "text": "明日の天気は"}, {"role": "assistant", "text": "いま調べてるところなのだ"}])) == (
+        "A",
+        "天気を、もう一度調べて",
+    )
+    assert (
+        "最後のやりとり:\nuser: ところで好きな食べ物は何\nassistant: ずんだもちが一番好きなのだ 合計は九百五だったのだ［裏の係に聞いた: 売上を集計して］\n"
+        in read[0]
+    )
