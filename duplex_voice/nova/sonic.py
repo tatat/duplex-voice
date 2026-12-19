@@ -147,7 +147,7 @@ class Sonic:
         async with self.giving:  # one at a time: two results being given at once would both carry the same notes
             notes = list(self.notes)
             if notes:
-                result = {**result, "知らせ": "\n".join(text for _, text in notes)}
+                result = {**result, "notices": "\n".join(text for _, text in notes)}
             await link.send(*wire.tool_result(use, result, "tool-" + uuid.uuid4().hex[:8]))
             if notes:
                 self.notes = [note for note in self.notes if note[0] > notes[-1][0]]

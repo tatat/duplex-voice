@@ -606,7 +606,7 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
 
         async def called(name: str, given: dict) -> list[str]:
             await session.sonic.tool_used(cast(Any, link), {"toolName": name, "toolUseId": "t", "content": json.dumps(given)})
-            return results(link)[-1]["様子"].split("\n")
+            return results(link)[-1]["situation"].split("\n")
 
         monkeypatch.setattr(character, "direct", direct)
         session, _ = await begun("--sonic-body", "both")
@@ -800,9 +800,9 @@ def test_what_the_model_is_to_know_is_told_with_the_next_thing_it_asks_for(opene
         assert not any("textInput" in event for event in link.sent[-1:])  # written to it, it would answer aloud
         use = {"toolName": "look_around", "toolUseId": "t", "content": "{}"}
         await session.sonic.tool_used(cast(Any, link), use)
-        assert results(link)[-1]["知らせ"] == "窓が割れた"
+        assert results(link)[-1]["notices"] == "窓が割れた"
         await session.sonic.tool_used(cast(Any, link), use)
-        assert "知らせ" not in results(link)[-1]  # once
+        assert "notices" not in results(link)[-1]  # once
 
     asyncio.run(run())
 
@@ -819,7 +819,7 @@ def test_what_the_model_is_to_know_is_kept_until_a_result_has_been_given_with_it
         link.fail = False
         await session.sonic.tell("雨が降ってきた")
         await session.sonic.give(cast(Any, link), "u", {"answer": "42"})  # the expert's answer carries it as well
-        assert results(link)[-1] == {"answer": "42", "知らせ": "窓が割れた\n雨が降ってきた"}
+        assert results(link)[-1] == {"answer": "42", "notices": "窓が割れた\n雨が降ってきた"}
         assert session.sonic.notes == []
 
     asyncio.run(run())
@@ -855,7 +855,7 @@ def test_a_result_being_given_does_not_share_what_the_model_is_to_know_with_anot
         link = opened[0]
         await session.sonic.tell("窓が割れた")
         await asyncio.gather(session.sonic.give(cast(Any, link), "a", {"n": 1}), session.sonic.give(cast(Any, link), "b", {"n": 2}))
-        assert [result.get("知らせ") for result in results(link)[-2:]] == ["窓が割れた", None]
+        assert [result.get("notices") for result in results(link)[-2:]] == ["窓が割れた", None]
 
     asyncio.run(run())
 
