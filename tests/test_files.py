@@ -462,6 +462,10 @@ def test_in_a_bucket_a_page_sends_and_reads_at_addresses_signed_for_it():
         assert aws.signed[-1]["ResponseContentType"] == "application/octet-stream" and aws.signed[-1]["ResponseContentDisposition"].startswith(
             "attachment; filename*=UTF-8''%E8%A1%A8.csv"
         )
+        # Asked for again, since the address lasts an hour: signed anew, for a file of the conversation only.
+        before = len(aws.signed)
+        assert talk.files.link(file.id) == sent[-1]["file"]["url"] and len(aws.signed) == before + 1 and aws.signed[-1]["expires"] == 3600
+        assert talk.files.link("0" * 16) is None and talk.files.link(None) is None and len(aws.signed) == before + 1
         picture = await talk.files.add("plot.png", b"\x89PNG", "image/png")
         assert aws.objects[f"some/where/kept/room1/{picture.id}"] == (b"\x89PNG", "image/png")
         assert aws.signed[-1]["ResponseContentType"] == "image/png" and aws.signed[-1]["ResponseContentDisposition"].startswith("inline")

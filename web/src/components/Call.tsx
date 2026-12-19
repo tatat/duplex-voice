@@ -76,7 +76,7 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
       </div>
       <div className="side" style={width ? ({ "--side": `${width}px` } as CSSProperties) : undefined}>
         <Edge set={set} />
-        <Log turns={view.turns} doings={view.doings} empty="話しかけてください。イヤホンの利用をおすすめします。" />
+        <Log turns={view.turns} doings={view.doings} link={c.link} empty="話しかけてください。イヤホンの利用をおすすめします。" />
         {view.setup?.files && (
           <div className="attach">
             <label className="pick">

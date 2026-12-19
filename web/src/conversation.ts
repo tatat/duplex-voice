@@ -314,6 +314,14 @@ export class Conversation {
     for (const file of files) this.engine?.attach?.(file);
   }
 
+  /** Where a file of the conversation is read, as of now. Rejects where that cannot be asked, or is not answered;
+   *  with `name` (the person is opening the file), that is said in the log too. */
+  link = (id: string, name?: string): Promise<string> =>
+    (this.engine?.link?.(id) ?? Promise.reject(new Error("会話につながっていません。"))).catch((why) => {
+      if (name != null) this.error(`「${name}」を開けませんでした: ${why instanceof Error ? why.message : why}`);
+      throw why;
+    });
+
   /** One more file is being sent (1), or one fewer (-1). */
   sending(by: 1 | -1): void {
     this.store.set({ sending: Math.max(0, this.view.sending + by) });

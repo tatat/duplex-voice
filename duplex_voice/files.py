@@ -29,7 +29,7 @@ MOST = 50  # files of one room
 OFFER = 120.0  # seconds a page has to send a file it offered, and to say it has
 SLACK = 64 * 1024  # bytes of a form besides the file in it
 READ = 20_000  # characters of a file the expert is given to read
-LINK = 12 * 3600  # seconds a signed address to read a file is good for, at most (S3)
+LINK = 3600  # seconds a signed address to read a file is good for, at most (S3): a page asks for another when it opens one
 SHOWN = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})  # what a page shows as it is: pictures no script can be in
 _TYPE = re.compile(r"[\w.+-]+/[\w.+-]+")
 _ID = re.compile(r"[0-9a-f]{16}")
@@ -66,7 +66,8 @@ class Store(Protocol):
         """What is kept under ``key``."""
 
     def link(self, key: str, type: str, name: str) -> str:
-        """Where a page reads it: shown there as it is if it is one of SHOWN, and handed over as a file if not."""
+        """Where a page reads it: shown there as it is if it is one of SHOWN, and handed over as a file if not. It
+        may be good for a while only: a page asks for it again (``Files.link``) when it is to open the file."""
 
     def door(self, key: str, type: str, name: str) -> dict:
         """Where a page sends the file that is to be kept under ``key``, of SIZE at most: ``{"url", "fields"}``, to
@@ -212,7 +213,7 @@ class S3:
 
     A page sends and reads at S3 itself, at addresses signed here: one to post a form to (good for OFFER seconds,
     for a file of the type offered and of SIZE at most), and one to read from (good for LINK seconds, and no longer
-    than the credentials that signed it). What a page sends arrives under ``<prefix>incoming/``, and is moved to
+    than the credentials that signed it: a page asks for a new one each time it opens a file). What a page sends arrives under ``<prefix>incoming/``, and is moved to
     ``kept/`` when the page says it has sent it (``taken``): the address to post to can be used again while it
     lasts, and what is posted then changes nothing that is kept. Nothing here removes what a door let in and nobody
     took: the bucket does (a lifecycle rule on ``incoming/``)."""
@@ -364,6 +365,12 @@ class Files:
             "by": file.by,
             "url": self.store.link(self._key(file.id), file.type, file.name),
         }
+
+    def link(self, one: object) -> str | None:
+        """Where a page reads a file of the conversation, as of now (an address it was given earlier may have run
+        out); None: there is no such file."""
+        file = self.kept.get(one) if isinstance(one, str) else None
+        return self.store.link(self._key(file.id), file.type, file.name) if file else None
 
     async def offer(self, name: object, type: object, size: object, by: str) -> dict:
         """A page has a file to attach: where it sends it (``{"id", "url", "fields"}``). Raises ``Refused``."""

@@ -1,7 +1,7 @@
 // What was said, the latest at the bottom and in sight; and between the lines, small and faint, what went on behind
 // the voice: a line for each answer, which opens to show all of it.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Doing, Turn } from "../conversation";
@@ -25,13 +25,55 @@ function Note({ text }: { text: string }) {
   );
 }
 
+/** Where a file is read as of now (Conversation.link), for the log of a conversation that is going on. */
+type Link = (id: string, name?: string) => Promise<string>;
+const Links = createContext<Link | undefined>(undefined);
+
 // A file attached: a picture is shown, anything else is a name to take it by.
+//
+// A file kept apart from the server (S3) is read at an address that came with it and lasts an hour at most. So such
+// a file is opened at an address asked for at that moment: a picture in a tab of its own, anything else taken as a
+// file without leaving the page. A picture that could not be shown is asked for again in the same way.
 function Attached({ turn }: { turn: Turn }) {
   const file = turn.file!;
+  const link = useContext(Links);
+  const picture = PICTURES.includes(file.mime);
+  const [shown, setShown] = useState({ url: file.url, tries: 0 });
+  const apart = link != null && /^https?:/.test(file.url);
+  const open = apart
+    ? (event: React.MouseEvent) => {
+      event.preventDefault();
+      // (The tab is opened while the click is still the person's: after the answer, a browser may refuse it.)
+      const tab = picture ? window.open("", "_blank") : null;
+      if (tab) tab.opener = null;
+      link(file.id, file.name).then(
+        (url) => {
+          if (tab) tab.location.replace(url);
+          else if (picture) window.open(url, "_blank", "noopener");
+          else {
+            const frame = Object.assign(document.createElement("iframe"), { hidden: true, src: url });
+            document.body.append(frame);
+            setTimeout(() => frame.remove(), 60_000);
+          }
+        },
+        () => tab?.close(),
+      );
+    }
+    : undefined;
   return (
     <div className={`turn file ${file.by ? "user" : "assistant"}`} data-name={turn.name}>
-      {PICTURES.includes(file.mime) && <a href={file.url} target="_blank" rel="noreferrer"><img src={file.url} alt={file.name} loading="lazy" /></a>}
-      <a href={file.url} download={file.name}>{file.name}</a>
+      {picture && (
+        <a href={file.url} target="_blank" rel="noreferrer" onClick={open}>
+          {/* (Drawn anew for each address asked for: the same address may be answered twice.) */}
+          <img
+            key={shown.tries} src={shown.url} alt={file.name} loading="lazy"
+            onError={() => {
+              if (apart && shown.tries < 2) void link(file.id).then((url) => setShown({ url, tries: shown.tries + 1 }), () => undefined);
+            }}
+          />
+        </a>
+      )}
+      <a href={file.url} download={file.name} onClick={open}>{file.name}</a>
       <span className="size">{size(file.size)}</span>
     </div>
   );
@@ -111,7 +153,7 @@ function Behind({ stretch, open, toggle }: { stretch: Stretch; open: boolean; to
   );
 }
 
-export function Log({ turns, doings, empty }: { turns: Turn[]; doings: Doing[]; empty?: string }) {
+export function Log({ turns, doings, empty, link }: { turns: Turn[]; doings: Doing[]; empty?: string; link?: Link }) {
   const log = useRef<HTMLElement>(null);
   const latest = useRef(true); // whether the latest is in sight: then it is kept there
   // Which lines are open: all or none, but for those the person has opened or closed since saying which.
@@ -131,7 +173,7 @@ export function Log({ turns, doings, empty }: { turns: Turn[]; doings: Doing[]; 
     return () => resized.disconnect();
   }, []);
   return (
-    <>
+    <Links.Provider value={link}>
       <div className="logbar" hidden={!folds.length}>
         <button
           type="button" aria-pressed={every}
@@ -158,6 +200,6 @@ export function Log({ turns, doings, empty }: { turns: Turn[]; doings: Doing[]; 
           ]
           : <Line key={line.key} turn={line} />)}
       </section>
-    </>
+    </Links.Provider>
   );
 }
