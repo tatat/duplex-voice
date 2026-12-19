@@ -79,6 +79,7 @@ class Sonic:
         if self.on.brief().direct is not None:
             raise Unsupported("Nova Sonic はページと直接には音声をやりとりできない")
         self.current = await self.connect(*self.told())
+        self.talk.renewed(self.current.knew)
         self.began = time.monotonic()
         self.pumps[id(self.current)] = asyncio.ensure_future(self.pump(self.current))
         self.keeping = asyncio.ensure_future(self._keep())
@@ -244,6 +245,8 @@ class Sonic:
             tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
         if self.args.sonic_body == "both":
             tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))  # moved by others too, it can find out where it is
+        # How things are with the creature as the stream begins: asked what it is doing, it would otherwise make it up.
+        situation, link.knew = self.talk.seen(told=False, afresh=True)["situation"], time.monotonic()
         await self._begin(
             link,
             {
@@ -269,7 +272,8 @@ class Sonic:
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
                 + (prompts.ROOM if brief.many else "")
                 + (transcript.script(history) if how == "script" and history else "")
-                + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else ""),
+                + (f"\n\nこの会話の、前のほうの覚え書き（ここより後のやりとりは続けて渡す）:\n{summary}" if summary else "")
+                + f"\n\n<system-reminder>{situation}</system-reminder>",
             ),
             *past,
             wire.microphone(),
@@ -531,7 +535,7 @@ class Sonic:
             self.on.aside(fresh.close())  # never the conversation's: nobody else would close it
             raise
         self.current = fresh
-        self.talk.renewed()  # of what has happened to the creature, this one has been told nothing through a tool
+        self.talk.renewed(fresh.knew)
         self.hearing = False
         unsaid, self.opus = self.opus, False
         self.pumps[id(fresh)] = asyncio.ensure_future(self.pump(fresh))
@@ -665,7 +669,7 @@ class Sonic:
                 raise
             if link is not old:
                 self.current = link
-                self.talk.renewed()
+                self.talk.renewed(link.knew)
                 self.pumps[id(link)] = asyncio.ensure_future(self.pump(link))
                 self.on.aside(self.retire(old))
             link.fresh = False  # played all at once, the beginning of speech may go unannounced; but it is being spoken to

@@ -128,7 +128,8 @@ class Link:
     since, so it has nothing to say yet; ``role`` and ``stage``: whose words it is sending now, and whether they are
     about to be said or have been; ``whose``: whose microphone it is being played, or was last; ``speaker``: whose
     utterance it is hearing, or heard last (what it then says of that utterance comes later, when the microphone may
-    be someone else's); ``ended``: when it took that utterance to be over.
+    be someone else's); ``ended``: when it took that utterance to be over; ``knew``: when it was told, as it began,
+    what the creature had been doing and how things were with it.
     """
 
     def __init__(self, stream, told: list[dict] | None = None) -> None:
@@ -139,6 +140,7 @@ class Link:
         self.whose: Any = None
         self.speaker: Any = None
         self.ended = 0.0
+        self.knew = 0.0
         self.gone = False  # its end has been told to the conversation, which is said once
         self._lock = asyncio.Lock()  # events of one content block must not be interleaved with another's
 

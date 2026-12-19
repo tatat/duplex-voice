@@ -83,6 +83,7 @@ async def begun(*flags: str) -> tuple[Session, Socket]:
     room.members.append(Participant(cast(Any, socket), "A"))
     session = Session(room, {}, server.arguments(["--sonic", *flags]), None)
     session.sonic.current = await session.sonic.connect([], "")
+    session.talk.renewed(session.sonic.current.knew)
     session.sonic.pumps[id(session.sonic.current)] = asyncio.ensure_future(session.sonic.pump(session.sonic.current))
     return session, socket
 
@@ -673,11 +674,20 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
         assert past[1] == "のどが渇いたのだ"  # the note is not in the voice's own words, where it would be its to say again
         assert "event: the creature headed to the window to look out" in (await session.script())[-3]["text"]
 
-        # Told through a tool, a stream knows it; the one put in its place does not, and is told the last of it again.
+        # Told through a tool, a stream knows it; the one put in its place does not, and is told the last of it as it
+        # begins, with how things are: asked then, it is told only what has happened since.
         assert len(await called("look_around", {})) == 2 and len(await called("look_around", {})) == 1
         assert await session.sonic.switch()
         link = cast(Link, session.sonic.current)
-        assert len(await called("look_around", {})) > 1
+        system = next(event["textInput"]["content"] for event in link.sent if event.get("textInput", {}).get("contentName") == "system")
+        lines = system.rsplit("<system-reminder>", 1)[1].removesuffix("</system-reminder>").split("\n")
+        assert len(lines) > 2 and "the creature headed to the kitchen to make tea" in lines[-2] and lines[-1].startswith("now: ")
+        assert len(await called("look_around", {})) == 1
+        # What happens between a stream's beginning and its taking over is told it next time: it was not told then.
+        spare = await session.sonic.connect(session.history_of(session.turns), "")
+        await body.move({"do": "read"})
+        session.talk.renewed(spare.knew)
+        assert (await called("look_around", {}))[0].endswith(": the creature headed to the sofa to read a book")
 
     asyncio.run(go())
 
@@ -1018,6 +1028,7 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
             character.Did(began - 30, "browse", "whim"),
             character.Did(began - 10, "tea", "whim"),
         ]
+        session.talk.told = 0.0  # (written over, the history is one the stream was told nothing of)
         session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == []  # nobody has said anything yet: it does not begin the talk

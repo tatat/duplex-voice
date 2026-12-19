@@ -122,24 +122,25 @@ class Talk:
         elif why == "whim":
             self.noticed(line)
 
-    def seen(self, told: bool = True) -> dict:
-        """What a tool's result tells the voice of its body and the room: what has happened since it was last told,
-        and how things are now. ``told`` false: not told yet (whoever asks says so once it is: ``self.told``)."""
+    def seen(self, told: bool = True, afresh: bool = False) -> dict:
+        """What the voice is told of its body and the room: what has happened since it was last told, and how things
+        are now. ``told`` false: not told yet (whoever asks says so once it is: ``self.told``). ``afresh``: for a
+        voice that has been told nothing yet (a stream as it begins)."""
         now = time.monotonic()
 
         def ago(at: float) -> str:
             seconds = int(now - at)
             return f"{seconds // 60} min ago" if seconds >= 60 else f"{max(seconds, 1)} s ago"
 
-        lines = [f"{ago(at)}: {line}" for at, line in self.body.since(max(self.told, now - FRESH))[-JOURNAL:]]
+        lines = [f"{ago(at)}: {line}" for at, line in self.body.since(max(0.0 if afresh else self.told, now - FRESH))[-JOURNAL:]]
         if told:
             self.told = now
         return {"situation": "\n".join([*lines, f"now: {self.body.now()}"])}
 
-    def renewed(self) -> None:
-        """The voice is another from here on (a new stream), which knows what was said and what was done on the
-        conversation's account, and of the rest nothing: it is told the last of it over again when it looks."""
-        self.told = 0.0
+    def renewed(self, knew: float) -> None:
+        """The voice is a new stream from here on. It was told what had happened to the creature up to ``knew``, as
+        it began; what has happened since is told next time."""
+        self.told = knew
 
     async def moved(self, event: dict) -> None:
         """The creature is to move, by the voice's words or by the voice itself."""
