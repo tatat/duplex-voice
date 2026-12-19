@@ -1000,6 +1000,13 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
 
         quiet = time.monotonic() - sonic.QUIET - 1
         quiet_since(quiet)
+        # What it takes up when it is no moment to say so is not lost: it is told all of it at the next there is.
+        began = time.monotonic()
+        session.talk.body.history[:] = [
+            character.Did(began - 100, "read", "whim"),
+            character.Did(began - 30, "browse", "whim"),
+            character.Did(began - 10, "tea", "whim"),
+        ]
         session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == []  # nobody has said anything yet: it does not begin the talk
@@ -1013,6 +1020,7 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert not session.state["unasked"] and not session.sonic.noticed and not session.turns[-1].get("events")  # not told: nothing says it was
+        assert not session.talk.told  # nor that it knows what happened
         link.fail = False
         quiet_since(time.monotonic())
         session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
@@ -1024,8 +1032,20 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         assert notes(link) == []
         session.talk.happened("the creature headed to the kitchen to make tea, of its own accord", "whim")
         await asyncio.sleep(0.01)
-        assert notes(link) == ["<system-reminder>the creature headed to the kitchen to make tea, of its own accord</system-reminder>"]
+        assert notes(link) == [
+            "<system-reminder>30 s ago: the creature headed to the bookshelf to pick a book, of its own accord\n"
+            "10 s ago: the creature headed to the kitchen to make tea, of its own accord\n"
+            "now: at the kitchen; doing: make tea</system-reminder>"
+        ]
         assert session.state["unasked"]  # what it says of this is not an answer that was waited for
+        watched: list[int] = []
+
+        async def oversee() -> None:
+            watched.append(1)
+
+        monkeypatch.setattr(session.sonic, "oversee", oversee)
+        session.sonic.watch_said()
+        assert not watched  # nor one to be looked into for a question let go by
         told: list[dict] = []
 
         async def keep(data: dict, to: Any = None) -> None:
@@ -1045,9 +1065,12 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         monkeypatch.setattr(sonic, "APART", 0.0)
         session.talk.happened("the creature headed to the sofa to doze, of its own accord", "whim")
         await asyncio.sleep(0.01)
-        assert len(notes(link)) == 2
+        assert notes(link)[1:] == ["<system-reminder>now: at the kitchen; doing: make tea</system-reminder>"]  # only what is new to it
         session.speech(False)
         assert not session.state["unasked"]  # what follows a person's words is an answer again
+        session.sonic.watch_said()
+        await asyncio.sleep(0.01)
+        assert watched == [1]  # and is looked into
         session.unasked()
         await session.sonic.bring({"question": "q", "answer": "a", "after": 1})
         assert not session.state["unasked"]  # and so is what follows a question put to it in writing

@@ -85,6 +85,10 @@ class Listener(Protocol):
         """What the engine says next is said of its own accord, not in answer to anyone: no wait is counted for it.
         Until a person's utterance is next over, or the engine is put a question some other way (``on`` false)."""
 
+    @property
+    def unprompted(self) -> bool:
+        """What the engine says now is said of its own accord (``unasked``)."""
+
     async def hold(self) -> None:
         """The expert is being asked and the engine says nothing meanwhile: the conversation plays a holding phrase."""
 

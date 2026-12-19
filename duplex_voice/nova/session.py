@@ -237,6 +237,10 @@ class Session:
     def unasked(self, on: bool = True) -> None:
         self.state["unasked"] = on
 
+    @property
+    def unprompted(self) -> bool:
+        return bool(self.state.get("unasked"))
+
     def tell(self, text: str, key: str = "", done: bool = False) -> None:
         """What is going on behind the voice, for the page to show: with a key, something that takes a while, until done."""
         self.post({"type": "activity", "text": text, "key": key, "done": done})
@@ -814,7 +818,7 @@ class Session:
         """What is about to be said (``asked``: what was asked of the expert for it, and answered; ``unit``: the
         voice that carries it)."""
         cut = self.state["cut"]  # as of now: cut in on while the pages are being told, it is not to be read out after all
-        said = self.talk.saying(text, end=" ", aside=bool(self.state.get("unasked")))
+        said = self.talk.saying(text, end=" ", aside=self.unprompted)
         if self.tts and unit is None:
             self.said_ids += 1
             unit = ("read", self.said_ids)  # the other voice's reading of it
@@ -826,7 +830,7 @@ class Session:
         self.gate["answered"] = True
         self.state["until"] = max(self.state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
         # (Nothing was waited for by what it says of its own accord.)
-        wait = None if self.state.get("unasked") else self.now() - self.state["heard"]
+        wait = None if self.unprompted else self.now() - self.state["heard"]
         print(f"  {'     ' if wait is None else format(wait / 1000, '5.2f')} s  [{self.name}{' → opus' if asked else ''}] {text}", flush=True)
         if asked:
             await self.room.send_json({"type": "opus"})

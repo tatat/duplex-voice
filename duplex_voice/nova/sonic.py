@@ -149,7 +149,9 @@ class Sonic:
         what the note tells (not the note, nor an answer to it), and knows it from then on.
 
         Only in a quiet moment, for it takes anything written to it while it speaks as being cut in on; and not
-        again for a while, or it would be talking to itself all the time. Otherwise let go by: the next will do."""
+        again for a while, or it would be talking to itself all the time. What it is written is not this one thing
+        but all that has happened to its body since it was last told, and how things are now (as a tool's result
+        tells it: Talk.seen): what was not the moment to speak of, it comes to know with the next that is."""
         if self.args.sonic_notice != "aloud":
             return
         now, link = time.monotonic(), self.current
@@ -169,15 +171,18 @@ class Sonic:
         ):
             return
         last, self.noticed = self.noticed, now
+        situation = self.talk.seen(told=False)["situation"]
         self.on.unasked()  # before it is written: its word may come at once
         try:
-            await link.send(*wire.text("noticed-" + uuid.uuid4().hex[:8], "USER", f"<system-reminder>{text}</system-reminder>", interactive=True))
+            await link.send(*wire.text("noticed-" + uuid.uuid4().hex[:8], "USER", f"<system-reminder>{situation}</system-reminder>", interactive=True))
         except Exception as error:  # noqa: BLE001 - that stream is over: it was not told
             self.noticed = last
             self.on.unasked(False)
             print(f"  (not told what happened, its stream being over ({error}): {text})", flush=True)
             return
-        print(f"  [noticed] {text}", flush=True)
+        if link is self.current:  # (another stream since: that one knows nothing of it)
+            self.talk.told = max(self.talk.told, now)
+        print("  [noticed] " + situation.replace("\n", " / "), flush=True)
         self.log.happened(text)  # with what was said: what it says next is of this
         self.on.tell(f"Nova Sonic was told: {text}")
 
@@ -392,7 +397,8 @@ class Sonic:
             self.watching["busy"] = False
 
     def watch_said(self) -> None:
-        self.on.spawn(self.oversee())
+        if not self.on.unprompted:  # a word of its own about what happened is no answer to be looked into
+            self.on.spawn(self.oversee())
 
     async def down(self, link: wire.Link) -> None:
         """What a stream sends, each kind of event to its own method below."""

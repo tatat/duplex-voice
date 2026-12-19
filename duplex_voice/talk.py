@@ -122,9 +122,9 @@ class Talk:
         elif why == "whim":
             self.noticed(line)
 
-    def seen(self) -> dict:
+    def seen(self, told: bool = True) -> dict:
         """What a tool's result tells the voice of its body and the room: what has happened since it was last told,
-        as it was written down, and how things are now."""
+        and how things are now. ``told`` false: not told yet (whoever asks says so once it is: ``self.told``)."""
         now = time.monotonic()
 
         def ago(at: float) -> str:
@@ -132,7 +132,8 @@ class Talk:
             return f"{seconds // 60} min ago" if seconds >= 60 else f"{max(seconds, 1)} s ago"
 
         lines = [f"{ago(at)}: {line}" for at, line in self.body.since(max(self.told, now - FRESH))[-JOURNAL:]]
-        self.told = now
+        if told:
+            self.told = now
         return {"situation": "\n".join([*lines, f"now: {self.body.now()}"])}
 
     def renewed(self) -> None:
