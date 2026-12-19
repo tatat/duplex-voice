@@ -313,20 +313,23 @@ class Body:
         """Its own life, while the room lasts, talk or no talk: a place, something to do there, a while, and again.
         What it went to do because it said so, it stays at until the talk has been quiet a while, and then goes
         back to this."""
-        next_at = time.monotonic() + 4
+        next_at, was = time.monotonic() + 4, ""
         while True:
             await asyncio.sleep(0.5)
             now = time.monotonic()
             # Quiet since the last word heard, and since the voice's own words came to their end (talk_until).
             if self.mode != "life" and not self.thinking and now - max(self.last_talk, self.talk_until) > QUIET:
                 self.note("the creature went back to its own life, the talk having gone quiet", False)
+                was = self.act  # what it leaves off: not what it takes up next
                 await self._stop("stand", "life")
                 next_at = now + 1
             if self.mode != "life" or now < next_at or not self.arrived():
                 continue
-            places = [k for k in PLACES if k != "front" and not (self._at(k) and self.arrived())]
-            place = random.choice(places)
-            act = random.choice([a for a in PLACES[place]["acts"] if a != "research"])
+            # Something else to do (where it is, or elsewhere): never what it was just at, which would be nothing happening.
+            was = self.act if self.act != "stand" else was
+            place, act = random.choice(
+                [(k, a) for k in PLACES if k != "front" and not (self._at(k) and self.arrived()) for a in PLACES[k]["acts"] if a not in ("research", was)]
+            )
             self.note(f"{self._going(act)}, of its own accord", False, True)
             await self._go(place, act, "life")
             walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there

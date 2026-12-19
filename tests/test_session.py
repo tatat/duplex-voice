@@ -748,6 +748,12 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
             clock[0] += 2
             await lived()
             assert body.mode == "life"
+            await body.move({"do": "tea"})  # the first there is to choose, of its own accord
+            clock[0] += character.QUIET + 60
+            await lived()
+            clock[0] += 60
+            await lived()
+            assert (body.mode, body.act) == ("life", "browse")  # what it has just left is not what it takes up next
         finally:
             life.cancel()
             await asyncio.gather(life, return_exceptions=True)
