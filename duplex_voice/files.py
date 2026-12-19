@@ -331,7 +331,7 @@ async def attach_file(name: str, tool_context: ToolContext, text: str | None = N
     Args:
         name: 拡張子つきのファイル名。
         text: ファイルの中身（Markdown、CSV、コードなどのテキスト）。
-        path: run_script が out/ の下に作ったファイルのパス（out/plot.png など）。画像などテキストでないものはこちらで渡す。
+        path: run_script の結果に出たファイルのパス（out/1/plot.png など）。画像などテキストでないものはこちらで渡す。
     """
     from .sandbox import Failed  # (it takes its limits from here)
 

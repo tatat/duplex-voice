@@ -5,8 +5,9 @@ principal with ``bedrock-agentcore:StartCodeInterpreterSession``, ``InvokeCodeIn
 ``StopCodeInterpreterSession`` on it may use it.
 
 A room has one session, begun with its first script and kept between scripts (what one defined or wrote, the next
-finds). Files of the conversation go in under ``in/``. A script leaves its results under ``out/``: the expert is
-told what is there, and attaches those it chooses (``files.attach_file``, by path).
+finds). Files of the conversation go in under ``in/``. Each script has a directory of its own for its results,
+``out/1``, ``out/2``, ... (the script finds its path in ``OUT``): the expert is told what the script left there, and
+attaches those it chooses (``files.attach_file``, by path).
 """
 
 from __future__ import annotations
@@ -32,10 +33,9 @@ GIVEN = 20 * 1024 * 1024  # bytes of the files one script is given
 PRINTED = 6000  # characters of what a script printed that the expert is told
 IN, OUT = "in", "out"
 
-# What is left under out/, as a list the script's own interpreter writes: {path: [size, modified]}.
+# What is left under out/, as a list the script's own interpreter writes: {path: size}.
 _LEFT = f"""import json, os
-print(json.dumps({{os.path.join(d, f): [os.path.getsize(os.path.join(d, f)), os.path.getmtime(os.path.join(d, f))]
-                  for d, _, fs in os.walk({OUT!r}) for f in fs}}))"""
+print(json.dumps({{os.path.join(d, f): os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk({OUT!r}) for f in fs}}))"""
 
 _where: tuple[str, str | None] | None = None  # (region, profile); None: no scripts
 
@@ -65,10 +65,6 @@ def _under(path: Any) -> bool:
     return isinstance(path, str) and path.startswith(f"{OUT}/") and not any(part in ("", ".", "..") for part in path.split("/")) and "\\" not in path
 
 
-def _sized(about: Any) -> bool:
-    return isinstance(about, list) and len(about) == 2 and all(isinstance(one, (int, float)) and not isinstance(one, bool) for one in about)
-
-
 class Failed(Exception):
     """The interpreter could not be asked, or did not do what it was asked."""
 
@@ -90,7 +86,8 @@ class Sandbox:
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sandbox")
         self.session: str | None = None
         self.closed = False
-        self.left: dict[str, list[float]] = {}  # what was under out/ after the last script: path -> [size, modified]
+        self.runs = 0  # scripts run: the one being run leaves its results under out/<this>
+        self.left: dict[str, int] = {}  # what was under out/ after the last script: path -> size
 
     # ---- the calls, each made in the sandbox's thread (the client waits)
 
@@ -131,37 +128,41 @@ class Sandbox:
             raise Failed("the conversation is over")
         if self.session is None:
             self._start()
-        before, self.left = self.left, {}  # what was listed is not what is there, once a script has run
+        self.runs += 1
+        into, self.left = f"{OUT}/{self.runs}", {}  # what was listed is not what is there, once a script has run
         try:
-            ran = self._execute(code, given)
+            ran = self._execute(code, given, into)
         except Gone as gone:  # ended for being idle, and so nothing was run: once more, in a new one
             print(f"  (the code interpreter's session is begun again: {gone})", flush=True)
             self._start()
-            before, self.left = {}, {}
-            ran = self._execute(code, given)
+            ran = self._execute(code, given, into)
         told = ran.get("structuredContent") or {}
         printed = told.get("stdout") or "".join(block.get("text", "") for block in ran.get("content", []) if block.get("type") == "text")
         failed = bool(ran.get("isError")) or bool(told.get("exitCode"))
-        return {"stdout": printed, "stderr": told.get("stderr") or "", "failed": failed, "left": self._changed(before)}
+        return {"stdout": printed, "stderr": told.get("stderr") or "", "failed": failed, "into": into, "left": self._listed(into)}
 
-    def _execute(self, code: str, given: list[tuple[str, bytes]]) -> dict:
+    def _execute(self, code: str, given: list[tuple[str, bytes]], into: str) -> dict:
+        # The script's directory, with nothing in it (a script before may have written where this one is to). Apart
+        # from the script, whose lines are then numbered as the expert wrote them.
+        self._done("executeCode", code=f"import os, shutil; OUT = {into!r}; shutil.rmtree(OUT, ignore_errors=True); os.makedirs(OUT)", language="python")
         if given:
             self._done("writeFiles", content=[{"path": f"{IN}/{name}", "blob": data} for name, data in given])
         return self._invoke("executeCode", code=code, language="python")
 
-    def _changed(self, before: dict[str, list[float]]) -> list[tuple[str, int]]:
-        """What the script left under out/ that was not there, or was not the same, after the script before: (path, size)."""
+    def _listed(self, into: str) -> list[tuple[str, int]]:
+        """What the script left in its directory: (path, size). All of out/ is listed, for ``fetch``: a file of a
+        script before can be attached as it is now."""
         listed = (self._done("executeCode", code=_LEFT, language="python").get("structuredContent") or {}).get("stdout", "")
         try:
             now = json.loads(listed.strip().splitlines()[-1])
             # The list is written where the script ran, and so by what the script may have changed: nothing is taken
             # from it but paths under out/.
-            if not isinstance(now, dict) or any(not _under(path) or not _sized(about) for path, about in now.items()):
+            if not isinstance(now, dict) or any(not _under(path) or type(size) is not int for path, size in now.items()):
                 raise ValueError
         except (ValueError, IndexError) as error:
             raise Failed(f"what is under {OUT}/ could not be listed: {listed[:200]}") from error
         self.left = now
-        return [(path, int(about[0])) for path, about in now.items() if before.get(path) != about]
+        return [(path, size) for path, size in now.items() if path.startswith(f"{into}/")]
 
     def _fetch(self, path: str) -> bytes:
         if self.closed or self.session is None:
@@ -169,7 +170,7 @@ class Sandbox:
         # Only what the last listing showed, of a size a file of the conversation may have: nothing else is read.
         if path not in self.left:
             raise Failed(f"{path} は {OUT}/ の下にない（最後のスクリプトが終わった時点）")
-        if not 0 < self.left[path][0] <= SIZE:
+        if not 0 < self.left[path] <= SIZE:
             raise Failed(f"{path} は空か、大きすぎる（1 件 {SIZE >> 20} MB まで）")
         for block in self._done("readFiles", paths=[path]).get("content", []):  # each says which it is: file:///out/...
             resource = block.get("resource") or {}
@@ -188,8 +189,8 @@ class Sandbox:
 
     async def run(self, code: str, given: list[tuple[str, bytes]] | None = None) -> dict:
         """Run a Python script, with ``given`` (name, bytes) put under in/ first: what it printed (``stdout``,
-        ``stderr``), whether it failed, and what it left under out/ that the script before had not (``left``: path,
-        size). Raises ``Failed``."""
+        ``stderr``), whether it failed, the directory it had for its results (``into``) and what it left there
+        (``left``: path, size). Raises ``Failed``."""
         return await self._do(self._run, code, given or [])
 
     async def fetch(self, path: str) -> bytes:
@@ -223,9 +224,10 @@ def _cut(text: str) -> str:
 async def run_script(code: str, tool_context: ToolContext, files: list[str] | None = None) -> str:
     """Python のスクリプトを、隔離された実行環境で動かす。計算、データの集計や変換、グラフの作成、添付されたファイルの処理に使う。
 
-    環境は会話のあいだ保たれ、前のスクリプトの変数やファイルが残る。pandas、numpy、matplotlib などが使える。ネットワークには出られない。
-    files に指定した添付は in/ の下に、もとの名前で置かれる。相手に渡すファイルは out/ の下に書く（グラフは PNG で保存する）。
-    返るのは標準出力と標準エラー、out/ の下で新しくできたか書き換わったファイルの一覧。ファイルは自動では添付されない。相手に見せるものは attach_file の path で添付する。
+    環境は会話のあいだ保たれ、前のスクリプトの変数やファイルが残る。ただし 15 分ほど使わないと作り直され、変数もファイルも消える（そのときは必要なものを作り直す）。pandas、numpy、matplotlib などが使える。ネットワークには出られない。
+    files に指定した添付は in/ の下に、もとの名前で置かれる。相手に渡すファイルは、変数 OUT が指すディレクトリの下に書く（plt.savefig(f"{OUT}/plot.png") など）。
+    OUT は実行ごとに別のディレクトリ（out/1、out/2、…）で、スクリプトの前に定義されている。
+    返るのは標準出力と標準エラー、OUT の下にできたファイルのパスの一覧。ファイルは自動では添付されない。相手に見せるものは attach_file の path で添付する。
 
     Args:
         code: 実行する Python のコード。結果は print する。
@@ -263,7 +265,9 @@ async def run_script(code: str, tool_context: ToolContext, files: list[str] | No
             f"標準出力:\n{_cut(ran['stdout'])}" if ran["stdout"].strip() else "標準出力: なし",
             # (An error is written to both: told once.)
             f"標準エラー:\n{_cut(ran['stderr'])}" if ran["stderr"].strip() and ran["stderr"] != ran["stdout"] else "",
-            f"{OUT}/ にできたファイル（まだ添付していない）: {'、'.join(f'{path}（{size} バイト）' for path, size in ran['left'])}" if ran["left"] else "",
+            f"{ran['into']}/ にできたファイル（まだ添付していない）: {'、'.join(f'{path}（{size} バイト）' for path, size in ran['left'])}"
+            if ran["left"]
+            else "",
         )
         if part
     )
