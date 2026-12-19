@@ -52,10 +52,15 @@ export function scenery(): { base: string; things: { depth: number; html: string
   // The furniture, each with how deep in the room it stands (i + j of its middle): the creature is drawn between them by its own.
   const things = [
     { depth: 1.6, html: box(0, 0, 1, 2.2, 36, STEEL) + box(0.3, 0.7, 0.45, 0.45, 12, ["#F0997B", "#D85A30", "#993C1D"], 36) },
-    { depth: 3.6, html: box(0, 2.8, 0.5, 1.5, 82, WOOD) + box(0.02, 2.9, 0.45, 0.25, 14, ["#D4537E", "#D4537E", "#993556"], 50)
-      + box(0.02, 3.3, 0.45, 0.35, 12, ["#7F77DD", "#7F77DD", "#534AB7"], 50) + box(0.02, 3.0, 0.45, 0.5, 14, ["#5DCAA5", "#5DCAA5", "#1D9E75"], 20) },
-    { depth: 6.1, html: box(0, 4.6, 1.1, 2.2, 14, BLUE) + box(0, 4.6, 0.35, 2.2, 34, BLUE) + box(0, 4.6, 1.1, 0.3, 22, BLUE)
-      + box(0, 6.5, 1.1, 0.3, 22, BLUE) + box(0.45, 5.6, 0.4, 0.5, 8, ["#F5C4B3", "#F0997B", "#D85A30"], 14) },
+    // The boxes of one piece of furniture do not run into each other, and are listed from the back of the room to the front.
+    { depth: 3.6, html: box(0, 2.8, 0.08, 1.5, 78, WOOD) + box(0.08, 2.8, 0.42, 0.08, 78, WOOD)
+      + box(0.08, 2.88, 0.42, 1.34, 4, WOOD) + box(0.1, 3.0, 0.35, 0.5, 14, ["#5DCAA5", "#5DCAA5", "#1D9E75"], 4)
+      + box(0.08, 2.88, 0.42, 1.34, 4, WOOD, 26) + box(0.1, 3.5, 0.35, 0.4, 16, ["#F5C4B3", "#F0997B", "#D85A30"], 30)
+      + box(0.08, 2.88, 0.42, 1.34, 4, WOOD, 52) + box(0.1, 2.95, 0.35, 0.25, 14, ["#D4537E", "#D4537E", "#993556"], 56)
+      + box(0.1, 3.3, 0.35, 0.35, 12, ["#7F77DD", "#7F77DD", "#534AB7"], 56)
+      + box(0.08, 4.22, 0.42, 0.08, 78, WOOD) + box(0, 2.8, 0.5, 1.5, 4, WOOD, 78) },
+    { depth: 6.1, html: box(0, 4.6, 0.35, 2.2, 34, BLUE) + box(0.35, 4.6, 0.75, 0.3, 22, BLUE) + box(0.35, 4.9, 0.75, 1.6, 14, BLUE)
+      + box(0.45, 5.6, 0.4, 0.5, 8, ["#F5C4B3", "#F0997B", "#D85A30"], 14) + box(0.35, 6.5, 0.75, 0.3, 22, BLUE) },
     { depth: 6.5, html: box(5, 0, 2, 1, 26, WOOD) + box(5.55, 0.25, 0.8, 0.5, 2, ["#888780", "#5F5E5A", "#444441"], 26)
       + box(5.55, 0.2, 0.8, 0.08, 18, ["#5F5E5A", "#5F5E5A", "#444441"], 28)
       + poly([iso(5.6, 0.28, 31), iso(6.3, 0.28, 31), iso(6.3, 0.28, 44), iso(5.6, 0.28, 44)], "#888780", "room-screen") },
