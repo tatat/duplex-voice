@@ -7,7 +7,7 @@
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
-import type { LiveEvent, LiveStart, Transcript } from "../protocol";
+import type { Attachment, LiveEvent, LiveStart, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
 import type { Engine } from "./engine";
 
@@ -59,6 +59,9 @@ export class Live implements Engine {
   private opus = false; // the next words come from what opus found
   private me: string | null = null; // what the room calls this page
   private earlier: number | null = null; // where the summary of what came before goes
+  private offers = new Map<number, File>(); // the files offered to the room and not yet sent, by the number each was offered under
+  private offered = 0;
+  private broken = false; // something else has come into the log since the last line: what is said next is a new line
   // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
   // an engine is one conversation, and nothing of it is to reach the page once it is over, or the next one.
   private over = new AbortController();
@@ -83,8 +86,9 @@ export class Live implements Engine {
     // else's may have come after it, and more of this one comes still. Otherwise, the last line if it is this side's.
     let turn = role === "user" && event.turn != null
       ? this.turns.findLast((t) => t.role === "user" && t.id === event.turn)
-      : last?.role === role ? last : undefined;
+      : last?.role === role && !this.broken ? last : undefined;
     if (!turn) {
+      this.broken = false;
       turn = { role, text: "", key: c.addTurn(role), id: event.turn };
       if (role === "assistant") {
         turn.models = this.voice;
@@ -144,9 +148,58 @@ export class Live implements Engine {
   private history(event: Extract<LiveEvent, { type: "room.history" }>): void {
     const { c } = this;
     this.earlier = event.earlier ? c.addTurn("summary", "前の話を要約しています…", { name: "ここまでの話" }) : null;
-    for (const { role, text, name, id } of event.turns) {
-      this.turns.push({ role, text, key: c.addTurn(role, text, { name }), id });
+    for (const past of event.turns) {
+      if ("note" in past) this.wrote(past.note);
+      else if ("file" in past) this.attached(past.file);
+      else {
+        this.turns.push({ role: past.role, text: past.text, key: c.addTurn(past.role, past.text, { name: past.name }), id: past.id });
+        this.broken = false; // the last line is of words said again: more of them goes on with it
+      }
     }
+  }
+
+  // What the expert wrote in the chat, and a file attached: each a line of its own.
+  private wrote(text: string): void {
+    this.c.addTurn("note", text);
+    this.broken = true;
+  }
+
+  private attached(file: Attachment): void {
+    this.c.addTurn("file", file.name, { file, name: file.by || undefined });
+    this.broken = true;
+  }
+
+  attach(file: File): void {
+    const socket = this.live?.socket;
+    if (socket?.readyState !== 1) return this.c.error(`「${file.name}」を添付できませんでした: 会話にまだつながっていません。`);
+    const ref = ++this.offered;
+    this.offers.set(ref, file);
+    this.c.sending(1);
+    socket.send(JSON.stringify({ type: "file.offer", ref, name: file.name, mime: file.type, size: file.size }));
+  }
+
+  // The room says where the file offered goes: sent there, and the room is told it has been.
+  private async upload(event: Extract<LiveEvent, { type: "file.upload" }>): Promise<void> {
+    const file = this.offers.get(event.ref);
+    if (!file) return;
+    try {
+      const form = new FormData();
+      for (const [field, value] of Object.entries(event.fields)) form.append(field, value);
+      form.append("file", file);
+      const response = await fetch(event.url, { method: "POST", body: form, signal: this.over.signal });
+      if (!response.ok) throw new Error(`${response.status}`);
+      this.live?.socket?.send(JSON.stringify({ type: "file.sent", ref: event.ref, id: event.id }));
+    } catch (error) {
+      if (!this.over.signal.aborted) this.c.error(`「${file.name}」を送れませんでした: ${error}`);
+    } finally {
+      this.done(event.ref);
+    }
+  }
+
+  private done(ref: number | undefined): File | undefined {
+    const file = ref == null ? undefined : this.offers.get(ref);
+    if (file && this.offers.delete(ref!)) this.c.sending(-1);
+    return file;
   }
 
   private event(event: LiveEvent): void {
@@ -159,6 +212,13 @@ export class Live implements Engine {
       this.earlier = null;
     } else if (event.type === "session.input_transcript.other") this.heard(event);
     else if (event.type === "activity") c.activity(event);
+    else if (event.type === "chat.note") this.wrote(event.text);
+    else if (event.type === "attachment") this.attached(event.file);
+    else if (event.type === "file.upload") void this.upload(event);
+    else if (event.type === "file.refused") {
+      const file = this.done(event.ref);
+      c.error(`${file ? `「${file.name}」を` : ""}添付できませんでした: ${event.message}`);
+    }
     else if (event.type === "character.state") void c.scene.state(event); // where the creature is, the same for everyone
     else if (event.type === "session.input_transcript.delta") this.said("user", event);
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);

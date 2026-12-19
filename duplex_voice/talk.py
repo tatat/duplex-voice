@@ -14,13 +14,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from typing import ClassVar
 
-from . import character, expert, transcript
+from . import character, expert, files, transcript
 from .memory import Memory
 from .transcript import Speaker, Transcript
+
+TOLD = 1000  # characters of what the expert wrote in the chat that a reader of the transcript is told
+
+
+@dataclasses.dataclass(frozen=True)
+class Wrote:
+    """The expert wrote something in the chat (Markdown), beside what the voice says: kept in the history where it was."""
+
+    at: float
+    text: str
+    breaks: ClassVar[bool] = True  # what the voice says after it is another turn (Transcript.note)
+
+    def told(self) -> str:
+        """As a reader of the transcript is told of it."""
+        cut = self.text if len(self.text) <= TOLD else f"{self.text[:TOLD]}…"
+        return f"the expert wrote in the chat (shown to the user, not spoken):\n{cut}"
 
 
 class Talk:
@@ -28,7 +46,8 @@ class Talk:
 
     ``send`` tells the pages where the creature is. ``digest`` (over, keep): with more turns than ``over`` not yet in
     the notes, all but the last ``keep`` are put there (None: no notes are kept). ``since`` says how long after the
-    last words heard a line of the log is printed.
+    last words heard a line of the log is printed. ``store``: where the files attached to the conversation are kept,
+    as ``room``'s (None: none can be attached). ``sandbox``: where the expert runs scripts (None: it runs none).
     """
 
     def __init__(
@@ -41,11 +60,18 @@ class Talk:
         many: Callable[[], bool] | None = None,
         tell: Callable[..., None] | None = None,
         since: Callable[[], str] | None = None,
+        store: files.Store | None = None,
+        room: str = "",
+        sandbox: object = None,
     ) -> None:
+        self.send = send
         self.many = many or (lambda: False)
         self.since = since or (lambda: " " * 7)
         # All that happens, in order: what is said (the log's turns) and what happens to the creature (the body's).
-        self.history: list[character.Happened | dict] = []
+        # ... what the expert writes in the chat (Wrote) and the files attached (files.Attached).
+        self.history: list[character.Happened | Wrote | files.Attached | dict] = []
+        self.files = files.Files(store, room, self.attached) if store else None
+        self.sandbox = sandbox
         self.log = Transcript(clock or (lambda who: 0.0), self.history, turns)
         self.memory = Memory(self.log, self.script, tell or (lambda *said, **how: None), *digest) if digest else None
         self.body = character.Body(send, self.history, self.happened)  # where the creature is, the same on every page
@@ -74,6 +100,8 @@ class Talk:
             task.cancel()
         await asyncio.gather(*working, return_exceptions=True)
         await self.director.close()
+        if self.files:
+            await self.files.close()
 
     # ---- what is said
 
@@ -105,9 +133,11 @@ class Talk:
         self.director.said(self.turns, self.turn)
 
     def events(self) -> dict[int | None, list[str]]:
-        """What the creature took up once each turn had begun and before the next did, in words, by the turn (its
-        id()); and, by None, what it took up before anything was said."""
+        """What the creature took up once each turn had begun and before the next did, and what was written in the
+        chat and attached to it meanwhile, in words, by the turn (its id()); and, by None, what there was of these
+        before anything was said."""
         words = {id(did): line for did, line in self.body.taken()}
+        words |= {id(entry): entry.told() for entry in self.history if isinstance(entry, Wrote | files.Attached)}
         between = {turn: [words[id(entry)] for entry in entries if id(entry) in words] for turn, entries in self.log.between().items()}
         return {turn: lines for turn, lines in between.items() if lines}
 
@@ -123,6 +153,38 @@ class Talk:
             before = [f"event (before this): {event}" for event in ([] if rows else events.get(None, []))]
             after = [f"event: {event}" for event in events.get(id(turn), [])]
             rows.append({"role": turn["role"], "text": "\n".join([transcript.spoken(as_heard, many), *before, *after])})
+        return rows
+
+    # ---- the chat
+
+    async def wrote(self, text: str) -> None:
+        """The expert writes in the chat: kept where it was written, and shown on every page."""
+        self.history.append(Wrote(time.monotonic(), text))
+        await self.send({"type": "chat.note", "text": text})
+
+    async def attached(self, file: files.Attached) -> None:
+        """A file has come into the conversation (Files): kept where it came, and shown on every page."""
+        assert self.files
+        self.history.append(file)
+        await self.send({"type": "attachment", "file": self.files.shown(file)})
+
+    def shown(self, since: dict | None = None) -> list[dict]:
+        """The conversation as a page coming in is shown it, in order, from the turn ``since`` (None: from the
+        beginning): the turns that say something (``{"role", "text", ...}``), what was written in the chat
+        (``{"note"}``) and the files attached (``{"file"}``)."""
+        begun = since is None
+        rows: list[dict] = []
+        for entry in self.history:
+            begun = begun or entry is since
+            if not begun:
+                continue
+            if isinstance(entry, dict):
+                if entry["text"].strip():
+                    rows.append(entry)
+            elif isinstance(entry, Wrote):
+                rows.append({"note": entry.text})
+            elif isinstance(entry, files.Attached) and self.files:
+                rows.append({"file": self.files.shown(entry)})
         return rows
 
     # ---- the creature
@@ -205,4 +267,4 @@ class Talk:
 
     def think(self, question: str = "", tell: Callable[[str], None] | None = None, turns: list[dict] | None = None) -> AsyncGenerator[str]:
         """The expert's answer, a part at a time, from the transcript (``turns``: as someone else has put it together)."""
-        return expert.think(self.script() if turns is None else turns, question, tell=tell)
+        return expert.think(self.script() if turns is None else turns, question, tell=tell, talk=self)

@@ -8,6 +8,8 @@ export interface Engine {
   drop(): void;
   /** A meeting from here on, or a talk with one person again. */
   setGate?(on: boolean): void;
+  /** A file for the conversation: offered to the room, and sent where it says. */
+  attach?(file: File): void;
   /** The microphone is heard by nobody from here on, or by everyone again. */
   setMuted(on: boolean): void;
 }

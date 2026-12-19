@@ -172,7 +172,14 @@ class Transcript:
             }
         else:
             last = turns[-1] if turns else None
-            if last and last["role"] == role:
+            # Something written or attached since (an entry that ``breaks``) is between what was said before it and
+            # what is said now: those are two turns, in the order it all happened.
+            broken = False
+            for entry in reversed(self.history):
+                if entry is last:
+                    break
+                broken = broken or getattr(entry, "breaks", False)
+            if last and last["role"] == role and not broken:
                 last["text"] += text
                 return last, False
             self.close_open()

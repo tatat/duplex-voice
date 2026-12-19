@@ -317,7 +317,7 @@ class Body:
     is told the same.
     """
 
-    def __init__(self, send, history: list[Happened | dict], note=None) -> None:
+    def __init__(self, send, history: list, note=None) -> None:  # (the conversation's history: what is not the creature's is passed over)
         # ``note(line, why)``: what it took up, in words, as it does (``why``: Did's).
         self.send, self.history, self.note = send, history, note or (lambda line, why: None)
         self.history.append(Did(time.monotonic(), "read", "whim", 4.0))  # it begins there, reading

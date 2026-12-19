@@ -273,6 +273,7 @@ class Sonic:
                 "system",
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
+                + voice.chat(bool(self.on.talk.files))
                 + character.BODY_TOOL
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")

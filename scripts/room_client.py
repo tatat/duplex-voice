@@ -13,6 +13,7 @@ SCRIPT is a JSON list of steps, each one of:
     {"quiet": 3.5}                           seconds in which nobody says anything
     {"wait": 20}                             until the voice has been quiet for 2 s (or this many seconds have gone)
     {"mute": "名前"} / {"unmute": "名前"}    the page mutes its microphone (tells the room, and sends none), or sends it again
+    {"attach": "名前", "file": "PATH"}       the page attaches a file to the conversation (a server started with --files)
     {"leave": "名前"}                        the page says goodbye
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
@@ -54,6 +55,7 @@ class Page:
         self.ws: Any = None  # its socket, once it has come in
         self.tasks: list[asyncio.Task] = []
         self.started = asyncio.Event()
+        self.doors: asyncio.Queue[dict] = asyncio.Queue()  # what the room answered to the files it offered
 
 
 async def synthesize(http: aiohttp.ClientSession, engine: str, text: str, speaker: int) -> np.ndarray:
@@ -205,6 +207,12 @@ async def main() -> None:
                     log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
                 elif kind == "character.state":
                     log(page.name, f"creature        {event['from']} -> {event['to']}  {event.get('act')}  {event.get('why')}  {event.get('expression')}")
+                elif kind in ("file.upload", "file.refused"):
+                    page.doors.put_nowait(event)
+                elif kind == "attachment":
+                    log(page.name, f"attachment      {event['file']}")
+                elif kind == "chat.note":
+                    log(page.name, f"written in the chat:\n{event['text']}")
                 elif kind in ("activity", "error", "session.closed", "clear", "opus", "room.summary"):
                     log(page.name, f"{kind} {event.get('text') or event.get('error') or event.get('usage') or ''}")
 
@@ -257,6 +265,22 @@ async def main() -> None:
                 page.muted = "mute" in step
                 await page.ws.send_json({"type": "session.mute", "on": page.muted})
                 log(page.name, "mutes" if page.muted else "unmutes")
+            elif "attach" in step:
+                page, path = pages[step["attach"]], Path(step["file"])
+                data = path.read_bytes()  # noqa: ASYNC240 - a file of the script's own
+                await page.ws.send_json({"type": "file.offer", "ref": 1, "name": path.name, "mime": "", "size": len(data)})
+                door = await asyncio.wait_for(page.doors.get(), 10)
+                if door["type"] == "file.refused":
+                    log(page.name, f"not attached: {door['message']}")
+                    continue
+                form = aiohttp.FormData(door["fields"])
+                form.add_field("file", data, filename=path.name)
+                # Where the room says, which may be beside the room's own address.
+                async with http.post(
+                    URL(args.url.replace("ws", "http", 1)).join(URL(f"/{door['url']}")) if "://" not in door["url"] else door["url"], data=form
+                ) as sent:
+                    log(page.name, f"sent {path.name} ({len(data)} bytes): {sent.status}")
+                await page.ws.send_json({"type": "file.sent", "ref": 1, "id": door["id"]})
             elif "leave" in step:
                 page = pages.pop(step["leave"])
                 await page.ws.send_json({"type": "session.close"})

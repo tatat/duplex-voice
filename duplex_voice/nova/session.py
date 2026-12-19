@@ -13,7 +13,7 @@ from typing import Any
 import aiohttp
 import numpy as np
 
-from .. import llm, transcript, voice
+from .. import files, llm, sandbox, transcript, voice
 from ..live import VOICES as LIVE_VOICES
 from ..live import Live
 from ..recognizers import TranscribeSession
@@ -42,9 +42,10 @@ class Session:
     """A room's conversation with the model: what the pages send up, what the model tells of (it is the model's
     ``Listener``, speaker.py), and what is kept between."""
 
-    def __init__(self, room: Room, asked: dict, args, tts, make: Callable[[Listener], Speaker] | None = None) -> None:
+    def __init__(self, room: Room, asked: dict, args, tts, make: Callable[[Listener], Speaker] | None = None, store: files.Store | None = None) -> None:
         """``tts``: another voice that reads what Nova Sonic writes. ``make``: the engine, where it is neither Nova
-        Sonic nor GPT-Live (the first pipeline, which the server puts together)."""
+        Sonic nor GPT-Live (the first pipeline, which the server puts together). ``store``: where the files attached
+        to the conversation are kept (None: none can be attached)."""
         self.room, self.asked, self.args, self.tts = room, asked, args, tts
         # The engine, as the pages and the log are told of it.
         self.name = "パイプライン" if make else "GPT-Live" if self.args.live else "Nova Sonic"
@@ -97,6 +98,9 @@ class Session:
             many=lambda: self.room.many,
             tell=self.tell,
             since=lambda: f"{(self.now() - self.state['heard']) / 1000:5.2f} s",
+            store=store,
+            room=self.room.key,
+            sandbox=sandbox.Sandbox() if store and sandbox.enabled() else None,
         )
         self.log, self.avatar, self.director = self.talk.log, self.talk.body, self.talk.director
         assert self.talk.memory
@@ -197,6 +201,8 @@ class Session:
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.talk.close()
             await self.engine.close()
+            if isinstance(self.talk.sandbox, sandbox.Sandbox):
+                self.aside(self.talk.sandbox.close())  # its session at AWS is ended: nobody waits for that
             while not self.room.inbox.empty():  # whoever came in the meantime is in the room too, to be told it is over
                 p, what = self.room.inbox.get_nowait()
                 if what == "join":
@@ -364,11 +370,11 @@ class Session:
                     )
                 )
         # The last few turns word for word, and a summary of the rest: the same for whoever comes in, first time or back.
+        # With them, in order, what was written in the chat and the files attached meanwhile.
         cut = max(0, len(self.turns) - RECENT)
         past = [
-            {"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **self.named(t)}
-            for t in self.turns[cut:]
-            if t["text"].strip()
+            {"role": t["role"], "text": t["text"].strip(), **({"id": t["id"]} if t.get("id") else {}), **self.named(t)} if "role" in t else t
+            for t in self.talk.shown(self.turns[cut] if cut else None)
         ]
         print(f"room {self.room.key}: {p.name} came in ({len(self.members)} in the room)", flush=True)
         try:
@@ -653,6 +659,31 @@ class Session:
                     self.mute(p, event.get("on") is True)
                 if event.get("type") == "session.packs" and event.get("on") is False:
                     self.unpacked(p)
+                if event.get("type") == "file.offer":
+                    self.spawn(self.offered(p, event))
+                if event.get("type") == "file.sent":
+                    self.spawn(self.sent(p, event))
+
+    async def offered(self, p: Participant, event: dict) -> None:
+        """``p``'s page has a file to attach: it is told where to send it, or why it is not taken."""
+        ref = event.get("ref")
+        try:
+            if not self.talk.files:
+                raise files.Refused("この会話にはファイルを添付できない")
+            door = await self.talk.files.offer(event.get("name"), event.get("mime"), event.get("size"), p.name)
+        except files.Refused as refused:
+            self.room.put_json({"type": "file.refused", "ref": ref, "message": str(refused)}, to=[p])
+            return
+        self.room.put_json({"type": "file.upload", "ref": ref, **door}, to=[p])
+
+    async def sent(self, p: Participant, event: dict) -> None:
+        """``p``'s page has sent the file it offered: it is in the conversation, and the voice is to know."""
+        file = await self.talk.files.sent(event.get("id")) if self.talk.files else None
+        if file is None:
+            self.room.put_json({"type": "file.refused", "ref": event.get("ref"), "message": "ファイルが届かなかった"}, to=[p])
+            return
+        print(f"attached   <- {p.name}: {file.name} ({file.type}, {file.size} bytes)", flush=True)
+        await self.engine.tell(f"{p.name} attached a file to the chat: {file.name}. Only the expert can read it.")
 
     def unpacked(self, p: Participant) -> None:
         """``p``'s page packs its microphone no more (its encoder failed): what it sends from here on is samples, as

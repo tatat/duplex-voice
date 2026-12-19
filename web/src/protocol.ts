@@ -14,7 +14,23 @@ export interface Speakers {
   room?: Present;
   /** Who signed in, where the page went straight to the Runtime (direct.ts adds it). */
   signed?: string;
+  /** Whether files can be attached to the conversation. */
+  files?: boolean;
 }
+
+/** A file attached to the conversation (files.py). `by`: whose page sent it ("": the expert made it). `url`: where
+ *  it is read. */
+export interface Attachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  by: string;
+  url: string;
+}
+
+/** A turn of the talk so far, as a page coming in is shown it; or what was written in the chat or attached meanwhile. */
+export type Past = { role: "user" | "assistant"; text: string; name?: string; id?: number } | { note: string } | { file: Attachment };
 
 /** Who is in a conversation, as its pages are told: also, in the order of `members`, who each one is, and the number
  *  their voice comes marked with for now (0: it is not passed on). */
@@ -79,7 +95,16 @@ export type LiveEvent =
   | { type: "pause" }
   | { type: "resume" }
   | ({ type: "room.members"; many?: boolean } & Roster)
-  | { type: "room.history"; turns: { role: "user" | "assistant"; text: string; name?: string; id?: number }[]; earlier: boolean }
+  | { type: "room.history"; turns: Past[]; earlier: boolean }
+  /** A file has come into the conversation: someone's, or the expert's. */
+  | { type: "attachment"; file: Attachment }
+  /** The expert wrote in the chat (Markdown). */
+  | { type: "chat.note"; text: string }
+  /** This page offered a file ({ type: "file.offer", ref, name, mime, size }): where to send it, as a form with
+   *  `fields` and the file last, as `file`. Once sent, the page says so: { type: "file.sent", ref, id }. */
+  | { type: "file.upload"; ref: number; id: string; url: string; fields: Record<string, string> }
+  /** The file this page offered, or said it sent, is not taken. */
+  | { type: "file.refused"; ref?: number; message: string }
   | { type: "room.summary"; text: string }
   | { type: "session.input_transcript.other"; turn: number; text: string; same: boolean; name?: string }
   | ({ type: "activity" } & ActivityEvent)

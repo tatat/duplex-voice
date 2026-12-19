@@ -61,6 +61,7 @@ flowchart LR
 - **Nova Sonic**：マイクの音声を受け取り、応答をテキストで出力する。雑談や相づちには、Claude Opus を介さずに応答する。
 - **Claude Opus（エキスパート）**：知識や調査が必要な質問は、Sonic がツール `ask_expert` で問い合わせる。回答を待つ間は、事前に合成した待機メッセージ（「ちょっと待つのだ」など）を再生する。[Strands Agents](https://strandsagents.com/) のエージェントとして実装していて、必要に応じて Web 検索（Bedrock AgentCore）を使う。ツールを追加するには、関数（`strands.tool`）を書いて [expert.py](duplex_voice/expert.py) の `tools()` に加える。Sonic は Strands に移していない（[docs/strands-sonic.md](docs/strands-sonic.md)）。
 - **VOICEVOX**：Sonic が出力したテキストを読み上げる。0.26 以降のエンジンでは、合成できた分から順に受け取って再生する（`--tts-segment`）。
+- **チャットと添付**：通話画面の発言の欄は文字のチャットを兼ねる。Opus は読み上げる回答とは別に、ツール `write_chat` で Markdown（表、コード、手順）をチャットに書く。`--sonic` か `--live` に `--files DIR` を付けると、利用者はページからファイルを添付でき、Opus は `read_file` でテキストと画像を読み、`attach_file` でテキストのファイルを添付する。`--code-interpreter` を付けると、Opus は `run_script` で Python のスクリプトを AgentCore Code Interpreter で実行する。指定した添付は実行環境の `in/` に置かれ、スクリプトが `out/` に書いたファイルは会話に添付される。実行環境のセッションは部屋ごとに 1 つで、最初の実行で開始し、会話が終わると停止する。チャットへの書き込みと添付は会話の履歴に記録し、Opus に渡す書き起こし、新しいストリームへの履歴、要約、あとから部屋に入ったページへの表示に含める。ファイルの置き場はインターフェース（[files.py](duplex_voice/files.py) の `Store`）で、実装はローカルのディレクトリ（`Local`）。ページは WebSocket でアップロード先と表示用の URL を受け取り、そこへフォームで送信する。ページが画像として表示するのは PNG、JPEG、GIF、WebP だけで、それ以外はダウンロードのリンクにする。チャットの Markdown に含まれる画像は描画しない（描画すると、Opus が読んだ内容に誘導されて書いた URL へページが自動で要求を送るため）。上限は 1 件 10 MB、1 つの会話で 50 件。ページが受け取ったアップロード先は 120 秒で無効になる。`--files` は `--runtime` と併用できない。
 - **Amazon Transcribe**：同じ音声を並行して書き起こす（`--sonic-transcribe`）。Sonic の認識結果と異なる場合は、両方を Opus に渡す。
 - **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を検出したときだけ、その発言を先頭から Sonic に入力する。やりとりが終わると、Sonic は待機に戻る。ページのスイッチで会話中に切り替えられる。
 - **部屋**：同じ URL（`?room=…`）を開いた利用者は同じ会話に参加する。Sonic に入力するのは一度に 1 人の音声で、参加者どうしの音声はサーバー経由で互いのページに転送する。`--sonic-gate` の名前を設定している場合、2 人目が初めて参加したときに会議モードに切り替わる。ミュートにも対応している。詳細は [docs/rooms.md](docs/rooms.md)。
@@ -85,7 +86,7 @@ http://127.0.0.1:8787 を開く。ページを変更しながら確認すると�
 
 部屋の描画だけを確認するときは、`npm run dev` で配信される `/room.html` を開く。部屋を単体で表示し、会話が部屋に送る呼び出し（サーバーが通知する位置と動作、発話の吹き出し）をボタンから実行する。サーバーは不要。ビルドの出力には含まれない。
 
-- AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える認証情報が必要。`--aws-profile`（未指定なら `AWS_PROFILE` か既定）のプロファイルを botocore が読み込む（`aws login`、SSO にも対応）。
+- AWS（東京）：Bedrock の Nova 2.5 Sonic、Transcribe、AgentCore の Web 検索を使える認証情報が必要。`--code-interpreter` には AgentCore Code Interpreter（`StartCodeInterpreterSession`、`InvokeCodeInterpreter`、`StopCodeInterpreterSession`）の権限も必要。`--aws-profile`（未指定なら `AWS_PROFILE` か既定）のプロファイルを botocore が読み込む（`aws login`、SSO にも対応）。
 - Claude：既定は Anthropic の API（`ant auth login` か `ANTHROPIC_API_KEY`）。`--claude bedrock` で Bedrock 経由になる。
 - `--live` には OpenAI の API キーが必要（`OPENAI_API_KEY` か、macOS のキーチェーン項目 `duplex-voice-openai`）。
 - フラグの一覧は `python -m duplex_voice --help`。

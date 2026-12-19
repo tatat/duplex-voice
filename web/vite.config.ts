@@ -12,6 +12,6 @@ export default defineConfig({
   build: { outDir: "../duplex_voice/web", emptyOutDir: true },
   server: {
     fs: { allow: [".."] }, // room.json lies in the Python package, which reads it too
-    proxy: { "/api": server, "/ws": { target: server, ws: true } },
+    proxy: { "/api": server, "/files": server, "/ws": { target: server, ws: true } },
   },
 });
