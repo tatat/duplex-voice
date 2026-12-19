@@ -305,7 +305,7 @@ export class RoomScene {
   }
 
   /** Where the creature is, as the server has it: walking from `from` to `to`, set off `elapsed` seconds ago, to do
-   * `act` there; or (no `to`) standing at `from` doing `act`. Every page in the room is told the same. */
+   * `act` there (long ago: it is there, doing it). Every page in the room is told the same. */
   async state(event: CharacterState): Promise<void> {
     if (!this.running) return;
     const c = this.creature;
@@ -316,13 +316,7 @@ export class RoomScene {
     c.expressionUntil = performance.now() + (event.expression_left ?? 0) * 1000;
     c.i = event.from.i;
     c.j = event.from.j;
-    if (!event.to || !(event.to in PLACES)) {
-      // Standing where it stopped, turned to us: the same on a page that saw it walk there and on one that did not.
-      c.pose = event.act;
-      c.sx = 1;
-      c.back = false;
-      return;
-    }
+    if (!(event.to in PLACES)) return; // a place this page was not built with
     const plan = c.plan;
     if ((await this.go(event.to, event.elapsed)) && plan === c.plan) this.settle(event.to, event.act);
   }

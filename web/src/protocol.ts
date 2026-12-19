@@ -49,11 +49,11 @@ export interface ActivityEvent {
 /** Where the creature is, as the server has it (character.py, Body.state): told by every engine's server. */
 export interface CharacterState {
   type: "character.state";
-  /** Why it is there, as the server keeps it: not drawn. */
-  mode: "life" | "talk" | "think" | "away";
+  /** What it took this up for, as the server keeps it: not drawn. */
+  why: "whim" | "said" | "asked";
   from: { i: number; j: number };
-  to?: string | null;
-  elapsed?: number;
+  to: string;
+  elapsed: number;
   act: string;
   expression?: string;
   expression_left?: number;

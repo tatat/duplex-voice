@@ -204,6 +204,9 @@ class Live:
     async def tell(self, text: str) -> None:
         await self._append("session.thinking.append", None, text)
 
+    async def happened(self, text: str) -> None:
+        """It speaks when the user has, and of what it is told to say: let go by."""
+
     async def renew(self) -> None:
         raise Unsupported("GPT-Live は会話の途中で指示を変えられない")
 

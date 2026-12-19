@@ -12,7 +12,6 @@ import "../style.css";
 const PLACES: Record<string, { name: string; i: number; j: number; acts: Record<string, string> }> = plan.places;
 const EXPRESSIONS: Record<string, string> = plan.expressions;
 // What the scene draws apart from what is done at a place: on the way, arrived, turned to us.
-const POSES = ["stand", "face", "listen", "walk"];
 const ACTS = [...new Set(Object.values(PLACES).flatMap((place) => Object.keys(place.acts)))];
 
 const scene = new RoomScene();
@@ -99,9 +98,8 @@ function State() {
   const [expression, setExpression] = useState("");
   const send = () => {
     const at = PLACES[from]!;
-    // (The mode is the server's own account of why it is there: nothing is drawn by it.)
     void scene.state({
-      type: "character.state", mode: "life", from: { i: at.i, j: at.j }, to: to || null, elapsed, act,
+      type: "character.state", why: "whim", from: { i: at.i, j: at.j }, to, elapsed, act,
       ...(expression ? { expression, expression_left: 4 } : {}),
     });
   };
@@ -109,8 +107,8 @@ function State() {
     <fieldset>
       <legend><code>state</code>：サーバーが保持する位置</legend>
       <Pick label="from" value={from} set={setFrom} options={places} />
-      <Pick label="to" value={to} set={setTo} options={places} none="なし（from にいる）" />
-      <Pick label="act" value={act} set={setAct} options={[...ACTS, ...POSES].map((key) => [key, key])} />
+      <Pick label="to" value={to} set={setTo} options={places} />
+      <Pick label="act" value={act} set={setAct} options={ACTS.map((key) => [key, key])} />
       <label>elapsed（秒）<input type="number" min={0} step={0.5} value={elapsed} onChange={(event) => setElapsed(Number(event.target.value) || 0)} /></label>
       <Pick label="expression" value={expression} set={setExpression} options={expressions} none="なし" />
       <button onClick={send}>state</button>

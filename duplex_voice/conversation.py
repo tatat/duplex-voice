@@ -271,6 +271,9 @@ class Conversation:
                 # Said as it begins to be heard: no unit goes with it, for these are words a page is playing.
                 self._spawn(self.on.saying(self.units[unit], asked))
 
+    async def happened(self, text: str) -> None:
+        """It speaks in answer only (and is told where its body is with every turn): let go by."""
+
     async def tell(self, text: str) -> None:
         self.notes.append(text)
         del self.notes[:-NOTES]

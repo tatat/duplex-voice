@@ -134,6 +134,8 @@ class Session:
         self.loose: set[asyncio.Future] = set()  # what is being done beside the conversation and outlives it (aside)
         self.working: set[asyncio.Future] = set()  # what is being done for the conversation, and ends with it (spawn)
         self.engine: Speaker = make(self) if make else Live(self, self.args) if self.args.live else Sonic(self, self.args)  # what talks
+        # What the creature takes up by itself, the voice may say a word about (an engine that can).
+        self.talk.noticed = lambda line: self.spawn(self.engine.happened(line))
         self.made = make is not None
         self.began = 0.0  # when the model was first listening
         self.marked: set[str] = set()  # the firsts already printed (mark)
@@ -231,6 +233,13 @@ class Session:
         """To every page, without waiting for it."""
         sending = asyncio.ensure_future(self.room.send_json(data))
         sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    def unasked(self, on: bool = True) -> None:
+        self.state["unasked"] = on
+
+    @property
+    def unprompted(self) -> bool:
+        return bool(self.state.get("unasked"))
 
     def tell(self, text: str, key: str = "", done: bool = False) -> None:
         """What is going on behind the voice, for the page to show: with a key, something that takes a while, until done."""
@@ -787,7 +796,7 @@ class Session:
         self.gate["touched"] = time.monotonic()
         if began:
             return
-        self.state["heard"] = self.now()
+        self.state["heard"], self.state["unasked"] = self.now(), False
         if self.gate.get("called"):
             print(f"  (the model took the utterance to be over {time.monotonic() - self.gate.pop('called'):.2f} s after its name was heard)", flush=True)
         who = who or self.floor["p"]
@@ -809,7 +818,7 @@ class Session:
         """What is about to be said (``asked``: what was asked of the expert for it, and answered; ``unit``: the
         voice that carries it)."""
         cut = self.state["cut"]  # as of now: cut in on while the pages are being told, it is not to be read out after all
-        said = self.talk.saying(text, end=" ")
+        said = self.talk.saying(text, end=" ", aside=self.unprompted)
         if self.tts and unit is None:
             self.said_ids += 1
             unit = ("read", self.said_ids)  # the other voice's reading of it
@@ -820,8 +829,9 @@ class Session:
             said.setdefault("asked", []).append(asked)
         self.gate["answered"] = True
         self.state["until"] = max(self.state["until"], time.monotonic() + 1.5)  # its voice is on the way: not a quiet moment
-        wait = self.now() - self.state["heard"]
-        print(f"  {wait / 1000:5.2f} s  [{self.name}{' → opus' if asked else ''}] {text}", flush=True)
+        # (Nothing was waited for by what it says of its own accord.)
+        wait = None if self.unprompted else self.now() - self.state["heard"]
+        print(f"  {'     ' if wait is None else format(wait / 1000, '5.2f')} s  [{self.name}{' → opus' if asked else ''}] {text}", flush=True)
         if asked:
             await self.room.send_json({"type": "opus"})
         # The wait is told as it was measured here. The page cannot work it out from the transcripts' times: the model's

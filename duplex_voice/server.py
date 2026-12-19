@@ -444,6 +444,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="with --sonic: the user's short sounds while the voice is playing are kept from the model (which stops speaking at any sound); passed to it like everything else; or passed to it, while what it had begun to say is said to the end over them",
     )
     sonic.add_argument(
+        "--sonic-notice",
+        choices=("aloud", "quiet"),
+        default="aloud",
+        help="with --sonic: what the creature takes up by itself in a quiet moment is written to the model as it happens, and the model says a word about it; or is not",
+    )
+    sonic.add_argument(
         "--sonic-history",
         choices=("events", "reminder", "script"),
         default="reminder",

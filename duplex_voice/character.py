@@ -7,13 +7,14 @@ tool for it, so that their timing stays their own (but for Nova Sonic, where ask
 
 The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
 here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
-which moves the body (Body.move). What happens to the body is also written down, a line at a time, for whoever
-is given ``note``: the voice is told it when it looks around, and what it did on its words is kept with the conversation.
+which moves the body (Body.move). What happens to the body is kept, in order, and is all that is kept of it: where it
+is and what it does are worked out from that, and so is what the voice is told when it looks around.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import itertools
 import json
 import random
@@ -71,12 +72,7 @@ OWN = _description("自分の")
 # with the room" instead was called in one conversation of three.
 LOOK = "look_around"
 LOOKING = "自分の体がいま部屋のどこにいて、何をしているか、少し前から部屋で何が起きたかを確かめる。"
-# What it is doing, in the words the voice is told: the places' own, and what it does wherever it is.
-DOING = {act: label for place in PLACES.values() for act, label in place["acts"].items()} | {
-    "face": "相手のすぐ前で向き合っている",
-    "stand": "立っている",
-}
-# The same, and the places, in what is written down of it (Body's ``note``, ``now``): a record for the models to
+# What it does, and the places, in what is told of it (Body.told, now): a record for the models to
 # read, not words for them to say, and so in English, as the tool's own names are.
 DID = {
     "tea": "make tea",
@@ -87,10 +83,9 @@ DID = {
     "write": "write",
     "research": "look something up",
     "face": "be right in front of the user",
-    "stand": "stand",
 }
 AT = {"kitchen": "the kitchen", "shelf": "the bookshelf", "sofa": "the sofa", "window": "the window", "desk": "the desk", "front": "right in front of the user"}
-assert set(DID) == set(DOING) and set(AT) == set(PLACES), "something it does, or somewhere it goes, has no name in the record"
+assert set(DID) == set(WHERE) and set(AT) == set(PLACES), "something it does, or somewhere it goes, has no name in the record"
 
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
 BODY = (
@@ -213,7 +208,8 @@ class Director:
 
 HUB, NEAR, SPEED = PLAN["hub"], PLAN["near"], PLAN["speed"]
 SITTING = {"read", "doze", "write", "research"}
-QUIET = 15.0  # seconds of quiet after which it goes back to its own life
+QUIET = 15.0  # seconds of quiet after which what it does next is its own to choose again
+FACE = 4.0  # seconds a face lasts
 
 
 def route(start: dict, place: str) -> list[dict]:
@@ -234,149 +230,218 @@ def along(points: list[dict], walked: float) -> tuple[dict, bool]:
     return dict(points[-1]), True
 
 
+def long(points: list[dict]) -> float:
+    return sum(((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5 for a, b in itertools.pairwise(points))
+
+
+# What happens to the creature, each with when. Nothing else is kept of it (Body).
+@dataclasses.dataclass(frozen=True)
+class Did:
+    """It takes something up, which is done at one place (WHERE): it goes there, or is there. ``why``: of its own
+    accord (whim), for ``stay`` seconds once it is there; because the voice said so, or named it (said); or because
+    the expert is asked something (asked)."""
+
+    at: float
+    act: str
+    why: str
+    stay: float = 0.0
+
+    @property
+    def place(self) -> str:
+        return WHERE[self.act]
+
+
+@dataclasses.dataclass(frozen=True)
+class Faced:
+    at: float
+    expression: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Heard:
+    at: float
+
+
+@dataclasses.dataclass(frozen=True)
+class Said:
+    """The voice speaks, for about ``seconds``."""
+
+    at: float
+    seconds: float
+
+
+@dataclasses.dataclass(frozen=True)
+class Asked:
+    """The expert is being asked something (``on``), or no longer is."""
+
+    at: float
+    on: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class Walk:
+    """Where it is going, or is: from ``start``, set off at ``began``, to do what ``did`` says there."""
+
+    start: dict
+    began: float
+    did: Did
+
+    def here(self, now: float) -> tuple[dict, bool]:
+        return along(route(self.start, self.did.place), (now - self.began) * SPEED)
+
+    def there(self) -> float:
+        """When it gets there."""
+        return self.began + long(route(self.start, self.did.place)) / SPEED
+
+
 class Body:
     """The creature as a conversation's pages see it (everyone in a room, the same): where it is and what it does,
     decided here and told to every page.
 
-    A walk is told as where it began, where it goes and how long ago it began: the pages work out the rest by the
-    same rules (route, SPEED), so the creature is in the same place on all of them, and a page that comes in late is
-    told the same. What moves it: its own life; a question with opus (to the desk); and what the voice's words or
-    the voice itself ask for (``move``). Being spoken to and speaking do not: it talks from wherever it is, whatever
-    it is doing, and comes to the front only when that is what it was asked to do.
+    All that is kept is what has happened to it, in order (``history``): what it took up and why, the faces it made,
+    when it was spoken to and spoke, when the expert was asked. Where it is, what it is doing, what face it has, how
+    long the talk has been quiet and what it should do next are all worked out from that, whenever they are asked.
+
+    It is always at something somewhere, or on its way there. What gives it something to do: its own life (``live``);
+    a question with the expert (the desk); and what the voice's words or the voice itself ask for (``move``). They
+    differ only in how long it stays at it: a whim for a while, the others until the talk has been quiet a while,
+    after which either is left for a whim. Being spoken to and speaking move it nowhere: it talks from wherever it
+    is, whatever it is doing, and comes to the front only when that is what it was asked to do.
+
+    A walk is told to the pages as where it began, where it goes and how long ago it began: they work out the rest by
+    the same rules (route, SPEED), so the creature is in the same place on all of them, and a page that comes in late
+    is told the same.
     """
 
     def __init__(self, send, note=None) -> None:
-        # ``note(line, kept)``: what happens to it, as it happens; ``kept``: something it did on the conversation's
-        # account, which belongs with what was said.
-        self.send, self.note = send, note or (lambda line, kept: None)
-        sofa = PLACES["sofa"]
-        self.start = {"i": sofa["i"], "j": sofa["j"]}  # where the current walk began, or where it stands
-        self.place: str | None = None  # where it is going (or is): None, standing where it stopped
-        self.began = time.monotonic()
-        # life: busy with itself, talking or not; think: at the desk while opus answers; away: gone to do what
-        # it said it would; talk: come to the front, to whoever it talks with
-        self.act, self.mode = "read", "life"
-        self.expression, self.expression_until = "neutral", 0.0
-        self.last_talk, self.talk_until, self.thinking = 0.0, 0.0, False
+        # ``note(line, why)``: what it took up, in words, as it does (``why``: Did's).
+        self.send, self.note = send, note or (lambda line, why: None)
+        self.history: list[Did | Faced | Heard | Said | Asked] = [Did(time.monotonic(), "read", "whim", 4.0)]  # it begins there, reading
 
-    # Where it is now, and the state as the pages are told it.
-    def _here(self) -> tuple[dict, bool]:
-        if self.place is None:
-            return dict(self.start), True
-        return along(route(self.start, self.place), (time.monotonic() - self.began) * SPEED)
+    # ---- what the history says
+
+    def walk(self, upto: int | None = None) -> Walk:
+        """The walk it is on, or has ended (as of the first ``upto`` things that happened). Something else to do at
+        the place it is at, or is going to, is no new walk: the one there is goes on."""
+        walk: Walk | None = None
+        for event in self.history[:upto]:
+            if not isinstance(event, Did):
+                continue
+            if walk is None:  # where it begins
+                walk = Walk({"i": PLACES[event.place]["i"], "j": PLACES[event.place]["j"]}, event.at, event)
+            elif event.place == walk.did.place:
+                walk = dataclasses.replace(walk, did=event)
+            else:
+                walk = Walk(walk.here(event.at)[0], event.at, event)
+        assert walk
+        return walk
 
     def arrived(self) -> bool:
-        return self._here()[1]
+        return self.walk().here(time.monotonic())[1]
+
+    def expression(self, now: float) -> tuple[str, float]:
+        """Its face, and for how long yet."""
+        last = next((event for event in reversed(self.history) if isinstance(event, Faced)), None)
+        left = last.at + FACE - now if last else 0.0
+        return (last.expression, left) if last and left > 0 else ("neutral", 0.0)
+
+    @property
+    def thinking(self) -> bool:
+        return next((event.on for event in reversed(self.history) if isinstance(event, Asked)), False)
+
+    def talked(self) -> float:
+        """When the talk last was: the last word heard, the end of the voice's own words, what was done on its
+        account. (Nothing yet: when the room began.)"""
+        last, until = self.history[0].at, 0.0
+        for event in self.history:
+            if isinstance(event, Said):
+                until = max(until, event.at) + event.seconds
+            if not (isinstance(event, Did) and event.why == "whim") and not isinstance(event, Faced):
+                last = event.at
+        return max(last, until)
 
     def state(self) -> dict:
         now = time.monotonic()
+        walk, (expression, left) = self.walk(), self.expression(now)
         return {
             "type": "character.state",
-            "from": self.start,
-            "to": self.place,
-            "elapsed": round(now - self.began, 3),
-            "act": self.act,
-            "mode": self.mode,
-            "expression": self.expression if now < self.expression_until else "neutral",
-            "expression_left": round(max(0.0, self.expression_until - now), 2),
+            "from": walk.start,
+            "to": walk.did.place,
+            "elapsed": round(now - walk.began, 3),
+            "act": walk.did.act,
+            "why": walk.did.why,
+            "expression": expression,
+            "expression_left": round(left, 2),
         }
 
     def now(self) -> str:
         """Where it is and what it does, in words."""
-        if self.place is not None:
-            name = AT[self.place]
-            if self.arrived():
-                return f"at {name}; doing: {DID[self.act]}"
-            return f"walking to {name}; to do there: {DID[self.act]}"
-        # Standing where it stopped: at a place, if it had got to one.
-        here = self.start
-        at = next((AT[key] for key, p in PLACES.items() if abs(p["i"] - here["i"]) + abs(p["j"] - here["j"]) < 0.05), "the middle of the room")
-        return f"at {at}; doing: {DID[self.act]}"
+        walk = self.walk()
+        if walk.here(time.monotonic())[1]:
+            return f"at {AT[walk.did.place]}; doing: {DID[walk.did.act]}"
+        return f"walking to {AT[walk.did.place]}; to do there: {DID[walk.did.act]}"
 
-    async def _tell(self) -> None:
+    def told(self, index: int) -> str:
+        """What it took up (the thing that happened at ``index``, a Did), in words."""
+        did, before = self.history[index], self.walk(index).did
+        assert isinstance(did, Did)
+        if did.why == "asked":
+            return "the creature headed to the desk to look something up while the expert's answer is waited for"
+        if did.place == before.place:
+            line = f"the creature decided to {DID[did.act]}"
+        else:
+            line = "the creature headed right in front of the user" if did.act == "face" else f"the creature headed to {AT[did.place]} to {DID[did.act]}"
+        return f"{line}, of its own accord" if did.why == "whim" else line
+
+    def since(self, at: float) -> list[tuple[float, str]]:
+        """What it has taken up since ``at``: when, and in words."""
+        return [(event.at, self.told(index)) for index, event in enumerate(self.history) if index and isinstance(event, Did) and event.at > at]
+
+    # ---- what happens
+
+    async def _took(self, act: str, why: str, stay: float = 0.0) -> None:
+        self.history.append(Did(time.monotonic(), act, why, stay))
+        self.note(self.told(len(self.history) - 1), why)
         await self.send(self.state())
 
-    async def _go(self, place: str, act: str, mode: str) -> None:
-        here, _ = self._here()
-        self.start, self.place, self.began, self.act, self.mode = here, place, time.monotonic(), act, mode
-        await self._tell()
-
-    async def _stop(self, act: str, mode: str) -> None:
-        here, _ = self._here()
-        self.start, self.place, self.began, self.act, self.mode = here, None, time.monotonic(), act, mode
-        await self._tell()
-
-    def _at(self, place: str) -> bool:
-        return self.place == place
-
     async def live(self) -> None:
-        """Its own life, while the room lasts, talk or no talk: a place, something to do there, a while, and again.
-        What it went to do because it said so, it stays at until the talk has been quiet a while, and then goes
-        back to this."""
-        next_at = time.monotonic() + 4
+        """Its own life, while the room lasts, talk or no talk: something to do somewhere else, a while, and again.
+        What it took up on the talk's account it stays at until the talk has been quiet a while."""
         while True:
             await asyncio.sleep(0.5)
-            now = time.monotonic()
-            # Quiet since the last word heard, and since the voice's own words came to their end (talk_until).
-            if self.mode != "life" and not self.thinking and now - max(self.last_talk, self.talk_until) > QUIET:
-                self.note("the creature went back to its own life, the talk having gone quiet", False)
-                await self._stop("stand", "life")
-                next_at = now + 1
-            if self.mode != "life" or now < next_at or not self.arrived():
+            now, walk = time.monotonic(), self.walk()
+            due = now >= walk.there() + walk.did.stay if walk.did.why == "whim" else walk.here(now)[1] and not self.thinking and now - self.talked() > QUIET
+            if not due:
                 continue
-            places = [k for k in PLACES if k != "front" and not (self._at(k) and self.arrived())]
-            place = random.choice(places)
-            act = random.choice([a for a in PLACES[place]["acts"] if a != "research"])
-            self.note(f"{self._going(act)}, of its own accord", False)
-            await self._go(place, act, "life")
-            walk = len(route(self.start, place))  # roughly: it sets off now and stays a while once there
-            next_at = now + 3 * walk + 5 + random.random() * 6
+            acts = [act for act, place in WHERE.items() if place not in ("front", walk.did.place) and act != "research"]
+            await self._took(random.choice(acts), "whim", 10 + random.random() * 6)
 
-    # What goes on in the conversation.
     def heard(self) -> None:
         """A person speaks. It goes on with what it is doing: it talks from wherever it is, whatever it is at."""
-        self.last_talk = time.monotonic()
+        self.history.append(Heard(time.monotonic()))
 
     def said(self, text: str) -> None:
         """The voice speaks, for about as long as the words take. That moves it nowhere either."""
-        now = time.monotonic()
-        self.last_talk = now
-        self.talk_until = max(self.talk_until, now) + len(text) * 0.13
+        self.history.append(Said(time.monotonic(), len(text) * 0.13))
 
     async def asking(self, on: bool) -> None:
-        """A question is with opus: to the desk, where it stays through the answer, until something else is asked of
-        it or the talk has been quiet a while (live)."""
+        """A question is with the expert: to the desk, where it stays through the answer, until something else is
+        asked of it or the talk has been quiet a while (live)."""
         if on == self.thinking:
             return
-        self.thinking = on
-        self.last_talk = time.monotonic()
+        self.history.append(Asked(time.monotonic(), on))
         if on:
-            self.note("the creature headed to the desk to look something up while the expert's answer is waited for", False)
-            await self._go("desk", "research", "think")
-
-    def _going(self, act: str) -> str:
-        return "the creature headed right in front of the user" if act == "face" else f"the creature headed to {AT[WHERE[act]]} to {DID[act]}"
+            await self._took("research", "asked")
 
     async def move(self, event: dict) -> None:
         """What the voice's words, or the voice itself, ask for (``event``): something to do, which is done at its
-        place, and a face. Written down the same whichever asked: either way it is what the voice meant to do."""
+        place, and a face. The same whichever asked: either way it is what the voice meant to do. What it is doing
+        already on the talk's account is nothing new; what it was at as a whim is, from now on, what it said it
+        would do, and it stays at it as long."""
         if event.get("expression"):
-            self.expression, self.expression_until = event["expression"], time.monotonic() + 4
-        act = event.get("do")
-        if act:
-            place, mode = WHERE[act], "talk" if WHERE[act] == "front" else "away"
-            if place != self.place:
-                self.last_talk = time.monotonic()
-                self.note(self._going(act), True)
-                await self._go(place, act, mode)
-                return
-            # Where it is, or is on its way to. Something else to do there: its own to be at from now on, as if it
-            # had set out for it (think: once the answer is said, it stays), and the walk goes on as it was. What it
-            # is doing already is left as it is; but if that was a whim of its own life, it is now what it said it
-            # would do, and it stays at it as long.
-            if act != self.act:
-                self.note(f"the creature decided to {DID[act]}", True)
-                self.act, self.mode, self.last_talk = act, mode, time.monotonic()
-            elif self.mode == "life":
-                self.mode, self.last_talk = mode, time.monotonic()
-        await self._tell()
+            self.history.append(Faced(time.monotonic(), event["expression"]))
+        act, did = event.get("do"), self.walk().did
+        if act and (act != did.act or did.why == "whim"):
+            await self._took(act, "said")
+        else:
+            await self.send(self.state())
