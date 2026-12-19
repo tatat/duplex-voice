@@ -124,7 +124,7 @@ SILENCE = audio(bytes(960))  # 20 ms of it
 class Link:
     """A stream to the model, open.
 
-    ``told``: the conversation it was told when it began; ``fresh``: it has been told one and the user has not spoken
+    ``told``: the conversation it was told when it began, as that was at ``knew`` (0: it was told none); ``fresh``: it has been told one and the user has not spoken
     since, so it has nothing to say yet; ``role`` and ``stage``: whose words it is sending now, and whether they are
     about to be said or have been; ``whose``: whose microphone it is being played, or was last; ``speaker``: whose
     utterance it is hearing, or heard last (what it then says of that utterance comes later, when the microphone may
@@ -133,7 +133,7 @@ class Link:
 
     def __init__(self, stream, told: list[dict] | None = None) -> None:
         self.stream = stream
-        self.told = told or []
+        self.told, self.knew = told or [], 0.0
         self.fresh = bool(told)
         self.role, self.stage = "", ""
         self.whose: Any = None

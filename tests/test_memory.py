@@ -8,7 +8,7 @@ import pytest
 from duplex_voice import llm
 from duplex_voice import memory as memory_module
 from duplex_voice.memory import Memory
-from duplex_voice.transcript import Transcript
+from duplex_voice.transcript import Transcript, spoken
 
 
 class Haiku:
@@ -40,9 +40,9 @@ def haiku(monkeypatch):
 
 
 def talk(turns: int) -> Transcript:
-    log = Transcript(lambda who: 0.0)
+    log = Transcript(lambda who: 0.0, [])
     for n in range(turns):
-        log.turns.append(
+        log.history.append(
             {"role": "assistant", "text": f"返事{n}"}
             if n % 2
             else {"role": "user", "text": f"発言{n}", "sonic": f"発言{n}", "heard": "", "close": 0.0, "id": n + 1, "name": "A"}
@@ -52,7 +52,12 @@ def talk(turns: int) -> Transcript:
 
 def make(log: Transcript, over: int = 6, keep: int = 3, many: bool = False) -> tuple[Memory, list]:
     told: list = []
-    return Memory(log, lambda: many, lambda *said, **more: told.append((said, more)), over, keep), told
+
+    def script() -> list[dict]:  # as Talk shows the turns: what was said and, under it, what else happened before the next
+        between = log.between()
+        return [{"role": turn["role"], "text": spoken(turn, many) + "".join(f"\nevent: {entry}" for entry in between.get(id(turn), []))} for turn in log.turns]
+
+    return Memory(log, script, lambda *said, **more: told.append((said, more)), over, keep), told
 
 
 def test_the_notes_are_written_once_enough_turns_have_gathered(haiku):
@@ -62,7 +67,7 @@ def test_the_notes_are_written_once_enough_turns_have_gathered(haiku):
         memory, told = make(log)
         memory.grown()
         assert memory._task is None  # six, and more than six are wanted
-        log.turns.append({"role": "user", "text": "発言6", "sonic": "発言6", "heard": "", "close": 0.0, "id": 7})
+        log.history.append({"role": "user", "text": "発言6", "sonic": "発言6", "heard": "", "close": 0.0, "id": 7})
         memory.grown()
         memory.grown()  # while one is being written, no other is begun
         assert memory._task is not None
@@ -82,13 +87,13 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         log = talk(7)
         memory, _ = make(log)
         await memory.digest()
-        log.turns.extend(talk(8).turns[:6])
-        log.happened("the creature headed to the kitchen to make tea")  # with the last turn, which is said back to the one before
-        log.turns.extend(talk(4).turns[:3])
+        log.history.extend(talk(8).turns[:6])
+        log.history.append("the creature headed to the kitchen to make tea")  # after the last turn, which is said back to the one before
+        log.history.extend(talk(4).turns[:3])
         await memory.digest()
         # All but the last three, and on to the next turn of a user's: a new stream is told the rest from one, so
         # what was said back to the turn before, and what happened then, has to be in the notes.
-        assert (memory.text, memory.upto) == ("二回目", 13) and log.turns[12]["events"] and log.turns[13]["role"] == "user"
+        assert (memory.text, memory.upto) == ("二回目", 13) and log.between()[id(log.turns[12])] and log.turns[13]["role"] == "user"
         asked = fake.asked[1]["messages"][0]["content"]
         assert asked.startswith("これまでの覚え書き:\n一回目\n\n書き起こし:\n") and asked.count("発言0") == 1  # only the turns since
         assert asked.endswith("話し手: 返事5\nevent: the creature headed to the kitchen to make tea")
@@ -107,7 +112,7 @@ def test_notes_that_could_not_be_written_are_not_tried_again_at_once(haiku, repl
         assert told[-1] == (("Could not summarize (the turns stay as they are)", "digest"), {"done": True})
         memory.grown()
         assert memory._task is None and len(fake.asked) == 1  # not at every turn
-        log.turns.extend(talk(memory_module.RETRY).turns)
+        log.history.extend(talk(memory_module.RETRY).turns)
         memory.grown()
         assert memory._task is not None
         await memory._task
@@ -155,7 +160,7 @@ def test_a_summary_for_people_goes_on_from_whichever_reaches_further(haiku):
         await memory.digest()  # the notes: of the first nine
         assert await memory.recalled(10) == "人向け"
         assert fake.asked[1]["messages"][0]["content"].startswith("これまでの覚え書き:\n覚え書き\n\n")  # from the notes
-        log.turns.extend(talk(4).turns)
+        log.history.extend(talk(4).turns)
         assert await memory.recalled(14) == "人向け 2"
         assert fake.asked[2]["messages"][0]["content"].startswith("ここまでの話:\n人向け\n\n")  # from its own last
 

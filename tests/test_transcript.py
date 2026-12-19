@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 from duplex_voice import transcript
-from duplex_voice.transcript import EVENTS, OPEN, Transcript
+from duplex_voice.transcript import OPEN, Transcript
 
 
 def person(id: str, name: str):
@@ -12,7 +12,7 @@ def person(id: str, name: str):
 
 def make(clocks: dict[str, float] | None = None, turns: list[dict] | None = None) -> tuple[Transcript, dict[str, float]]:
     clocks = clocks if clocks is not None else {}
-    return Transcript(lambda who: clocks.get(who, 0.0), turns), clocks
+    return Transcript(lambda who: clocks.get(who, 0.0), [], turns), clocks
 
 
 def test_a_users_turn_is_gone_on_with_until_something_is_said_back():
@@ -137,16 +137,31 @@ def test_a_new_stream_is_told_the_last_turns_the_users_first():
         {"role": "assistant", "text": ""},
         {"role": "assistant", "text": "はい", "asked": [{"question": "q", "answer": "a"}]},
     ]
-    assert transcript.history(turns) == [{"role": "user", "text": "やあ"}, {"role": "assistant", "text": "はい", "asked": [{"question": "q", "answer": "a"}]}]
-    assert transcript.history(turns, named=True)[0]["text"] == "A：やあ"
+    assert transcript.history(turns, {}, []) == [
+        {"role": "user", "text": "やあ"},
+        {"role": "assistant", "text": "はい", "asked": [{"question": "q", "answer": "a"}]},
+    ]
+    assert transcript.history(turns, {}, [], named=True)[0]["text"] == "A：やあ"
     long = [{"role": "user", "text": str(n)} for n in range(transcript.REMEMBERED + 5)]
-    assert len(transcript.history(long)) == transcript.REMEMBERED and transcript.history(long)[-1]["text"] == str(len(long) - 1)
+    assert len(transcript.history(long, {}, [])) == transcript.REMEMBERED and transcript.history(long, {}, [])[-1]["text"] == str(len(long) - 1)
+    # What happened after a turn it is not told is told all the same: with the turn before, or before the first.
+    events: dict[int | None, list[str]] = {id(turns[0]): ["a"], id(turns[2]): ["b"], id(long[0]): ["c"], id(long[-1]): ["d"]}
+    assert transcript.history(turns, events, ["z"])[0] == {"role": "user", "text": "やあ", "before": ["z", "a"], "events": ["b"]}
+    assert transcript.history(long, events, [])[0]["before"] == ["c"] and transcript.history(long, events, [])[-1]["events"] == ["d"]
 
 
-def test_of_what_happens_in_one_turn_the_last_is_kept():
-    log = Transcript(lambda who: 0.0)
-    log.happened("before anything was said")  # nothing to keep it with
-    log.note("assistant", "うん")
-    for k in range(EVENTS + 5):
-        log.happened(f"{k}")
-    assert log.turns[-1]["events"] == [f"{k}" for k in range(5, EVENTS + 5)]
+def test_what_else_happens_is_kept_in_the_same_history_as_the_turns_and_goes_with_the_turn_it_came_after():
+    history: list = ["before anything was said"]  # (anything that is not a turn: whoever it happens to puts it there)
+    log = Transcript(lambda who: 0.0, history)
+    first, _ = log.note("user", "やあ")
+    history.append("one")
+    second, _ = log.note("assistant", "うん")
+    history.extend(f"{k}" for k in range(30))
+    log.note("assistant", "そう")  # the same turn goes on
+    third, _ = log.note("user", "ねえ")
+    assert log.turns == [first, second, third] and history[1] is first  # the turns are those of the one history
+    assert log.between() == {None: ["before anything was said"], id(first): ["one"], id(second): [f"{k}" for k in range(30)]}  # all of it
+    told = transcript.history(log.turns, {turn: [f"it {entry}" for entry in entries] for turn, entries in log.between().items()}, [])
+    assert told[0] == {"role": "user", "text": "やあ", "events": ["it one"]} and "events" not in told[2]
+    assert transcript.history(log.turns, {}, ["it began"])[0] == {"role": "user", "text": "やあ", "before": ["it began"]}
+    assert transcript.after(told, 0) == ["it one", *(f"it {k}" for k in range(30))]  # until the next of a user's

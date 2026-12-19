@@ -634,35 +634,60 @@ def test_the_creature_is_moved_on_the_voices_words_and_the_voice_is_told_what_ha
         # It says it will make tea: Haiku is asked, and what it answers is done, and kept with what was said.
         await session.saying("お茶を淹れてくるのだ")
         await answered({"do": "tea"})
-        assert body.walk().did.place == "kitchen" and session.turns[-1]["events"] == ["the creature headed to the kitchen to make tea"]
+        assert body.walk().did.place == "kitchen" and session.talk.events()[id(session.turns[-1])] == ["the creature headed to the kitchen to make tea"]
         assert await looked() == ["the creature headed to the kitchen to make tea", "walking to the kitchen; to do there: make tea"]
         await session.heard("外はどう？", one)
         await session.saying("見てみるのだ")
         await answered({"do": "look", "expression": "happy"})
         assert body.walk().did.place == "window" and body.state()["expression"] == "happy"
-        assert session.turns[-1]["events"] == ["the creature headed to the window to look out"]
+        assert session.talk.events()[id(session.turns[-1])] == ["the creature headed to the window to look out"]
 
         # A new stream is told what happened, with the words of the user's that it came after; and so is who reads the transcript.
         await session.sonic.connect(session.history_of(session.turns), "")
         past = [event["textInput"]["content"] for event in opened[-1].sent if "textInput" in event and event["textInput"]["contentName"].startswith("past-")]
-        assert (
-            past[0]
-            == "いまどこにいる？\n<system-reminder>What happened in the room after this: the creature headed to the kitchen to make tea.</system-reminder>"
+        assert past[0] == (  # (the first turn there was: with what the creature was at before anything was said)
+            "<system-reminder>What happened in the room before this: the creature was at the sofa, to read a book.</system-reminder>\n"
+            "いまどこにいる？\n"
+            "<system-reminder>What happened in the room after this: the creature headed to the kitchen to make tea.</system-reminder>"
         )
+        assert (await session.script())[0]["text"] == "いまどこにいる？\nevent (before this): the creature was at the sofa, to read a book"
         told = session.history_of(session.turns)
-        session.log.happened("もうひとつ")  # what happens after a stream has been told is not something it was told
-        assert len(session.turns[-1]["events"]) == 2 and all("もうひとつ" not in turn.get("events", []) for turn in told)
-        session.turns[-1]["events"].pop()
+        session.talk.history.append(character.Did(time.monotonic(), "doze", "whim"))  # what happens after a stream has been told is not something it was told
+        assert len(session.talk.events()[id(session.turns[-1])]) == 2 and all("doze" not in "".join(turn.get("events", [])) for turn in told)
+        session.talk.history.pop()
         assert past[1] == "お茶を淹れてくるのだ"  # the note is not in the voice's own words, where it would be its to say again
         assert "event: the creature headed to the window to look out" in (await session.script())[-1]["text"]
 
-        # Told through a tool, a stream knows it; the one put in its place does not, and is told all of it again.
+        # What it takes up by itself is kept in the same history, and read with the rest: by who reads the
+        # transcript, and by the stream put in this one's place, which is told the conversation so far as it begins.
+        # So that one, when it looks, is told only what has happened since.
         assert len(await looked()) == 2 and len(await looked()) == 1
-        assert await session.sonic.switch()
+        session.talk.history.append(character.Did(time.monotonic(), "write", "whim"))
+        assert (await session.script())[-1]["text"].endswith("event: the creature headed to the desk to write, of its own accord")
+        switching = asyncio.ensure_future(session.sonic.switch())
+        await asyncio.sleep(0)  # the stream is being opened, told the conversation as it was read just now
+        session.talk.history.append(character.Did(time.monotonic(), "doze", "whim"))  # which this is not in
+        assert await switching
         link = cast(Link, session.sonic.current)
-        assert len(await looked()) == 4
+        carried = "".join(event["textInput"]["content"] for event in link.sent if "textInput" in event)
+        assert "the creature headed to the desk to write, of its own accord" in carried and "doze" not in carried
+        assert (await looked())[:-1] == ["the creature headed to the sofa to doze, of its own accord"]  # (and how things are now)
 
     asyncio.run(go())
+
+
+def test_a_stream_put_in_anothers_place_before_anything_is_said_is_told_nothing_and_so_all_of_it_when_it_looks(opened):
+    async def run():
+        session, _ = await begun()
+        session.talk.history.append(character.Did(time.monotonic(), "tea", "whim"))
+        assert await session.sonic.switch()
+        link = opened[-1]
+        assert link.told == [] and not session.talk.told
+        await session.sonic.tool_used(cast(Any, link), {"toolName": "look_around", "toolUseId": "t", "content": "{}"})
+        lines = [line.split(": ", 1)[1] for line in results(link)[-1]["situation"].split("\n")]
+        assert lines[:2] == ["the creature was at the sofa, to read a book", "the creature headed to the kitchen to make tea, of its own accord"]
+
+    asyncio.run(run())
 
 
 def test_the_voice_is_told_all_that_has_happened_to_the_creature_since_it_was_last_told_however_much_and_however_long_ago():
@@ -685,7 +710,7 @@ def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_w
             pass
 
         noted: list[tuple[str, str]] = []
-        body = character.Body(send, lambda line, why: noted.append((line, why)))
+        body = character.Body(send, [], lambda line, why: noted.append((line, why)))
 
         def doing() -> tuple[str, str, str]:
             did = body.walk().did
@@ -730,7 +755,7 @@ def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_w
             ("the creature decided to write", "said"),
         ]
         # What it has taken up, as anyone is told it later: the same words, from the same record.
-        told = [line for _, line in body.since(0.0)]
+        told = [line for _, line in body.taken()]
         assert (
             told
             == [
@@ -762,7 +787,7 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
         monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
         monkeypatch.setattr(character.random, "choice", lambda among: among[0])
-        body = character.Body(send)
+        body = character.Body(send, [])
 
         def doing() -> tuple[str, str]:
             return body.walk().did.place, body.walk().did.why
@@ -856,7 +881,8 @@ def test_a_question_given_up_while_the_pages_are_being_told_is_no_longer_asked()
         await asyncio.gather(asking, return_exceptions=True)
         assert talk.waiting == 0 and not talk.body.thinking
         assert talk.heard("やあ")["id"] == 1 and talk.saying("うん") and talk.heard("ねえ")["id"] == 3
-        del talk.turns[:2]  # whatever is dropped of the list, a turn's number is its own
+        for turn in talk.turns[:2]:
+            talk.history.remove(turn)  # whatever is dropped of the history, a turn's number is its own
         talk.saying("なに")
         assert talk.heard("あのね")["id"] == 5
 
@@ -1037,7 +1063,7 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         link.fail = True
         session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
-        assert not session.state["unasked"] and not session.sonic.noticed and not session.turns[-1].get("events")  # not told: nothing says it was
+        assert not session.state["unasked"] and not session.sonic.noticed  # not told: nothing says it was
         assert not session.talk.told  # nor that it knows what happened
         link.fail = False
         quiet_since(time.monotonic())

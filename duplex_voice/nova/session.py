@@ -97,7 +97,7 @@ class Session:
             tell=self.tell,
             since=lambda: f"{(self.now() - self.state['heard']) / 1000:5.2f} s",
         )
-        self.log, self.turns, self.avatar, self.director = self.talk.log, self.talk.turns, self.talk.body, self.talk.director
+        self.log, self.avatar, self.director = self.talk.log, self.talk.body, self.talk.director
         assert self.talk.memory
         self.memory = self.talk.memory
 
@@ -280,8 +280,16 @@ class Session:
             print(f"floor: {p.name if p else 'nobody'}", flush=True)
             self.present()
 
+    @property
+    def turns(self) -> list[dict]:
+        return self.talk.turns
+
     def history_of(self, those: list[dict]) -> list[dict]:
-        return transcript.history(those, named=self.room.many)
+        """Those turns as a new stream is told them, with what the creature took up after each; and, from the
+        conversation's first turn, with what it took up before anything was said (later, the notes tell of that)."""
+        events = self.talk.events()
+        first = bool(those) and those[0] is self.turns[0]
+        return transcript.history(those, events, events.get(None, []) if first else [], named=self.room.many)
 
     def to_tell(self) -> list[dict]:
         """What a new stream is told word for word: the turns after the notes."""
@@ -595,7 +603,7 @@ class Session:
         patience = time.monotonic() + 0.6
         while any(p.ear["reach"] < p.ear["ended"] - 0.5 for p in listening) and time.monotonic() < patience:
             await asyncio.sleep(0.02)
-        return self.talk.script(self.log.with_partials({p.id: p.ear["partial"] for p in listening if p.ear["partial"]}))
+        return self.talk.script({p.id: p.ear["partial"] for p in listening if p.ear["partial"]})
 
     async def catch_up(self, p: Participant, upto: int) -> None:
         """Tell a page that has come in what was said before what it was shown."""

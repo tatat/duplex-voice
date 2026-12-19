@@ -222,7 +222,8 @@ def long(points: list[dict]) -> float:
     return sum(((b["i"] - a["i"]) ** 2 + (b["j"] - a["j"]) ** 2) ** 0.5 for a, b in itertools.pairwise(points))
 
 
-# What happens to the creature, each with when. Nothing else is kept of it (Body).
+# What happens to the creature, each with when. Nothing else is kept of it (Body), and these are kept with what is
+# said, in the conversation's one history (transcript.py).
 @dataclasses.dataclass(frozen=True)
 class Did:
     """It takes something up, which is done at one place (WHERE): it goes there, or is there. ``why``: of its own
@@ -266,6 +267,9 @@ class Asked:
     on: bool
 
 
+Happened = Did | Faced | Heard | Said | Asked
+
+
 @dataclasses.dataclass(frozen=True)
 class Walk:
     """Where it is going, or is: from ``start``, set off at ``began``, to do what ``did`` says there."""
@@ -286,9 +290,10 @@ class Body:
     """The creature as a conversation's pages see it (everyone in a room, the same): where it is and what it does,
     decided here and told to every page.
 
-    All that is kept is what has happened to it, in order (``history``): what it took up and why, the faces it made,
-    when it was spoken to and spoke, when the expert was asked. Where it is, what it is doing, what face it has, how
-    long the talk has been quiet and what it should do next are all worked out from that, whenever they are asked.
+    All that is kept is what has happened to it, in order: what it took up and why, the faces it made, when it was
+    spoken to and spoke, when the expert was asked. Where it is, what it is doing, what face it has, how long the
+    talk has been quiet and what it should do next are all worked out from that, whenever they are asked. It is kept
+    in ``history``, which is the conversation's where there is one: what is said is in it too, and is passed over here.
 
     It is always at something somewhere, or on its way there. What gives it something to do: its own life (``live``);
     a question with the expert (the desk); and what the voice's words or the voice itself ask for (``move``). They
@@ -301,10 +306,10 @@ class Body:
     is told the same.
     """
 
-    def __init__(self, send, note=None) -> None:
+    def __init__(self, send, history: list[Happened | dict], note=None) -> None:
         # ``note(line, why)``: what it took up, in words, as it does (``why``: Did's).
-        self.send, self.note = send, note or (lambda line, why: None)
-        self.history: list[Did | Faced | Heard | Said | Asked] = [Did(time.monotonic(), "read", "whim", 4.0)]  # it begins there, reading
+        self.send, self.history, self.note = send, history, note or (lambda line, why: None)
+        self.history.append(Did(time.monotonic(), "read", "whim", 4.0))  # it begins there, reading
 
     # ---- what the history says
 
@@ -340,11 +345,11 @@ class Body:
     def talked(self) -> float:
         """When the talk last was: the last word heard, the end of the voice's own words, what was done on its
         account. (Nothing yet: when the room began.)"""
-        last, until = self.history[0].at, 0.0
+        last, until = next(event.at for event in self.history if isinstance(event, Did)), 0.0
         for event in self.history:
             if isinstance(event, Said):
                 until = max(until, event.at) + event.seconds
-            if not (isinstance(event, Did) and event.why == "whim") and not isinstance(event, Faced):
+            if isinstance(event, (Heard, Said, Asked)) or (isinstance(event, Did) and event.why != "whim"):
                 last = event.at
         return max(last, until)
 
@@ -369,7 +374,8 @@ class Body:
             return f"at {AT[walk.did.place]}; doing: {DID[walk.did.act]}"
         return f"walking to {AT[walk.did.place]}; to do there: {DID[walk.did.act]}"
 
-    def told(self, did: Did, before: Did | None) -> str:
+    @staticmethod
+    def told(did: Did, before: Did | None) -> str:
         """What it took up, in words (``before``: what it was doing till then; None: it is where it was to begin with)."""
         if before is None:
             return f"the creature was at {AT[did.place]}, to {DID[did.act]}"
@@ -381,14 +387,13 @@ class Body:
             line = "the creature headed right in front of the user" if did.act == "face" else f"the creature headed to {AT[did.place]} to {DID[did.act]}"
         return f"{line}, of its own accord" if did.why == "whim" else line
 
-    def since(self, at: float) -> list[tuple[float, str]]:
-        """What it has taken up since ``at``: when, and in words."""
-        lines: list[tuple[float, str]] = []
+    def taken(self) -> list[tuple[Did, str]]:
+        """All it has taken up, each with what that was in words."""
+        lines: list[tuple[Did, str]] = []
         before: Did | None = None
         for event in self.history:
             if isinstance(event, Did):
-                if event.at > at:
-                    lines.append((event.at, self.told(event, before)))
+                lines.append((event, self.told(event, before)))
                 before = event
         return lines
 

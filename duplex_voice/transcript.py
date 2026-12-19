@@ -1,7 +1,8 @@
-"""The conversation as it is kept: turns ({role, text, ...}), and how they are shown to whoever reads them.
+"""The conversation as it is kept: all that happens in it, in the order it does (``history``), and how the turns of
+it ({role, text, ...}) are shown to whoever reads them.
 
-A turn may carry ``asked`` (what the expert was asked for it, and answered) and ``events`` (what happened in the
-room once it had begun, in words: the voice has no other way of being told than as part of what is kept here)."""
+What is said is kept as turns; what else happens (to the creature in the room: character.py) is kept between them,
+as itself, by whoever it happens to. A turn may carry ``asked`` (what the expert was asked for it, and answered)."""
 
 from __future__ import annotations
 
@@ -10,10 +11,9 @@ import os
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 ASK = "ask_expert"  # the tool a voice asks the expert by, as a transcript shows a call of it
-EVENTS = 20  # as many things as are kept to have happened in one turn: the last of them
 REMEMBERED = 60  # turns of the conversation a new stream is told of, word for word, at most
 
 _MARKS = re.compile(r"[\s、。，．,.!?！？「」・]+")
@@ -50,21 +50,32 @@ def seeded() -> list[dict]:
     return turns
 
 
-def history(turns: list[dict], named: bool = False) -> list[dict]:
-    """The conversation for a new stream: its last turns, the user's first, each side in turn. ``named``: who said each of the users'."""
-
-    def text(turn: dict) -> str:
+def history(turns: list[dict], events: dict[int | None, list[str]], before: list[str], named: bool = False) -> list[dict]:
+    """The conversation for a new stream: the last of ``turns``, the user's first, each side in turn. ``named``: who
+    said each of the users'. ``events``: what else happened once a turn had begun, in words, by the turn (its id()).
+    Of a turn the stream is not told, what happened is told with the one before it, or, there being none, before
+    the first (``before``), after what happened before ``turns`` that nothing else tells of (given as ``before``)."""
+    told: list[dict] = []
+    early = list(before)
+    for index, turn in enumerate(turns):
+        happened = list(events.get(id(turn), []))
         said = turn["text"].strip()[:4000]
-        return f"{turn['name']}：{said}" if named and turn["role"] == "user" and turn.get("name") else said
-
-    history = [
-        {"role": turn["role"], "text": text(turn), **{key: list(turn[key]) for key in ("asked", "events") if turn.get(key)}}
-        for turn in turns[-REMEMBERED:]
-        if turn["text"].strip()
-    ]
-    while history and history[0]["role"] != "user":
-        history = history[1:]
-    return history
+        if index >= len(turns) - REMEMBERED and said and (told or turn["role"] == "user"):
+            told.append(
+                {
+                    "role": turn["role"],
+                    "text": f"{turn['name']}：{said}" if named and turn["role"] == "user" and turn.get("name") else said,
+                    **({"asked": list(turn["asked"])} if turn.get("asked") else {}),
+                    **({"events": happened} if happened else {}),
+                }
+            )
+        elif told and happened:
+            told[-1].setdefault("events", []).extend(happened)
+        else:
+            early += happened
+    if early and told:
+        told[0]["before"] = early
+    return told
 
 
 def spoken(turn: dict, many: bool) -> str:
@@ -73,13 +84,9 @@ def spoken(turn: dict, many: bool) -> str:
     return f"{turn['name']}：{text}" if many and turn["role"] == "user" and turn.get("name") else text
 
 
-def told(turn: dict, many: bool) -> str:
-    """The same, and under it what happened in the room once the turn had begun."""
-    return spoken(turn, many) + "".join(f"\nevent: {event}" for event in turn.get("events") or [])
-
-
 def after(history: list[dict], index: int) -> list[str]:
-    """What happened from the user's turn at ``index`` until the next of a user's: in that turn, and in what was said back."""
+    """What happened from the user's turn at ``index`` (of what a new stream is told: ``history``) until the next of
+    a user's: in that turn, and in what was said back."""
     events: list[str] = []
     for turn in history[index:]:
         if turn is not history[index] and turn["role"] == "user":
@@ -97,7 +104,8 @@ class Speaker(Protocol):
 
 
 class Transcript:
-    """The turns of a conversation, as they are begun, gone on with and closed.
+    """The turns of a conversation, as they are begun, gone on with and closed: kept in ``history``, each where it
+    began among whatever else happens in the conversation (which others put there: a turn is what is a dict).
 
     A user's turn is heard twice: by the model (``sonic``) and, where there is one, by a second recognizer
     (``heard``), which is later and better at some things. The second hearing is put with the turn it falls in by
@@ -106,10 +114,27 @@ class Transcript:
     where the model made nothing of it.
     """
 
-    def __init__(self, clock: Callable[[str], float], turns: list[dict] | None = None) -> None:
+    def __init__(self, clock: Callable[[str], float], history: list[Any], turns: list[dict] | None = None) -> None:
         self.clock = clock
-        self.turns: list[dict] = turns if turns is not None else []
+        self.history = history
+        self.history.extend(turns or [])  # (a conversation to begin from)
         self.begun = len(self.turns)  # as many as were ever begun: a user's turn is known by its number, whatever is dropped of the list
+
+    @property
+    def turns(self) -> list[dict]:
+        return [entry for entry in self.history if isinstance(entry, dict)]
+
+    def between(self) -> dict[int | None, list[Any]]:
+        """What else happened once each turn had begun and before the next did, by the turn (its id()); and, by None,
+        what happened before anything was said."""
+        found: dict[int | None, list[Any]] = {}
+        turn: dict | None = None
+        for entry in self.history:
+            if isinstance(entry, dict):
+                turn = entry
+            else:
+                found.setdefault(id(turn) if turn is not None else None, []).append(entry)
+        return found
 
     def close(self, turn: dict, at: float | None = None) -> None:
         """What is heard from here on belongs to a later turn: closed on its speaker's clock (or ``at``)."""
@@ -136,17 +161,15 @@ class Transcript:
                     turn["text"] = turn["sonic"]
                     return turn, False
             self.begun += 1
-            turns.append(
-                {
-                    "role": role,
-                    "text": text,
-                    "sonic": text,
-                    "heard": "",
-                    "close": OPEN,
-                    "id": self.begun,
-                    **({"who": who.id, "name": who.name} if who else {}),
-                }
-            )
+            turn = {
+                "role": role,
+                "text": text,
+                "sonic": text,
+                "heard": "",
+                "close": OPEN,
+                "id": self.begun,
+                **({"who": who.id, "name": who.name} if who else {}),
+            }
         else:
             last = turns[-1] if turns else None
             if last and last["role"] == role:
@@ -154,8 +177,9 @@ class Transcript:
                 return last, False
             self.close_open()
             self.begun += 1
-            turns.append({"role": role, "text": text})
-        return turns[-1], True
+            turn = {"role": role, "text": text}
+        self.history.append(turn)
+        return turn, True
 
     def heard(self, who: Speaker, at: float, text: str) -> tuple[dict, bool]:
         """What the other ears made of something ``who`` said (``at``: its middle, on who's clock): it goes with the
@@ -168,13 +192,6 @@ class Transcript:
         turn["heard"] += text
         turn["text"] = turn["sonic"] if turn["sonic"].strip() else turn["heard"]
         return turn, begun
-
-    def happened(self, event: str) -> None:
-        """Something happened in the room: kept with the turn that was the last when it did (nothing, before any is)."""
-        if self.turns:
-            events = self.turns[-1].setdefault("events", [])
-            events.append(event)
-            del events[:-EVENTS]
 
     def last_user(self) -> dict | None:
         return next((turn for turn in reversed(self.turns) if turn["role"] == "user"), None)

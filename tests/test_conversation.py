@@ -201,7 +201,7 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         told = room.creature()
         assert len(told) > count and (told[-1]["to"], told[-1]["act"], told[-1]["why"]) == ("kitchen", "tea", "said")
         assert [t["text"] for t in written["directed"][0]] == ["今日はいい天気だね", "そうだね。"]
-        assert talk.turns[-1]["events"] == ["the creature headed to the kitchen to make tea"]
+        assert talk.events()[id(talk.turns[-1])] == ["the creature headed to the kitchen to make tea"]
         # A piece of a phrase that comes without words (the rest of one being made) is nothing said.
         made.units[99] = ""
         made.played(99, False)
