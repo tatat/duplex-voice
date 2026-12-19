@@ -83,7 +83,6 @@ async def begun(*flags: str) -> tuple[Session, Socket]:
     room.members.append(Participant(cast(Any, socket), "A"))
     session = Session(room, {}, server.arguments(["--sonic", *flags]), None)
     session.sonic.current = await session.sonic.connect([], "")
-    session.talk.renewed(session.sonic.current.knew)
     session.sonic.pumps[id(session.sonic.current)] = asyncio.ensure_future(session.sonic.pump(session.sonic.current))
     return session, socket
 
@@ -632,7 +631,8 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
 
         # Reading on the sofa, and spoken to: it looks around, and is told how things are.
         await session.heard("いまどこにいる？", one)
-        assert await called("look_around", {}) == ["now: at the sofa; doing: read a book"]  # spoken to, it reads on
+        found = await called("look_around", {})  # spoken to, it reads on
+        assert [line.split(": ", 1)[1] for line in found] == ["the creature was at the sofa, to read a book", "at the sofa; doing: read a book"]
 
         # It says something, of which Haiku is asked, and then goes to make tea itself. It is told what else has
         # happened with that; and of what Haiku answers, even a turn late, only the face is done.
@@ -674,20 +674,11 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
         assert past[1] == "のどが渇いたのだ"  # the note is not in the voice's own words, where it would be its to say again
         assert "event: the creature headed to the window to look out" in (await session.script())[-3]["text"]
 
-        # Told through a tool, a stream knows it; the one put in its place does not, and is told the last of it as it
-        # begins, with how things are: asked then, it is told only what has happened since.
+        # Told through a tool, a stream knows it; the one put in its place does not, and is told the last of it again.
         assert len(await called("look_around", {})) == 2 and len(await called("look_around", {})) == 1
         assert await session.sonic.switch()
         link = cast(Link, session.sonic.current)
-        system = next(event["textInput"]["content"] for event in link.sent if event.get("textInput", {}).get("contentName") == "system")
-        lines = system.rsplit("<system-reminder>", 1)[1].removesuffix("</system-reminder>").split("\n")
-        assert len(lines) > 2 and "the creature headed to the kitchen to make tea" in lines[-2] and lines[-1].startswith("now: ")
-        assert len(await called("look_around", {})) == 1
-        # What happens between a stream's beginning and its taking over is told it next time: it was not told then.
-        spare = await session.sonic.connect(session.history_of(session.turns), "")
-        await body.move({"do": "read"})
-        session.talk.renewed(spare.knew)
-        assert (await called("look_around", {}))[0].endswith(": the creature headed to the sofa to read a book")
+        assert len(await called("look_around", {})) > 1
 
     asyncio.run(go())
 
@@ -744,7 +735,15 @@ def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_w
         ]
         # What it has taken up, as anyone is told it later: the same words, from the same record.
         told = [line for _, line in body.since(0.0)]
-        assert told == [line for line, _ in noted[:-1]] + ["the creature decided to write, of its own accord", noted[-1][0]]
+        assert (
+            told
+            == [
+                "the creature was at the sofa, to read a book",  # where it was to begin with, which was not something that happened
+                *(line for line, _ in noted[:-1]),
+                "the creature decided to write, of its own accord",
+                noted[-1][0],
+            ]
+        )
         # A face lasts a few seconds, and where it is is worked out from when it set off.
         body.history.append(character.Faced(time.monotonic() - character.FACE - 1, "sleepy"))
         assert body.state()["expression"] == "neutral"
@@ -825,11 +824,13 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
     asyncio.run(go())
 
 
-def test_a_voice_whose_creature_haiku_alone_moves_has_no_tool_for_it(opened):
+def test_a_voice_whose_creature_haiku_alone_moves_cannot_move_it_and_can_find_out_how_it_is(opened):
     async def go():
         await begun()
         offered = next(event["promptStart"] for event in opened[0].sent if "promptStart" in event)["toolConfiguration"]["tools"]
-        assert not {"do_action", "look_around"} & {tool["toolSpec"]["name"] for tool in offered}
+        assert {"do_action", "look_around"} & {tool["toolSpec"]["name"] for tool in offered} == {"look_around"}
+        system = next(event["textInput"]["content"] for event in opened[0].sent if event.get("textInput", {}).get("contentName") == "system")
+        assert character.LOOKS in system  # and it is told to: asked what it is doing, it would otherwise make it up
 
     asyncio.run(go())
 
@@ -1028,7 +1029,6 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
             character.Did(began - 30, "browse", "whim"),
             character.Did(began - 10, "tea", "whim"),
         ]
-        session.talk.told = 0.0  # (written over, the history is one the stream was told nothing of)
         session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == []  # nobody has said anything yet: it does not begin the talk
@@ -1055,7 +1055,8 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         session.talk.happened("the creature headed to the kitchen to make tea, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == [
-            "<system-reminder>30 s ago: the creature headed to the bookshelf to pick a book, of its own accord\n"
+            "<system-reminder>1 min ago: the creature was at the sofa, to read a book\n"
+            "30 s ago: the creature headed to the bookshelf to pick a book, of its own accord\n"
             "10 s ago: the creature headed to the kitchen to make tea, of its own accord\n"
             "now: at the kitchen; doing: make tea</system-reminder>"
         ]

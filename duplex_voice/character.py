@@ -62,16 +62,18 @@ TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCH
 
 # For a voice that moves the creature itself (Nova Sonic with --sonic-body sonic, both): the same tool, as its own.
 OWN = _description("自分の")
-# And one by which it finds out how things are around it (--sonic-body both), its body being moved by others too:
+# And one by which Nova Sonic finds out how things are with its body, which moves by itself whoever else moves it:
 # nothing can be written into its conversation without its answering aloud, but what a tool it called comes back
 # with, it knows. What comes back is what has happened since it was last told, as it was written down, and how
 # things are now (Talk.seen).
-# It is told of the tool by this description alone, and in Japanese: so told, it calls it when it is asked about
-# itself; told in English, or told when to call it, it did not, or called it at every turn. The description says
-# what it is asked in the words it is asked in (where it is, what it is doing): one that spoke of "how things are
-# with the room" instead was called in one conversation of three.
+# The description says what it is asked in the words it is asked in (where it is, what it is doing): one that spoke
+# of "how things are with the room" instead was called in one conversation of three. By the description alone it
+# calls the tool when asked what it was doing before, and when asked what it is doing now it makes something up
+# (which its body is then moved to match): its instructions say to look first (LOOKS). So told, it looks when asked
+# what it is doing, was doing, or where it is, and not when asked something else.
 LOOK = "look_around"
 LOOKING = "自分の体がいま部屋のどこにいて、何をしているか、少し前から部屋で何が起きたかを確かめる。"
+LOOKS = f"体は、話していないときも自分で動いている。いま何をしているか、さっきまで何をしていたかを聞かれたら、答える前に {LOOK} で確かめる。"
 # What it does, and the places, in what is told of it (Body.told, now): a record for the models to
 # read, not words for them to say, and so in English, as the tool's own names are.
 DID = {
@@ -383,8 +385,11 @@ class Body:
 
     def told(self, index: int) -> str:
         """What it took up (the thing that happened at ``index``, a Did), in words."""
-        did, before = self.history[index], self.walk(index).did
+        did = self.history[index]
         assert isinstance(did, Did)
+        if not index:
+            return f"the creature was at {AT[did.place]}, to {DID[did.act]}"
+        before = self.walk(index).did
         if did.why == "asked":
             return "the creature headed to the desk to look something up while the expert's answer is waited for"
         if did.place == before.place:
@@ -395,7 +400,7 @@ class Body:
 
     def since(self, at: float) -> list[tuple[float, str]]:
         """What it has taken up since ``at``: when, and in words."""
-        return [(event.at, self.told(index)) for index, event in enumerate(self.history) if index and isinstance(event, Did) and event.at > at]
+        return [(event.at, self.told(index)) for index, event in enumerate(self.history) if isinstance(event, Did) and event.at > at]
 
     # ---- what happens
 
