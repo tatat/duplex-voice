@@ -86,7 +86,8 @@ class Session:
 
         # What the conversation is, whoever talks (talk.py): the transcript, for Opus and for the next stream, and
         # what is kept of its older turns in fewer words; the creature in the pages' room, the same on every page.
-        # Haiku moves it, on what the voice says.
+        # Haiku moves it, on what the voice says; and Nova Sonic itself, through its tool: what it names in a turn is
+        # its own, and Haiku adds what it left unnamed.
         digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
         self.talk = Talk(
             self.room.send_json,
@@ -889,7 +890,7 @@ class Session:
         """A tool the model called that is done at once: the creature's, or (in a meeting) to step back."""
         if name == prompts.LEAVE:
             return await self.step_back(content)
-        return self.talk.used(name)
+        return await self.talk.used(name, content)
 
     async def step_back(self, content: object) -> dict | None:
         """The model takes the exchange to be over, or the words not to be for it: it hears no more until it is named again."""

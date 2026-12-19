@@ -600,7 +600,7 @@ def test_a_packed_microphone_is_unpacked_to_be_heard_and_passed_on_packed_to_tho
     asyncio.run(run())
 
 
-def test_the_creature_is_moved_on_the_voices_words_and_the_voice_is_told_what_has_happened_when_it_looks(opened, monkeypatch):
+def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_told_what_has_happened(opened, monkeypatch):
     async def go():
         answers: list[asyncio.Future] = []
 
@@ -622,9 +622,16 @@ def test_the_creature_is_moved_on_the_voices_words_and_the_voice_is_told_what_ha
             await session.sonic.tool_used(cast(Any, link), {"toolName": "look_around", "toolUseId": "t", "content": "{}"})
             return [line.split(": ", 1)[1] for line in results(link)[-1]["situation"].split("\n")]
 
+        async def named(given: dict) -> list[str]:
+            """The voice moves the creature itself, and is told what has happened."""
+            await session.sonic.tool_used(cast(Any, link), {"toolName": "do_action", "toolUseId": "t", "content": json.dumps(given)})
+            return [line.split(": ", 1)[1] for line in results(link)[-1]["situation"].split("\n")]
+
         monkeypatch.setattr(character, "direct", direct)
         session, _ = await begun()
         link, body, director = opened[0], session.avatar, cast(Any, session.director)
+        offered = next(event["promptStart"] for event in link.sent if "promptStart" in event)["toolConfiguration"]["tools"]
+        assert {"do_action", "look_around"} <= {tool["toolSpec"]["name"] for tool in offered}
         one = session.room.members[0]
 
         # Reading on the sofa, and spoken to: it looks around, and is told how things are.
@@ -672,6 +679,30 @@ def test_the_creature_is_moved_on_the_voices_words_and_the_voice_is_told_what_ha
         carried = "".join(event["textInput"]["content"] for event in link.sent if "textInput" in event)
         assert "the creature headed to the desk to write, of its own accord" in carried and "doze" not in carried
         assert (await looked())[:-1] == ["the creature headed to the sofa to doze, of its own accord"]  # (and how things are now)
+
+        # It goes to make tea itself, through its tool: it is told what has happened with that; and of what Haiku
+        # answers about the words of that turn, even a turn late, only the face is done.
+        await session.heard("のど渇かない？", one)
+        await session.saying("のどが渇いたのだ")
+        assert (await named({"do": "tea"}))[-2:] == ["the creature headed to the kitchen to make tea", "walking to the kitchen; to do there: make tea"]
+        session.note("user", "（ほかの人どうしの話）", one)  # heard by the ears alone: no turn of the model's
+        await session.saying("お茶を淹れてくるのだ")
+        await answered({"do": "doze", "expression": "sleepy"})
+        await answered({"do": "doze"})  # and what it was asked meanwhile, of the same turn
+        assert body.walk().did.act == "tea" and body.state()["expression"] == "sleepy"
+        # A face of its own, and nothing to do: what to do is Haiku's to say, and the face is not.
+        await session.heard("えっ、雪だよ", one)
+        await named({"expression": "surprised"})
+        await session.saying("ほんとなのだ")
+        await answered({"do": "look", "expression": "happy"})
+        assert body.walk().did.place == "window" and body.state()["expression"] == "surprised"
+        # What Haiku answers of an earlier turn's words does not undo what the voice has named since.
+        await session.heard("なにか飲む？", one)
+        await session.saying("うーん")  # (Haiku is asked of this)
+        await session.heard("眠そうだね", one)
+        await named({"do": "doze"})
+        await answered({"do": "tea"})
+        assert body.walk().did.act == "doze"
 
     asyncio.run(go())
 
@@ -845,11 +876,9 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
     asyncio.run(go())
 
 
-def test_a_voice_whose_creature_haiku_alone_moves_cannot_move_it_and_can_find_out_how_it_is(opened):
+def test_a_voice_is_told_to_find_out_how_its_creature_is_before_saying_what_it_does(opened):
     async def go():
         await begun()
-        offered = next(event["promptStart"] for event in opened[0].sent if "promptStart" in event)["toolConfiguration"]["tools"]
-        assert {"do_action", "look_around"} & {tool["toolSpec"]["name"] for tool in offered} == {"look_around"}
         system = next(event["textInput"]["content"] for event in opened[0].sent if event.get("textInput", {}).get("contentName") == "system")
         assert character.LOOKS in system  # and it is told to: asked what it is doing, it would otherwise make it up
 

@@ -40,12 +40,12 @@ def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
 
         monkeypatch.setattr(character, "direct", direct)
         director = character.Director(send)
-        director.said([{"role": "assistant", "text": "first"}])
-        director.said([{"role": "assistant", "text": "second"}])  # said meanwhile: looked at next
+        director.said([{"role": "assistant", "text": "first"}], 1)
+        director.said([{"role": "assistant", "text": "second"}], 1)  # said meanwhile: looked at next
         gate.set()
         while director.busy:
             await asyncio.sleep(0)
-        director.said([{"role": "assistant", "text": "third"}])
+        director.said([{"role": "assistant", "text": "third"}], 1)
         while director.busy:
             await asyncio.sleep(0)
         assert asked == ["first", "second", "third"] and [event["do"] for event in told] == ["second", "third"]
@@ -365,11 +365,11 @@ def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
 
         monkeypatch.setattr(character, "direct", direct)
         director = character.Director(send)
-        director.said([{"role": "assistant", "text": "first"}])
-        director.said([{"role": "assistant", "text": "second"}])  # waiting behind the first
+        director.said([{"role": "assistant", "text": "first"}], 1)
+        director.said([{"role": "assistant", "text": "second"}], 1)  # waiting behind the first
         await asyncio.sleep(0)
         await director.close()
-        director.said([{"role": "assistant", "text": "third"}])  # the room's last words, as it closes
+        director.said([{"role": "assistant", "text": "third"}], 1)  # the room's last words, as it closes
         await asyncio.sleep(0)
         assert asked == ["first"] and ended == ["first"] and not told and not director.busy
 

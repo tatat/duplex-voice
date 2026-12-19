@@ -250,6 +250,7 @@ class Sonic:
                 )
             )
         # Its body moves by itself too, whoever else moves it: it can find out where it is and what it has been doing.
+        tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
         tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
         await self._begin(
             link,
@@ -272,7 +273,7 @@ class Sonic:
                 "system",
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
-                + character.BODY
+                + character.BODY_TOOL
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
                 + (prompts.ROOM if brief.many else "")

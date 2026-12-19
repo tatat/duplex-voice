@@ -3,7 +3,7 @@ and the pages are told (Body): they draw it, and decide nothing.
 
 What it goes and does on its words is the fast model's to say: after each thing the voice says, Haiku reads the last
 few turns and names something to do, and a face, or nothing (Director). The voice models are given no
-tool for it, so that their timing stays their own.
+tool for it, so that their timing stays their own (but for Nova Sonic, which has the tool too: OWN).
 
 The places, what can be done at each, and the faces are the page's own (room.json, which the page is built with), read
 here so that the tool offers exactly what the page can draw. A call becomes one event, ``{"type": "character", ...}``,
@@ -40,13 +40,17 @@ def _doable() -> str:
     return "\n".join(f"{act}: {label}（{place['name']}）" for place in PLACES.values() for act, label in place["acts"].items())
 
 
-DESCRIPTION = (
-    "部屋の中にいる assistant の体で何かをする。すること、表情を、合うものだけ指定する。何もしないなら何も指定しない。"
-    "することを指定すると、体はそれをする場所へ行く。\nすること:\n"
-    + _doable()
-    + "\n表情: "
-    + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
-)
+def _description(whose: str) -> str:
+    return (
+        f"部屋の中にいる{whose}体で何かをする。すること、表情を、合うものだけ指定する。何もしないなら何も指定しない。"
+        "することを指定すると、体はそれをする場所へ行く。\nすること:\n"
+        + _doable()
+        + "\n表情: "
+        + "、".join(f"{key}（{label}）" for key, label in EXPRESSIONS.items())
+    )
+
+
+DESCRIPTION = _description("assistant の")
 SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -56,7 +60,9 @@ SCHEMA: dict[str, object] = {
 }
 TOOL: ToolParam = {"name": NAME, "description": DESCRIPTION, "input_schema": SCHEMA}
 
-# One by which Nova Sonic finds out how things are with its body, which moves by itself whoever else moves it:
+# For a voice that moves the creature itself (Nova Sonic): the same tool, as its own.
+OWN = _description("自分の")
+# And one by which Nova Sonic finds out how things are with its body, which moves by itself whoever else moves it:
 # nothing can be written into its conversation without its answering aloud, but what a tool it called comes back
 # with, it knows. What comes back is what has happened since it was last told, as it was written down, and how
 # things are now (Talk.seen).
@@ -84,14 +90,16 @@ AT = {"kitchen": "the kitchen", "shelf": "the bookshelf", "sofa": "the sofa", "w
 assert set(DID) == set(WHERE) and set(AT) == set(PLACES), "something it does, or somewhere it goes, has no name in the record"
 
 # For the voice models: that they have a body, and what it can do. They move it by saying so; nothing else is asked of them.
-BODY = (
+_ROOM = (
     "\n- あなたは小さな部屋に住む生きもので、相手からはその姿が見えている。部屋には"
     + "、".join(place["name"] for key, place in PLACES.items() if key != "front")
     + "がある。"
     + "、".join(label for key, place in PLACES.items() for act, label in place["acts"].items() if act != "research" and key != "front")
     + "は本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。"
-    "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
 )
+BODY = _ROOM + "体は言葉に合わせてひとりでに動くので、動き方は説明しない。"
+# The same, for a voice that moves itself as well (what it names is done as it says; Haiku adds what it left unnamed).
+BODY_TOOL = _ROOM + "体は do_action で動かす。何かをしに行くと言うとき、気持ちがはっきり動いたときに、黙って呼ぶ。呼んでも話は止めない。動き方は説明しない。"
 
 
 def event(given) -> dict | None:
@@ -150,19 +158,20 @@ class Director:
 
     def __init__(self, send) -> None:
         self.send, self.busy = send, False
-        self.next: list[dict] | None = None  # what was said meanwhile, to be looked at next
+        self.next: tuple[list[dict], int] | None = None  # what was said meanwhile, to be looked at next
+        self.of = 0  # which turn what is being sent was asked about, as whoever asked numbers them
         self.asking: asyncio.Task | None = None
         self.closed = False
 
-    def said(self, turns: list[dict]) -> None:
+    def said(self, turns: list[dict], of: int) -> None:
         if self.closed:
             return
         recent = [{"role": t["role"], "text": t.get("text", "")} for t in turns[-6:]]
         if self.busy:
-            self.next = recent
+            self.next = (recent, of)
             return
         self.busy = True
-        self.asking = asyncio.ensure_future(self._run(recent))
+        self.asking = asyncio.ensure_future(self._run((recent, of)))
 
     async def close(self) -> None:
         """Nothing is asked, and nothing told, from here on."""
@@ -171,9 +180,10 @@ class Director:
             self.asking.cancel()
             await asyncio.gather(self.asking, return_exceptions=True)
 
-    async def _run(self, recent: list[dict] | None) -> None:
+    async def _run(self, asked: tuple[list[dict], int] | None) -> None:
         try:
-            while recent:
+            while asked:
+                recent, of = asked
                 began = time.monotonic()
                 try:
                     moved = await direct(recent)
@@ -186,10 +196,11 @@ class Director:
                         flush=True,
                     )
                     try:
+                        self.of = of
                         await self.send(moved)
                     except Exception as error:  # noqa: BLE001 - nor does what was said meanwhile wait behind it
                         print(f"  (the creature's move was not told: {error})", flush=True)
-                recent, self.next = self.next, None
+                asked, self.next = self.next, None
         finally:
             self.busy = False
 
