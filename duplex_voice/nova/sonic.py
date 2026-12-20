@@ -26,7 +26,7 @@ from typing import Any
 from .. import character, transcript, voice
 from ..speaker import Listener, Unsupported
 from . import prompts, wire
-from .watcher import unasked
+from .watcher import joined, unasked
 
 DATA = re.compile(r"\s*[\[{]\s*[\[{\"]")  # the beginning of JSON, which nobody says
 
@@ -222,13 +222,25 @@ class Sonic:
         brief = self.on.brief()  # as things stand once it is open: who is in the room may have changed meanwhile
         self.own_voice = brief.own_voice
         past: list[dict] = []
+
+        def answered(index: int) -> bool:
+            """Whether the expert's answer was told in what the voice said after this turn of the user's: in any of
+            the turns up to the next thing a user said (they are several where something was written in the chat
+            or attached in between)."""
+            for turn in history[index + 1 :]:
+                if turn["role"] == "user":
+                    break
+                if turn.get("asked"):
+                    return True
+            return False
+
         # The API's own history has two voices and nothing else: told that way alone, a new stream sees questions
         # answered offhand, and takes to answering offhand. So what else happened is noted with the user's words.
         for index, turn in enumerate(history):
             said = turn["text"]
             if turn.get("before"):
                 said = f"<system-reminder>What happened in the room before this: {'; '.join(turn['before'])}.</system-reminder>\n{said}"
-            if turn["role"] == "user" and index + 1 < len(history) and history[index + 1].get("asked"):
+            if turn["role"] == "user" and answered(index):
                 said += "\n<system-reminder>ask_expert was called for this, and the answer it brought was said.</system-reminder>"
             if turn["role"] == "user" and (events := transcript.after(history, index)):
                 # Put with the user's words, as the note above is: a note in its own would be its to say again.
@@ -273,6 +285,7 @@ class Sonic:
                 "system",
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
+                + voice.chat(bool(self.on.talk.files))
                 + character.BODY_TOOL
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
@@ -358,11 +371,14 @@ class Sonic:
                 last = self.log.last_user()
                 if last and last["id"] != self.watching["turn"] and not self.talk.waiting and self.on.attending and not link.fresh:
                     began = time.monotonic()
-                    recent = [
-                        {"role": t["role"], "text": transcript.spoken(t, self.on.brief().many), **({"asked": t["asked"]} if t.get("asked") else {})}
-                        for t in self.turns[-6:]
-                        if t["text"].strip()
-                    ]
+                    # The last six, what the voice said one after another being one (and so counted after joining).
+                    recent = joined(
+                        [
+                            {"role": t["role"], "text": transcript.spoken(t, self.on.brief().many), **({"asked": t["asked"]} if t.get("asked") else {})}
+                            for t in self.turns[-18:]
+                            if t["text"].strip()
+                        ]
+                    )[-6:]
                     try:
                         kind, question = await unasked(recent)
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched

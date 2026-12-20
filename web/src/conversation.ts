@@ -5,7 +5,7 @@
 import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
-import type { ActivityEvent, Present, Roster, Speakers } from "./protocol";
+import type { ActivityEvent, Attachment, Present, Roster, Speakers } from "./protocol";
 import { RoomScene } from "./room/scene";
 import { Store } from "./store";
 
@@ -14,8 +14,10 @@ export type StateName = "off" | "connecting" | "idle" | "hearing" | "thinking" |
 /** A line of the log. */
 export interface Turn {
   key: number;
-  kind: "user" | "assistant" | "summary" | "error";
+  /** "note": what the expert wrote in the chat (Markdown). "file": a file attached (`file`). */
+  kind: "user" | "assistant" | "summary" | "error" | "note" | "file";
   text: string;
+  file?: Attachment;
   /** Who said it, with several in the room; or what a summary is of. */
   name?: string;
   /** Which models wrote it ("haiku → opus"), over an answer. */
@@ -57,6 +59,8 @@ export interface Setup {
   inRoom: boolean;
   /** The first pipeline: short sounds of listening are its own to make, and the page may ask for none. */
   nods: boolean;
+  /** Files can be attached to the conversation. */
+  files: boolean;
 }
 
 export interface View {
@@ -90,6 +94,8 @@ export interface View {
   mics: { id: string; label: string }[];
   /** A conversation is going on in the room, and whether it is a meeting is the room's: not to be chosen from outside. */
   held: boolean;
+  /** How many files this page is sending to the conversation just now. */
+  sending: number;
   settings: Settings;
 }
 
@@ -105,7 +111,7 @@ export class Conversation {
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], held: false,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], held: false, sending: 0,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -162,7 +168,7 @@ export class Conversation {
   }
 
   private async load(): Promise<void> {
-    const { speakers, default: fallback, engine, persona, gate, room: present, signed } = await this.ask();
+    const { speakers, default: fallback, engine, persona, gate, room: present, signed, files } = await this.ask();
     // Every engine is a room's, through the server; but GPT-Live over WebRTC, which the page reaches by itself.
     const inRoom = !(engine === "gpt-live" && this.view.settings.transport === "webrtc");
     // Which engine this page talks to, where it cannot be missed: several may be open side by side.
@@ -170,7 +176,7 @@ export class Conversation {
     document.title = `${label} · Duplex Voice`;
     const setup: Setup = {
       engine, label, speakers: speakers.map((s) => ({ id: String(s.id), name: s.name })), gate: gate?.name ?? null,
-      signed: signed ?? "", inRoom, nods: engine === "voicevox" || engine === "polly",
+      signed: signed ?? "", inRoom, nods: engine === "voicevox" || engine === "polly", files: files === true,
     };
     this.store.set({ setup });
     const chosen = localStorage[this.key("speaker")] ?? String(fallback);
@@ -282,7 +288,7 @@ export class Conversation {
     const { setup } = this.view;
     if (this.engine || !setup) return;
     this.store.set({
-      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false,
+      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0,
       ...(setup.inRoom ? { members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null } : {}),
     });
     this.scene.start();
@@ -303,6 +309,16 @@ export class Conversation {
     this.engine?.setMuted(on);
   }
 
+  /** The person attaches files to the conversation. */
+  attach(files: Iterable<File>): void {
+    for (const file of files) this.engine?.attach?.(file);
+  }
+
+  /** One more file is being sent (1), or one fewer (-1). */
+  sending(by: 1 | -1): void {
+    this.store.set({ sending: Math.max(0, this.view.sending + by) });
+  }
+
   /** The person ends the conversation. */
   end(): void {
     this.engine?.stop();
@@ -320,7 +336,7 @@ export class Conversation {
     // Ended on a problem (the session could not begin, the connection broke): said on the lobby's card too,
     // the log being below it.
     const last = this.view.turns.at(-1);
-    this.store.set({ state: "off", inCall: false, past: this.view.turns.length > 0, notice: last?.kind === "error" ? last.text : "" });
+    this.store.set({ state: "off", inCall: false, sending: 0, past: this.view.turns.length > 0, notice: last?.kind === "error" ? last.text : "" });
     if (this.view.setup?.inRoom) void this.look();
   }
 

@@ -77,6 +77,21 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
       <div className="side" style={width ? ({ "--side": `${width}px` } as CSSProperties) : undefined}>
         <Edge set={set} />
         <Log turns={view.turns} doings={view.doings} empty="話しかけてください。イヤホンの利用をおすすめします。" />
+        {view.setup?.files && (
+          <div className="attach">
+            <label className="pick">
+              ファイルを添付
+              <input
+                type="file" multiple
+                onChange={(event) => {
+                  c.attach(event.target.files ?? []);
+                  event.target.value = ""; // the same file may be attached again
+                }}
+              />
+            </label>
+            {view.sending > 0 && <span className="sending">{view.sending} 件を送信中…</span>}
+          </div>
+        )}
       </div>
     </div>
   );

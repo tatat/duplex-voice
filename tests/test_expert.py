@@ -13,7 +13,7 @@ TURNS = [{"role": "user", "text": "富士山の高さは"}, {"role": "assistant"
 
 
 class Reply:
-    """One answer of the model's: ``deltas`` of text, then the tools it calls (``calls``: ``(id, input)``), and why it stopped."""
+    """One answer of the model's: ``deltas`` of text, then the tools it calls (``calls``: ``(id, input)``, the web search; or ``(id, input, name)``), and why it stopped."""
 
     def __init__(self, deltas, stop="end_turn", content=()):
         self.deltas, self.stop, self.calls = deltas, stop, list(content)
@@ -36,7 +36,13 @@ class Opus(Model):
         yield
 
     async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs: Any):
-        self.asked.append({"messages": json.loads(json.dumps(messages)), "tools": [spec["name"] for spec in tool_specs or []], "system": system_prompt})
+        self.asked.append(
+            {
+                "messages": json.loads(json.dumps(messages, default=lambda data: f"<{len(data)} bytes>")),
+                "tools": [spec["name"] for spec in tool_specs or []],
+                "system": system_prompt,
+            }
+        )
         reply = self.replies.pop(0)
         yield {"messageStart": {"role": "assistant"}}
         if reply.deltas:
@@ -46,8 +52,8 @@ class Opus(Model):
                     raise delta
                 yield {"contentBlockDelta": {"delta": {"text": delta}}}
             yield {"contentBlockStop": {}}
-        for use, given in reply.calls:
-            yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": use, "name": "web_search"}}}}
+        for use, given, *named in reply.calls:
+            yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": use, "name": named[0] if named else "web_search"}}}}
             yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(given)}}}}
             yield {"contentBlockStop": {}}
         yield {"messageStop": {"stopReason": reply.stop}}

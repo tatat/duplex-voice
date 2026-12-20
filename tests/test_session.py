@@ -133,7 +133,7 @@ def results(link: Link) -> list[dict]:
 
 
 def test_an_answer_that_went_with_its_stream_is_brought_to_the_next(opened, monkeypatch):
-    async def think(turns, question="", tell=None):
+    async def think(turns, question="", tell=None, talk=None):
         raise AssertionError("asked of the expert again")
         yield
 
@@ -164,7 +164,7 @@ def test_an_answer_that_comes_after_its_stream_is_gone_is_brought_to_the_one_the
     found = asyncio.Event()
     asks: list[str] = []
 
-    async def think(turns, question="", tell=None):
+    async def think(turns, question="", tell=None, talk=None):
         asks.append(question)
         await found.wait()
         yield "3776メートルです。"
@@ -192,7 +192,7 @@ def test_an_answer_that_comes_after_its_stream_is_gone_is_brought_to_the_one_the
 
 
 def test_an_answer_brought_to_a_stream_that_does_not_ask_for_it_is_not_another_questions(opened, monkeypatch):
-    async def think(turns, question="", tell=None):
+    async def think(turns, question="", tell=None, talk=None):
         yield "8849メートルです。"
 
     async def run():
@@ -216,7 +216,7 @@ def test_how_a_stream_ended_is_told_with_the_kind_of_error():
 
 
 def test_an_answer_that_could_not_be_given_is_not_marked_as_given(opened, monkeypatch):
-    async def think(turns, question="", tell=None):
+    async def think(turns, question="", tell=None, talk=None):
         yield "3776メートルです。"
 
     async def run():

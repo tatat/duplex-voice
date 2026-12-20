@@ -425,7 +425,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
     class Session:
         """Stands in for the conversation: goes on until it is cancelled."""
 
-        def __init__(self, room, asked, args, tts, make) -> None:
+        def __init__(self, room, asked, args, tts, make, store) -> None:
             self.room = room
 
         async def run(self) -> None:

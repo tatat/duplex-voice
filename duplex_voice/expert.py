@@ -17,18 +17,19 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
-from strands import Agent
+from strands import Agent, tool
 from strands.models.anthropic import AnthropicModel
 from strands.types.exceptions import MaxTokensReachedException
+from strands.types.tools import ToolContext
 
-from . import llm, websearch
+from . import files, llm, sandbox, websearch
 
 PROMPT = """あなたは音声会話の裏で考える係です。話す係は別にいて、あなたの書いたものを自分の口調で相手に伝えます。
 
 - 会話の書き起こしを読み、相手の最後の求めに答える。書き起こしは音声認識の結果なので、誤りや途切れは文脈で補う。
 - かっこ書きの「別の聞き取り」は、同じ発言を別の音声認識が聞いたもの。どちらも間違えることがあるので、合わせて読んで何と言ったのかを判断する。話す係からの質問は片方の聞き取りだけをもとにしているので、食い違うときは書き起こしを優先する。
 - 最初の文で答えを言い切り、続けてその要になる事実だけを書く。日本語で、全部で2、3文まで。前置き、言い換え、まとめは書かない。
-- 記号、箇条書き、かっこ書きは使わない。
+- 答えの文には、記号、箇条書き、かっこ書きを使わない。声で読まれる。
 - 求めがはっきりしないときは、何を確かめればよいかを1文で書く。
 
 現在の日時: {now}"""
@@ -40,15 +41,67 @@ Web 検索:
 - 常識や計算で答えられることには検索しない。検索は多くても2回まで。
 - 検索する前には何も書かない。検索結果を読んだあとで、答えだけを書く。出典の名前やURLは書かない。"""
 
+_CHAT = """
+
+チャット:
+- 相手の画面には文字のチャットがある。表、一覧、コード、手順、URL など、声では伝えにくいものは write_chat で書く。Markdown として表示される。声で言えば済む短い答えには使わない。
+- チャットに書いたときも、最後に答えの文を必ず書く。書いた内容は繰り返さず、要点と、チャットに書いたことを1、2文で言う。"""
+
+_FILES = """
+
+ファイル:
+- 書き起こしの event に、会話に添付されたファイルが id つきで出る。中身は read_file で読む。
+- attach_file でテキストのファイルを作って添付できる。相手が保存して使うもの（長い文書、CSV、コード）に使い、読むだけのものは write_chat で書く。
+- ファイルを読んだり添付したりしたときも、最後に答えの文を必ず書く。"""
+
+_SCRIPTS = """
+- 計算、集計、グラフの作成、テキストでも画像でもないファイルの処理は run_script で行う。添付の id を files に渡すと in/ に置かれる。多くても4回まで。
+- スクリプトが OUT（実行ごとのディレクトリ、out/1 など）に書いたファイルは、そのままでは相手に見えない。相手に渡すものだけを attach_file の path で添付する。途中の結果や作り直す前のものは添付しない。作り直したときは、最後の実行のパスを渡す。"""
+
+WRITTEN = 20_000  # characters written in the chat at a time
+
 _SENTENCE = re.compile(r"[。！？!?]")
 
 
-TURNS = 6  # times the model is asked for one answer, at most: what it calls in between is run each time
+TURNS = 10  # times the model is asked for one answer, at most: what it calls in between is run each time
 
 
-def tools() -> list[Any]:
-    """What the expert may use: each a function, told of in its own words (its docstring)."""
-    return [websearch.web_search] if websearch.enabled() else []
+@tool(context=True)
+async def write_chat(markdown: str, tool_context: ToolContext) -> str:
+    """チャットに書く。相手の画面に Markdown として表示され、読み上げられない。表、一覧、コード、手順など、声では伝えにくいものに使う。
+
+    Args:
+        markdown: 書く内容。Markdown。
+    """
+    if not markdown.strip():
+        return "書く内容がない。"
+    state = tool_context.invocation_state
+    await state["talk"].wrote(markdown[:WRITTEN])
+    state["note"]("チャットに書く")
+    return "チャットに書いた。"
+
+
+def tools(talk: Any = None) -> list[Any]:
+    """What the expert may use: each a function, told of in its own words (its docstring). ``talk``: the conversation
+    it answers in (Talk), which says what there is to use there: its chat, its files, somewhere to run scripts."""
+    usable: list[Any] = [websearch.web_search] if websearch.enabled() else []
+    if talk is not None:
+        usable.append(write_chat)
+        if talk.files:
+            usable += [files.read_file, files.attach_file]
+            if talk.sandbox:
+                usable.append(sandbox.run_script)
+    return usable
+
+
+def _about(usable: list[Any]) -> str:
+    """What the expert is told of the tools it has."""
+    return (
+        (_SEARCH if websearch.web_search in usable else "")
+        + (_CHAT if write_chat in usable else "")
+        + (_FILES if files.read_file in usable else "")
+        + (_SCRIPTS if sandbox.run_script in usable else "")
+    )
 
 
 def _model() -> AnthropicModel:
@@ -59,8 +112,9 @@ def _model() -> AnthropicModel:
             "extra_headers": {"anthropic-beta": ",".join(llm.FALLBACK["betas"])},
             "extra_body": {"fallbacks": llm.FALLBACK["fallbacks"]},
         }
-    # max_tokens: thinking counts toward it; the prompt sets the reply's length
-    return AnthropicModel(client=llm.client(), model_id=llm.DEEP, max_tokens=8000, params=params)
+    # max_tokens: thinking counts toward it, and so does what it writes for its tools (a script, a page of the chat);
+    # the prompt sets the reply's length
+    return AnthropicModel(client=llm.client(), model_id=llm.DEEP, max_tokens=16000, params=params)
 
 
 @contextlib.asynccontextmanager
@@ -94,12 +148,13 @@ async def _asked(agent: Agent, asked: str, state: dict[str, Any]) -> AsyncGenera
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None) -> AsyncGenerator[str]:
+async def think(turns: list[dict], question: str = "", tell: Callable[[str], None] | None = None, talk: Any = None) -> AsyncGenerator[str]:
     """Opus on what the voice model handed over, from the transcript so far (``turns``: ``[{"role", "text"}]``).
 
     Two parts at most: the first sentence as soon as it is written, so the
     voice has something to say, then the rest in one piece. ``tell(text)``: what
-    is being done meanwhile, for the page to show.
+    is being done meanwhile, for the page to show. ``talk``: the conversation this
+    is asked in (Talk), where it may write in the chat and use the files.
     """
     script = "\n".join(f"{'相手' if t['role'] == 'user' else '話す係'}: {t['text']}" for t in turns if t.get("text"))
     last = next((t["text"] for t in reversed(turns) if t["role"] == "user"), "")
@@ -116,8 +171,8 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
         if tell:
             tell(text)
 
-    usable = tools()
-    system = PROMPT.format(now=llm.now()) + (_SEARCH if websearch.enabled() else "")
+    usable = tools(talk)
+    system = PROMPT.format(now=llm.now()) + _about(usable)
     asked = f"会話の書き起こし:\n{script}" + (f"\n\n話す係からの質問: {question}" if question else "")
     written, first = "", False
     # A first sentence written while it may still use a tool is kept back for a moment: it may be only what it says
@@ -125,7 +180,7 @@ async def think(turns: list[dict], question: str = "", tell: Callable[[str], Non
     held = ""
     # What its tools are told of this answer (``tool_context.invocation_state``): how to say what they do, and how
     # many searches are left of it.
-    state: dict[str, Any] = {"note": note, "searches": websearch.SEARCHES}
+    state: dict[str, Any] = {"note": note, "searches": websearch.SEARCHES, "runs": sandbox.RUNS, "talk": talk}
     stopped = ""
     try:
         # (No trying again after a long wait, which is the agent's way with a model too busy: the voice is waiting.

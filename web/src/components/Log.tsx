@@ -2,9 +2,47 @@
 // the voice: a line for each answer, which opens to show all of it.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type { Doing, Turn } from "../conversation";
 
+const PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"]; // what the server gives out to be shown (files.py)
+
+function size(bytes: number): string {
+  return bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// What the expert wrote in the chat: Markdown, drawn as such (no HTML of its own is; a link opens beside the
+// conversation). No picture is drawn from it: a picture is fetched as soon as it is drawn, from wherever its address
+// says, and what the expert writes may be led by what it read (a file, a page found on the web).
+function Note({ text }: { text: string }) {
+  return (
+    <div className="turn note">
+      <Markdown remarkPlugins={[remarkGfm]} disallowedElements={["img"]} components={{ a: ({ node: _, ...link }) => <a {...link} target="_blank" rel="noreferrer" /> }}>
+        {text}
+      </Markdown>
+    </div>
+  );
+}
+
+// A file attached: a picture is shown, anything else is a name to take it by.
+function Attached({ turn }: { turn: Turn }) {
+  const file = turn.file!;
+  return (
+    <div className={`turn file ${file.by ? "user" : "assistant"}`} data-name={turn.name}>
+      {PICTURES.includes(file.mime) && <a href={file.url} target="_blank" rel="noreferrer"><img src={file.url} alt={file.name} loading="lazy" /></a>}
+      <a href={file.url} download={file.name}>{file.name}</a>
+      <span className="size">{size(file.size)}</span>
+    </div>
+  );
+}
+
+// Whether a line is of the answer: what the voice said, what the expert wrote for it, a file the expert made.
+const answers = (turn: Turn) => turn.kind === "assistant" || turn.kind === "note" || (turn.kind === "file" && !turn.file?.by);
+
 function Line({ turn }: { turn: Turn }) {
+  if (turn.kind === "note") return <Note text={turn.text} />;
+  if (turn.kind === "file") return <Attached turn={turn} />;
   return (
     <div className={`turn ${turn.kind}`} data-name={turn.name}>
       <span>{turn.text}</span>
@@ -27,7 +65,7 @@ function stretches(turns: Turn[], doings: Doing[]): (Turn | Stretch)[] {
   const out: (Turn | Stretch)[] = [];
   let open: Stretch | null = null;
   for (const one of all) {
-    if ("turn" in one && one.turn.kind !== "assistant") {
+    if ("turn" in one && !answers(one.turn)) {
       open = null;
       out.push(one.turn);
       continue;
@@ -80,7 +118,7 @@ export function Log({ turns, doings, empty }: { turns: Turn[]; doings: Doing[]; 
   const [all, setAll] = useState(false);
   const [each, setEach] = useState<ReadonlyMap<number, boolean>>(new Map());
   const lines = useMemo(() => stretches(turns, doings), [turns, doings]);
-  const folds = lines.filter((line): line is Stretch => "answers" in line && opens(line));
+  const folds = lines.filter((line): line is Stretch => "doings" in line && opens(line));
   const isOpen = (stretch: Stretch) => each.get(stretch.key) ?? all;
   const every = folds.length > 0 && folds.every(isOpen);
   const settle = () => {
@@ -113,7 +151,7 @@ export function Log({ turns, doings, empty }: { turns: Turn[]; doings: Doing[]; 
         }}
       >
         {!lines.length && empty && <p className="empty">{empty}</p>}
-        {lines.map((line) => "answers" in line
+        {lines.map((line) => "doings" in line
           ? [
             <Behind key={`b${line.key}`} stretch={line} open={isOpen(line)} toggle={(open) => setEach(new Map(each).set(line.key, open))} />,
             ...line.answers.map((turn) => <Line key={turn.key} turn={turn} />),

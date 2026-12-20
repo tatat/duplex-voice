@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from . import live, llm, nova, probe, voice, websearch
+from . import files, live, llm, nova, probe, sandbox, voice, websearch
 from .asr import DEFAULT_MODEL, Transcriber
 from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
@@ -217,6 +217,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
                 "speakers": await request.app["tts"].speakers(),
                 "default": 3 if speaker is None else speaker,
                 "engine": "nova-sonic-voicevox",
+                "files": "files" in request.app,
                 "persona": request.app["args"].persona or llm.DEFAULT_PERSONA,
                 "gate": _gate(request.app["args"]),
                 "room": now,
@@ -228,6 +229,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
                 "speakers": [{"id": voice, "name": name} for voice, name in nova.VOICES],
                 "default": nova.VOICES[0][0],
                 "engine": "nova-sonic",
+                "files": "files" in request.app,
                 "persona": request.app["args"].persona or voice.PERSONA,
                 "gate": _gate(request.app["args"]),
                 "room": now,
@@ -239,6 +241,7 @@ async def _speakers(request: web.Request, room: str | None = None) -> web.Respon
                 "speakers": [{"id": voice, "name": name} for voice, name in live.VOICES],
                 "default": live.VOICES[0][0],
                 "engine": "gpt-live",
+                "files": "files" in request.app,
                 "persona": request.app["args"].persona or voice.PERSONA,
                 "room": now,
             }
@@ -442,6 +445,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     claude.add_argument("--claude-fast", metavar="MODEL", help=f"with --claude bedrock: the model that summarizes (default: {llm.BEDROCK_FAST})")
     claude.add_argument("--web-search", action="store_true", help="with --live or --sonic: opus may search the web (Amazon Bedrock AgentCore, at --aws-region)")
 
+    chat = parser.add_argument_group("the chat")
+    chat.add_argument(
+        "--files",
+        metavar="DIR",
+        help="with --live or --sonic: people may attach files to the conversation, kept in this directory, and opus may read them and attach its own",
+    )
+    chat.add_argument(
+        "--code-interpreter",
+        action="store_true",
+        help="with --files: opus may run Python scripts on the files and attach what they make (Amazon Bedrock AgentCore, at --aws-region)",
+    )
+
     aws = parser.add_argument_group("AWS")
     aws.add_argument("--aws-profile", help="for --asr transcribe and --tts polly (default: the AWS CLI's)")
     aws.add_argument("--aws-region", default="ap-northeast-1")
@@ -454,6 +469,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--sonic-gate needs --sonic-transcribe: the names are heard by Transcribe")
     if (args.sonic_transcribe or args.sonic_voice != "nova") and not args.sonic:
         parser.error("--sonic-transcribe and --sonic-voice need --sonic")
+    if args.files and not (args.live or args.sonic):
+        parser.error("--files needs --live or --sonic: the files are read by opus, behind a voice model")
+    if args.files and args.runtime:
+        parser.error("--files keeps the files in a directory, which a page cannot reach through a Runtime")
+    if args.code_interpreter and not args.files:
+        parser.error("--code-interpreter needs --files: what a script makes is attached")
     if args.probe and not args.runtime:
         parser.error("--probe needs --runtime: it is asked through /invocations")
     if (args.claude_deep or args.claude_fast) and args.claude != "bedrock":
@@ -489,6 +510,8 @@ def application(args: argparse.Namespace) -> web.Application:
         llm.bedrock(args.aws_region, args.aws_profile, args.claude_deep, args.claude_fast)
     if args.web_search:
         websearch.enable(args.aws_region, args.aws_profile)
+    if args.code_interpreter:
+        sandbox.enable(args.aws_region, args.aws_profile)
     # A Runtime is reached through AgentCore's door, which lets in who it should; its page lives elsewhere.
     app = web.Application(middlewares=[] if args.runtime else [_same_origin])
     app["args"] = args
@@ -535,6 +558,9 @@ def application(args: argparse.Namespace) -> web.Application:
         # The first pipeline, as a room's engine: a recognizer, Claude and a voice, put together here.
         app["engine"] = lambda on: Conversation(on, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
         app.add_routes(nova.routes())
+    if args.files:
+        app["files"] = files.Local(args.files)
+        app.add_routes(app["files"].routes())
     app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
     return app
