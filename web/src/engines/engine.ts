@@ -12,6 +12,8 @@ export interface Engine {
   attach?(file: File): void;
   /** Where a file of the conversation is read, as of now: the address that came with it may have run out. */
   link?(id: string): Promise<string>;
+  /** Another microphone from here on ("": the browser's own), the conversation going on as it is. */
+  setMic(device: string): void;
   /** The microphone is heard by nobody from here on, or by everyone again. */
   setMuted(on: boolean): void;
 }

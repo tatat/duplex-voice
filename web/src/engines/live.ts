@@ -27,6 +27,14 @@ interface Said {
 /** What a session holds, to be let go of when it ends. */
 interface Session {
   microphone: MediaStream;
+  /** Which microphone that is, as it was asked for ("": the browser's own), and which is wanted. */
+  device: string;
+  wanted: string;
+  /** While another microphone is taking its place: that one, and that this is going on. */
+  coming?: MediaStream;
+  switching?: boolean;
+  /** How another microphone is put in its place. */
+  rewire?: (microphone: MediaStream) => void | Promise<void>;
   /** The way to the room. */
   socket?: WebSocket;
   meter?: AudioContext;
@@ -285,16 +293,21 @@ export class Live implements Engine {
     const { c } = this;
     const { settings } = c.view;
     const continuous = this.setup.engine === "gpt-live"; // its voice comes as it is to be heard, silence and all
-    const microphone = await openMicrophone(c.mic, c.micGone);
+    const device = c.mic;
+    const microphone = await openMicrophone(device, () => !this.dropped && c.mic === device && c.micGone());
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
     mute(microphone, c.view.muted); // as chosen while it was being opened
     // Held from here on, so that whatever ends the conversation, or goes wrong on the way into it, lets go of it.
-    const session: Session = (this.live = { microphone });
+    const session: Session = (this.live = { microphone, device, wanted: device });
     const gone = () => this.live !== session;
+    c.micNow(microphone);
     void c.listMics();
+    this.setMic(c.mic); // another may have been chosen while this one was being asked for
     const sound = await openSound(microphone);
     if (gone()) return void sound.context.close();
     session.meter = sound.context;
+    session.rewire = sound.use;
+    if (session.microphone !== microphone) sound.use(session.microphone); // or while the sound was being opened
     const direct = await directReady;
     if (gone()) return;
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
@@ -482,11 +495,13 @@ export class Live implements Engine {
   private async startPeer(): Promise<void> {
     const { c } = this;
     const { settings } = c.view;
-    const microphone = await openMicrophone(c.mic, c.micGone);
+    const device = c.mic;
+    const microphone = await openMicrophone(device, () => !this.dropped && c.mic === device && c.micGone());
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());
     mute(microphone, c.view.muted);
     // Held from here on, each thing as it is got, so that whatever goes wrong on the way lets go of what there is.
-    const session: Session = (this.live = { microphone });
+    const session: Session = (this.live = { microphone, device, wanted: device });
+    c.micNow(microphone);
     void c.listMics();
     const peer = (session.peer = new RTCPeerConnection());
     const audio = (session.audio = new Audio());
@@ -497,7 +512,7 @@ export class Live implements Engine {
       audio.srcObject = new MediaStream([event.track]);
       audio.play().catch(() => c.error("音声を再生できません。ページをクリックしてからもう一度始めてください。"));
     };
-    for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
+    const senders = microphone.getAudioTracks().map((track) => peer.addTrack(track, microphone));
     // The connection itself says when nothing gets through any more (the network changed, or went).
     peer.onconnectionstatechange = () => {
       if (this.live !== session) return;
@@ -514,7 +529,15 @@ export class Live implements Engine {
     // The level meter, which the other engines get from their microphone worklet.
     const meter = (session.meter = new AudioContext());
     const analyser = meter.createAnalyser();
-    meter.createMediaStreamSource(microphone).connect(analyser);
+    let source = meter.createMediaStreamSource(microphone);
+    source.connect(analyser);
+    session.rewire = async (next) => {
+      await senders[0]?.replaceTrack(next.getAudioTracks()[0] ?? null);
+      source.disconnect();
+      source = meter.createMediaStreamSource(next);
+      source.connect(analyser);
+    };
+    if (c.mic !== device) this.setMic(c.mic); // another was chosen while the first was being asked for
     const samples = new Float32Array(analyser.fftSize);
     session.frame = setInterval(() => {
       analyser.getFloatTimeDomainData(samples);
@@ -572,8 +595,55 @@ export class Live implements Engine {
     };
   }
 
+  // Another microphone, the conversation going on: opened beside the one there is, put in its place, and that one
+  // let go of. One at a time: of several asked for meanwhile, the last is the next. One that cannot be opened or put
+  // in place leaves the conversation with the one it had, which is the one shown as chosen again.
+  setMic(device: string): void {
+    const session = this.live;
+    if (!session) return; // (before there is a session: it sees to it once there is)
+    session.wanted = device;
+    if (session.switching) return;
+    session.switching = true;
+    void this.switch(session).finally(() => (session.switching = false));
+  }
+
+  private async switch(session: Session): Promise<void> {
+    const { c } = this;
+    const stop = (microphone: MediaStream) => microphone.getTracks().forEach((track) => track.stop());
+    while (this.live === session && session.wanted !== session.device) {
+      const device = session.wanted;
+      const meant = () => this.live === session && session.wanted === device;
+      try {
+        const next = await openMicrophone(device); // that one, or none: the conversation has one that works
+        if (!meant()) {
+          stop(next);
+          continue;
+        }
+        // Both are the session's until the one takes the other's place: muted together, and let go of together.
+        session.coming = next;
+        mute(next, c.view.muted);
+        if (session.rewire) await session.rewire(next); // (not there yet: put in place as the sound is opened, with no wait here)
+        if (this.live !== session) return; // (let go of, both, by what ended it)
+        stop(session.microphone);
+        session.microphone = next;
+        session.coming = undefined;
+        session.device = device;
+        c.micNow(next);
+        void c.listMics();
+      } catch (error) {
+        if (session.coming) stop(session.coming);
+        session.coming = undefined;
+        if (!meant()) continue;
+        session.wanted = session.device;
+        c.micKept(session.device);
+        c.error(`マイクを切り替えられませんでした: ${error instanceof Error ? error.message : error}`);
+      }
+    }
+  }
+
   setMuted(on: boolean): void {
     mute(this.live?.microphone, on);
+    mute(this.live?.coming, on);
     if (this.live?.socket?.readyState === 1) this.live.socket.send(JSON.stringify({ type: "session.mute", on }));
   }
 
@@ -604,6 +674,7 @@ export class Live implements Engine {
     void ended.meter?.close();
     ended.codecs?.forEach((codec) => codec.close());
     ended.microphone.getTracks().forEach((track) => track.stop());
+    ended.coming?.getTracks().forEach((track) => track.stop());
     if (ended.socket) ended.socket.onclose = ended.socket.onmessage = null;
     ended.socket?.close();
     ended.peer?.close();

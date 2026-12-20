@@ -92,6 +92,8 @@ export interface View {
   floor: string | null;
   me: string | null;
   mics: { id: string; label: string }[];
+  /** In a conversation: the name of the microphone it is heard through, as the browser gives it. */
+  using: string;
   /** A conversation is going on in the room, and whether it is a meeting is the room's: not to be chosen from outside. */
   held: boolean;
   /** How many files this page is sending to the conversation just now. */
@@ -111,7 +113,7 @@ export class Conversation {
   readonly scene = new RoomScene();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], held: false, sending: 0,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], using: "", held: false, sending: 0,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -219,14 +221,18 @@ export class Conversation {
     } catch {} // what was shown stays
   }
 
-  /** What the person chooses in the lobby, kept for the next time the page is opened. */
+  /** What the person chooses in the lobby, kept for the next time the page is opened. (The microphone is chosen
+   *  in a conversation too, which goes on with the one chosen.) */
   choose(patch: Partial<Settings>): void {
     // Whether a room in conversation is a meeting is the room's, as long as one is outside it: changed from inside,
     // where everyone is told.
     if (this.view.held && !this.view.inCall) patch = { ...patch, gate: undefined };
     const transport = patch.transport != null && patch.transport !== this.view.settings.transport;
     this.store.set({ settings: { ...this.view.settings, ...patch, gate: patch.gate ?? this.view.settings.gate } });
-    if (patch.mic != null) localStorage.mic = patch.mic;
+    if (patch.mic != null) {
+      localStorage.mic = patch.mic;
+      this.engine?.setMic(this.mic);
+    }
     if (patch.speaker != null) localStorage[this.key("speaker")] = patch.speaker;
     if (patch.persona != null) localStorage[this.key("persona")] = patch.persona;
     if (patch.backchannel != null) localStorage.backchannel = patch.backchannel ? "1" : "0";
@@ -256,6 +262,17 @@ export class Conversation {
   micGone = (): void => {
     this.addTurn("error", "選んでいたマイクが見つからないため、既定のマイクを使います。");
   };
+
+  /** The microphone the conversation is heard through from here on: its name is shown where it is chosen. */
+  micNow(microphone: MediaStream): void {
+    this.store.set({ using: microphone.getAudioTracks()[0]?.label ?? "" });
+  }
+
+  /** The conversation could not go over to the microphone chosen: the one it has is the one chosen again. */
+  micKept(device: string): void {
+    this.store.set({ settings: { ...this.view.settings, mic: device } });
+    localStorage.mic = device;
+  }
 
   async listMics(): Promise<void> {
     const devices = (await navigator.mediaDevices?.enumerateDevices()) ?? [];
@@ -288,7 +305,7 @@ export class Conversation {
     const { setup } = this.view;
     if (this.engine || !setup) return;
     this.store.set({
-      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0,
+      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0, using: "",
       ...(setup.inRoom ? { members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null } : {}),
     });
     this.scene.start();
