@@ -139,7 +139,11 @@ body:not([data-screen="call"]) .incall { display: none; }
 .turn.file[data-name]::before { flex-basis: 100%; }
 .turn.file { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; white-space: normal; }
 .turn.file img { display: block; max-width: 100%; max-height: 320px; border-radius: 8px; }
-.turn.file > a:has(img) { flex-basis: 100%; }
+.turn.file .picture { flex-basis: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; text-align: left; }
+.turn.file dialog { max-width: none; max-height: none; padding: 0; border: 0; background: none; cursor: zoom-out; }
+.turn.file dialog::backdrop { background: rgb(0 0 0 / 0.75); }
+.turn.file dialog img { max-width: 94vw; max-height: 86vh; border-radius: 4px; }
+.turn.file dialog button { display: block; margin: 0 0 8px auto; padding: 4px 10px; border: 1px solid #fff8; border-radius: 8px; background: none; color: #fff; cursor: pointer; }
 .turn.file .size { font-size: 11px; color: var(--muted); }
 .attach { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-top: 1px solid var(--line); font-size: 13px; }
 .attach .pick { position: relative; cursor: pointer; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; }

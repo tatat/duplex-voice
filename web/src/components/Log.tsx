@@ -29,16 +29,24 @@ function Note({ text }: { text: string }) {
 type Link = (id: string, name?: string) => Promise<string>;
 const Links = createContext<Link | undefined>(undefined);
 
-// A file attached: a picture is shown, anything else is a name to take it by.
+// (Opened as it is put on the page, and not at each drawing after: one closing is not open, and is still there.)
+const show = (dialog: HTMLDialogElement | null) => {
+  if (dialog && !dialog.open) dialog.showModal();
+};
+
+// A file attached: a picture is shown, anything else is a name to take it by. A picture shown opens large over the
+// page, and closes on a click anywhere, or with Escape.
 //
 // A file kept apart from the server (S3) is read at an address that came with it and lasts an hour at most. So such
-// a file is opened at an address asked for at that moment: a picture in a tab of its own, anything else taken as a
-// file without leaving the page. A picture that could not be shown is asked for again in the same way.
+// a file is taken by its name at an address asked for at that moment: a picture in a tab of its own, anything else
+// as a file without leaving the page. A picture that could not be shown, small or large, is asked for again in the
+// same way.
 function Attached({ turn }: { turn: Turn }) {
   const file = turn.file!;
   const link = useContext(Links);
   const picture = PICTURES.includes(file.mime);
   const [shown, setShown] = useState({ url: file.url, tries: 0 });
+  const [large, setLarge] = useState(false);
   const apart = link != null && /^https?:/.test(file.url);
   const open = apart
     ? (event: React.MouseEvent) => {
@@ -60,18 +68,29 @@ function Attached({ turn }: { turn: Turn }) {
       );
     }
     : undefined;
+  // (Drawn anew for each address asked for: the same address may be answered twice. Asked for once at a time: the
+  // picture small and the picture large fail on the same address.)
+  const asking = useRef(false);
+  const again = () => {
+    if (!apart || asking.current || shown.tries >= 2) return;
+    asking.current = true;
+    void link(file.id).then((url) => setShown({ url, tries: shown.tries + 1 }), () => undefined).finally(() => (asking.current = false));
+  };
   return (
     <div className={`turn file ${file.by ? "user" : "assistant"}`} data-name={turn.name}>
       {picture && (
-        <a href={file.url} target="_blank" rel="noreferrer" onClick={open}>
-          {/* (Drawn anew for each address asked for: the same address may be answered twice.) */}
-          <img
-            key={shown.tries} src={shown.url} alt={file.name} loading="lazy"
-            onError={() => {
-              if (apart && shown.tries < 2) void link(file.id).then((url) => setShown({ url, tries: shown.tries + 1 }), () => undefined);
-            }}
-          />
-        </a>
+        <button type="button" className="picture" aria-label={`${file.name} を拡大`} onClick={() => setLarge(true)}>
+          <img key={shown.tries} src={shown.url} alt={file.name} loading="lazy" onError={again} />
+        </button>
+      )}
+      {large && (
+        <dialog
+          ref={show}
+          aria-label={file.name} onClose={() => setLarge(false)} onClick={(event) => event.currentTarget.close()}
+        >
+          <button type="button" autoFocus>閉じる</button>
+          <img key={shown.tries} src={shown.url} alt={file.name} onError={again} />
+        </dialog>
       )}
       <a href={file.url} download={file.name} onClick={open}>{file.name}</a>
       <span className="size">{size(file.size)}</span>
