@@ -27,6 +27,7 @@ body[data-screen="call"] #call { display: flex; }
 .bar h1 { font-size: 15px; margin: 0; font-weight: 650; }
 .bar .engine { font-size: 12px; color: var(--muted); display: inline-flex; gap: 8px; align-items: baseline; }
 .bar .engine code { color: var(--text); font-size: 13px; font-weight: 600; }
+.bar .mic { font: inherit; font-size: 12px; max-width: 220px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); text-overflow: ellipsis; }
 .spacer { flex: 1; }
 .account { font-size: 13px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
 .account b { color: var(--text); font-weight: 600; }

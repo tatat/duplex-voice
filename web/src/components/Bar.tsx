@@ -29,7 +29,9 @@ function Meter({ c }: { c: Conversation }) {
 }
 
 export function Bar({ c, view }: { c: Conversation; view: View }) {
-  const { setup, settings } = view;
+  const { setup, settings, mics, using } = view;
+  // (The browser's own microphone is whichever it gives: said by name, once there is one.)
+  const own = using && !c.mic ? `既定のマイク（${using}）` : "既定のマイク";
   return (
     <header className="bar">
       <h1>Duplex Voice</h1>
@@ -43,6 +45,10 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
       </span>
       <span id="timing" className="timing incall">{view.timing}</span>
       <span className="spacer" />
+      <select id="mic-call" className="mic incall" aria-label="マイク" title={c.mic ? using : own} value={c.mic} onChange={(event) => c.choose({ mic: event.target.value })}>
+        <option value="">{own}</option>
+        {mics.map((mic) => <option key={mic.id} value={mic.id}>{mic.label}</option>)}
+      </select>
       <label className="toggle incall" id="mute-row" title="マイクの音を、ほかの人にも AI にも送らない">
         <input type="checkbox" id="mute" checked={view.muted} onChange={(event) => c.mute(event.target.checked)} />
         <span className="switch" />

@@ -14,8 +14,9 @@ export type PlayerEvent = { type: "started" | "done"; id: number } | { type: "id
 
 export type PlayerOrder = { type: "push"; id: number; samples: Float32Array } | { type: "pause" | "resume" | "clear" };
 
-/** The microphone chosen; `gone()` is told, and the browser's own is opened, if that one is not there any more. */
-export async function openMicrophone(device: string, gone: () => void = () => {}): Promise<MediaStream> {
+/** The microphone chosen. If that one is not there any more: with `gone`, it is told and the browser's own is opened;
+ *  without, that is what went wrong. */
+export async function openMicrophone(device: string, gone?: () => void): Promise<MediaStream> {
   const open = (deviceId?: ConstrainDOMString) => navigator.mediaDevices.getUserMedia({
     audio: { deviceId, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
@@ -23,7 +24,7 @@ export async function openMicrophone(device: string, gone: () => void = () => {}
   try {
     return await open({ exact: device });
   } catch (error) {
-    if (!(error instanceof DOMException) || !["OverconstrainedError", "NotFoundError"].includes(error.name)) throw error;
+    if (!gone || !(error instanceof DOMException) || !["OverconstrainedError", "NotFoundError"].includes(error.name)) throw error;
     gone();
     return open();
   }
@@ -42,6 +43,8 @@ export interface Sound {
   play: (order: PlayerOrder) => void;
   /** More of somebody's voice (`from`: the number the room knows it by), played as it comes, over whatever else is. */
   hear: (from: number, samples: Float32Array) => void;
+  /** Another microphone from here on, in place of the one there was (which is the caller's to stop). */
+  use: (microphone: MediaStream) => void;
 }
 
 /** The microphone into frames, and a player to the speakers. */
@@ -51,7 +54,8 @@ export async function openSound(microphone: MediaStream): Promise<Sound> {
     await running(context);
     await context.audioWorklet.addModule("worklets.js");
     const mic = new AudioWorkletNode(context, "mic", { numberOfInputs: 1, numberOfOutputs: 0 });
-    context.createMediaStreamSource(microphone).connect(mic);
+    let source = context.createMediaStreamSource(microphone);
+    source.connect(mic);
     const player = new AudioWorkletNode(context, "player", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
     player.connect(context.destination);
     const voices = new AudioWorkletNode(context, "voices", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
@@ -62,6 +66,11 @@ export async function openSound(microphone: MediaStream): Promise<Sound> {
       onPlayer: (said) => (player.port.onmessage = ({ data }: MessageEvent<PlayerEvent>) => said(data)),
       play: (order) => player.port.postMessage(order, order.type === "push" ? [order.samples.buffer] : []),
       hear: (from, samples) => voices.port.postMessage({ from, samples }, [samples.buffer]),
+      use: (microphone) => {
+        source.disconnect();
+        source = context.createMediaStreamSource(microphone);
+        source.connect(mic);
+      },
     };
   } catch (error) {
     void context.close(); // nobody else holds it yet

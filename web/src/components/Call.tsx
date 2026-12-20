@@ -1,4 +1,4 @@
-// In the conversation: talk and listen. Only the meeting mode can be changed here (on the bar).
+// In the conversation: talk and listen. The meeting mode and the microphone can be changed here (on the bar).
 // The room takes most of the screen, with who is in it over its corner; what is said runs down the side, as wide as
 // the person makes it.
 
