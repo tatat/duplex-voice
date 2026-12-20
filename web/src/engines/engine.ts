@@ -10,6 +10,8 @@ export interface Engine {
   setGate?(on: boolean): void;
   /** A file for the conversation: offered to the room, and sent where it says. */
   attach?(file: File): void;
+  /** Where a file of the conversation is read, as of now: the address that came with it may have run out. */
+  link?(id: string): Promise<string>;
   /** The microphone is heard by nobody from here on, or by everyone again. */
   setMuted(on: boolean): void;
 }

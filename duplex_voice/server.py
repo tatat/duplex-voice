@@ -448,8 +448,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     chat = parser.add_argument_group("the chat")
     chat.add_argument(
         "--files",
-        metavar="DIR",
-        help="with --live or --sonic: people may attach files to the conversation, kept in this directory, and opus may read them and attach its own",
+        metavar="WHERE",
+        help="with --live or --sonic: people may attach files to the conversation, and opus may read them and attach its own. "
+        "Where they are kept: a directory, or s3://BUCKET[/PREFIX] (read and sent by the pages at S3, at addresses signed here)",
     )
     chat.add_argument(
         "--code-interpreter",
@@ -471,8 +472,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--sonic-transcribe and --sonic-voice need --sonic")
     if args.files and not (args.live or args.sonic):
         parser.error("--files needs --live or --sonic: the files are read by opus, behind a voice model")
-    if args.files and args.runtime:
-        parser.error("--files keeps the files in a directory, which a page cannot reach through a Runtime")
+    if args.files and args.runtime and not args.files.startswith("s3://"):
+        parser.error("--files with --runtime needs s3://BUCKET: a page cannot reach a directory through a Runtime")
+    if args.files and args.files.startswith("s3://"):
+        try:
+            files.S3.at(args.files)
+        except ValueError as error:
+            parser.error(f"--files: {error}")
     if args.code_interpreter and not args.files:
         parser.error("--code-interpreter needs --files: what a script makes is attached")
     if args.probe and not args.runtime:
@@ -559,8 +565,11 @@ def application(args: argparse.Namespace) -> web.Application:
         app["engine"] = lambda on: Conversation(on, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
         app.add_routes(nova.routes())
     if args.files:
-        app["files"] = files.Local(args.files)
-        app.add_routes(app["files"].routes())
+        if args.files.startswith("s3://"):
+            app["files"] = files.S3.at(args.files, args.aws_region, args.aws_profile)
+        else:
+            app["files"] = files.Local(args.files)
+            app.add_routes(app["files"].routes())
     app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
     return app

@@ -26,8 +26,14 @@ test("a picture attached is shown, and any other file is a name to take it by", 
   ];
   const drawn = renderToStaticMarkup(<Log turns={turns} doings={[]} />);
   expect(drawn).toContain('<img src="files/room/plot.png" alt="plot.png"');
+  expect(drawn).toContain('<button type="button" class="picture" aria-label="plot.png を拡大">');
+  expect(drawn).not.toContain("<dialog");
   expect(drawn).not.toContain('<img src="files/room/page.svg"');
   expect(drawn).toContain('<a href="files/room/page.svg" download="page.svg">page.svg</a>');
+  // (One kept apart from the server is drawn the same: where it is read as of now is asked when it is opened.)
+  const apart: Turn[] = [{ key: 1, kind: "file", text: "plot.png", file: { ...file("plot.png", "image/png", ""), url: "https://bucket.example/kept/room/plot.png?signed" } }];
+  const there = renderToStaticMarkup(<Log turns={apart} doings={[]} link={async () => "https://bucket.example/new"} />);
+  expect(there).toContain('<img src="https://bucket.example/kept/room/plot.png?signed" alt="plot.png"');
   expect(drawn).toContain("2.0 KB");
   expect(drawn).toContain('class="turn file user" data-name="たろう"');
 });

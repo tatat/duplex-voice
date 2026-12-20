@@ -61,6 +61,7 @@ export class Live implements Engine {
   private earlier: number | null = null; // where the summary of what came before goes
   private offers = new Map<number, File>(); // the files offered to the room and not yet sent, by the number each was offered under
   private offered = 0;
+  private links = new Map<number, (url: string | null, why?: string) => void>(); // the addresses asked for and not yet answered
   private broken = false; // something else has come into the log since the last line: what is said next is a new line
   // The conversation's end, for everything begun in it that waits on something (a question to the server, a timer):
   // an engine is one conversation, and nothing of it is to reach the page once it is over, or the next one.
@@ -178,6 +179,23 @@ export class Live implements Engine {
     socket.send(JSON.stringify({ type: "file.offer", ref, name: file.name, mime: file.type, size: file.size }));
   }
 
+  link(id: string): Promise<string> {
+    const socket = this.live?.socket;
+    if (socket?.readyState !== 1) return Promise.reject(new Error("会話につながっていません。"));
+    const ref = ++this.offered;
+    return new Promise((resolve, reject) => {
+      const late = setTimeout(() => this.links.get(ref)?.(null, "応答がありません。"), 10_000);
+      // Answered once: by the room, by the time running out, or by the conversation ending (drop).
+      this.links.set(ref, (url, why) => {
+        clearTimeout(late);
+        this.links.delete(ref);
+        if (url) resolve(url);
+        else reject(new Error(why ?? "ファイルがありません。"));
+      });
+      socket.send(JSON.stringify({ type: "file.link", ref, id }));
+    });
+  }
+
   // The room says where the file offered goes: sent there, and the room is told it has been.
   private async upload(event: Extract<LiveEvent, { type: "file.upload" }>): Promise<void> {
     const file = this.offers.get(event.ref);
@@ -215,7 +233,9 @@ export class Live implements Engine {
     else if (event.type === "chat.note") this.wrote(event.text);
     else if (event.type === "attachment") this.attached(event.file);
     else if (event.type === "file.upload") void this.upload(event);
-    else if (event.type === "file.refused") {
+    else if (event.type === "file.link") {
+      this.links.get(event.ref)?.(event.url);
+    } else if (event.type === "file.refused") {
       const file = this.done(event.ref);
       c.error(`${file ? `「${file.name}」を` : ""}添付できませんでした: ${event.message}`);
     }
@@ -596,6 +616,7 @@ export class Live implements Engine {
     this.over.abort();
     clearTimeout(this.closing);
     clearTimeout(this.quiet);
+    for (const answer of [...this.links.values()]) answer(null, "会話が終わりました。");
     this.release();
     this.c.left(this);
   }

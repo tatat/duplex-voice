@@ -2,6 +2,7 @@
 by the expert, and run through scripts."""
 
 import asyncio
+import io
 import json
 from typing import Any
 
@@ -378,3 +379,138 @@ def test_the_watcher_reads_what_the_voice_said_around_something_written_as_one_a
         "最後のやりとり:\nuser: ところで好きな食べ物は何\nassistant: ずんだもちが一番好きなのだ 合計は九百五だったのだ［裏の係に聞いた: 売上を集計して］\n"
         in read[0]
     )
+
+
+class Bucket:
+    """Stands in for S3's client: the objects it was given, and what was asked of it to sign."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, tuple[bytes, str]] = {}  # key -> (bytes, type)
+        self.signed: list[dict] = []
+        self.looked: Any = None  # called when an object has been looked at (head), before anything else is asked
+        self.down = False
+
+    def _found(self, key: str) -> tuple[bytes, str]:
+        if key not in self.objects:
+            raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
+        return self.objects[key]
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> dict:
+        self.objects[Key] = (Body, ContentType)
+        return {}
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict:
+        return {"Body": io.BytesIO(self._found(Key)[0])}
+
+    def head_object(self, *, Bucket: str, Key: str) -> dict:
+        if self.down:
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "HeadObject")
+        data, _ = self._found(Key)
+        if self.looked:
+            self.looked(Key)
+        return {"ContentLength": len(data), "ETag": f'"{hash(data)}"'}
+
+    def copy_object(self, *, Bucket: str, Key: str, CopySource: dict, CopySourceIfMatch: str) -> dict:
+        data, type = self._found(CopySource["Key"])
+        if CopySourceIfMatch != f'"{hash(data)}"':
+            raise ClientError({"Error": {"Code": "PreconditionFailed", "Message": "changed"}}, "CopyObject")
+        self.objects[Key] = (data, type)
+        return {}
+
+    def delete_object(self, *, Bucket: str, Key: str) -> dict:
+        if self.down:
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "DeleteObject")
+        self.objects.pop(Key, None)
+        return {}
+
+    def generate_presigned_post(self, bucket: str, key: str, **asked: Any) -> dict:
+        self.signed.append({"key": key, **asked})
+        return {"url": f"https://{bucket}.s3.test/", "fields": {"key": key, **asked["Fields"], "policy": "p"}}
+
+    def generate_presigned_url(self, operation: str, *, Params: dict, ExpiresIn: int) -> str:
+        self.signed.append({"operation": operation, "expires": ExpiresIn, **Params})
+        return f"https://{Params['Bucket']}.s3.test/{Params['Key']}?signed"
+
+
+def test_in_a_bucket_a_page_sends_and_reads_at_addresses_signed_for_it():
+    async def scenario():
+        aws, sent = Bucket(), []
+
+        async def send(event: dict) -> None:
+            sent.append(event)
+
+        store = files.S3.at("s3://a-bucket/some/where/")
+        store._client = aws
+        assert (store.bucket, store.prefix) == ("a-bucket", "some/where/")
+        talk = Talk(send, store=store, room="room1")
+        assert talk.files
+        # A page's file: an address to post it to, for that file alone.
+        door = await talk.files.offer("表.csv", "text/csv", 3, "たろう")
+        arrives = f"some/where/incoming/room1/{door['id']}"
+        assert door["url"] == "https://a-bucket.s3.test/" and door["fields"]["key"] == arrives and door["fields"]["Content-Type"] == "text/csv"
+        assert aws.signed[-1]["Conditions"] == [{"Content-Type": "text/csv"}, ["content-length-range", 1, files.SIZE]] and aws.signed[-1]["ExpiresIn"] == 120
+        assert await talk.files.sent(door["id"]) is None and door["id"] in talk.files.offered  # said before it was sent
+        aws.objects[arrives] = (b"a,b", "text/csv")
+        file = await talk.files.sent(door["id"])
+        kept = f"some/where/kept/room1/{door['id']}"
+        assert file and file.size == 3 and list(aws.objects) == [kept]
+        # Sent there again while the address lasts: nothing that is kept changes.
+        aws.objects[arrives] = (b"other", "text/csv")
+        assert await talk.files.sent(door["id"]) is None and (await talk.files.read(file.id))[1] == b"a,b"
+        # Read at an address that says what it is shown as: a picture as one, anything else as a file to keep.
+        assert sent[-1]["file"]["url"] == f"https://a-bucket.s3.test/{kept}?signed"
+        assert aws.signed[-1]["ResponseContentType"] == "application/octet-stream" and aws.signed[-1]["ResponseContentDisposition"].startswith(
+            "attachment; filename*=UTF-8''%E8%A1%A8.csv"
+        )
+        # Asked for again, since the address lasts an hour: signed anew, for a file of the conversation only.
+        before = len(aws.signed)
+        assert talk.files.link(file.id) == sent[-1]["file"]["url"] and len(aws.signed) == before + 1 and aws.signed[-1]["expires"] == 3600
+        assert talk.files.link("0" * 16) is None and talk.files.link(None) is None and len(aws.signed) == before + 1
+        picture = await talk.files.add("plot.png", b"\x89PNG", "image/png")
+        assert aws.objects[f"some/where/kept/room1/{picture.id}"] == (b"\x89PNG", "image/png")
+        assert aws.signed[-1]["ResponseContentType"] == "image/png" and aws.signed[-1]["ResponseContentDisposition"].startswith("inline")
+        # Another sent to the same address after the first was looked at: neither is taken, and the offer stands.
+        door = await talk.files.offer("二.txt", "text/plain", 1, "たろう")
+        second = f"some/where/incoming/room1/{door['id']}"
+        aws.objects[second] = (b"1", "text/plain")
+        aws.looked = lambda key: aws.objects.__setitem__(key, (b"2", "text/plain"))
+        assert await talk.files.sent(door["id"]) is None and door["id"] in talk.files.offered
+        # Said twice at once that it was sent: taken in once, and kept.
+        aws.looked = None
+        one, two = await asyncio.gather(talk.files.sent(door["id"]), talk.files.sent(door["id"]))
+        assert [bool(one), bool(two)] == [True, False] and one and (await talk.files.read(one.id))[1] == b"2"
+        # The bucket cannot be asked: the page's file is not taken (it is told so), and the offer stands; nor does
+        # what cannot be removed stop the offers being withdrawn, twice at once.
+        down = [await talk.files.offer(f"{n}.txt", "text/plain", 1, "たろう") for n in range(2)]
+        aws.down = True
+        assert await talk.files.sent(down[0]["id"]) is None and down[0]["id"] in talk.files.offered
+        await asyncio.gather(talk.files._lapse(every=True), talk.files._lapse(every=True))
+        assert not talk.files.offered
+        aws.down = False
+        # An offer nothing was taken from, withdrawn: what had arrived for it is removed.
+        late = await talk.files.offer("late.txt", "text/plain", 1, "たろう")
+        aws.objects[f"some/where/incoming/room1/{late['id']}"] = (b"x", "text/plain")
+        await talk.close()
+        # (What was sent again after it was taken stays under incoming/: the bucket's lifecycle rule removes it.)
+        assert sorted(aws.objects) == sorted([arrives, kept, f"some/where/kept/room1/{picture.id}", f"some/where/kept/room1/{one.id}"])
+        with pytest.raises(KeyError):
+            store.door("../room1/x", "text/plain", "x")
+
+    asyncio.run(scenario())
+    with pytest.raises(ValueError, match="not a bucket"):
+        files.S3.at("s3://Not_A_Bucket")
+    for prefix in ("a/../b", "./a", "a//b", "a b"):
+        with pytest.raises(ValueError, match="not a prefix"):
+            files.S3.at(f"s3://a-bucket/{prefix}")
+
+
+def test_files_go_through_a_runtime_only_in_a_bucket(capsys):
+    from duplex_voice.server import arguments
+
+    assert arguments(["--sonic", "--runtime", "--files", "s3://a-bucket", "--code-interpreter"]).files == "s3://a-bucket"
+    with pytest.raises(SystemExit):
+        arguments(["--sonic", "--runtime", "--files", "/tmp/files"])
+    assert "needs s3://BUCKET" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        arguments(["--sonic", "--files", "s3://a-bucket/a/../b"])
+    assert "not a prefix" in capsys.readouterr().err

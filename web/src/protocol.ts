@@ -103,6 +103,9 @@ export type LiveEvent =
   /** This page offered a file ({ type: "file.offer", ref, name, mime, size }): where to send it, as a form with
    *  `fields` and the file last, as `file`. Once sent, the page says so: { type: "file.sent", ref, id }. */
   | { type: "file.upload"; ref: number; id: string; url: string; fields: Record<string, string> }
+  /** This page asked where a file is read as of now ({ type: "file.link", ref, id }): an address it was given
+   *  earlier may have run out. `url` null: no such file. */
+  | { type: "file.link"; ref: number; id: string; url: string | null }
   /** The file this page offered, or said it sent, is not taken. */
   | { type: "file.refused"; ref?: number; message: string }
   | { type: "room.summary"; text: string }

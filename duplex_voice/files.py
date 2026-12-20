@@ -1,8 +1,9 @@
 """The files of a conversation: those the people in a room attach to it, and those the expert makes for them.
 
 A ``Store`` keeps the bytes and says where a page uploads and downloads them. ``Local`` is a store in a directory of
-this machine, reached through this server's own routes. A page asks the room where to send a file, posts it there
-as a form, and reads files from the address it is told: the same steps for any store. ``Files`` is one room's list
+this machine, reached through this server's own routes; ``S3`` is one in a bucket, which a page reaches by itself,
+at addresses signed here. A page asks the room where to send a file, posts it there as a form, and reads files from
+the address it is told: the same steps for any store. ``Files`` is one room's list
 of attachments; the expert reads and adds files through it.
 """
 
@@ -28,6 +29,7 @@ MOST = 50  # files of one room
 OFFER = 120.0  # seconds a page has to send a file it offered, and to say it has
 SLACK = 64 * 1024  # bytes of a form besides the file in it
 READ = 20_000  # characters of a file the expert is given to read
+LINK = 3600  # seconds a signed address to read a file is good for, at most (S3): a page asks for another when it opens one
 SHOWN = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})  # what a page shows as it is: pictures no script can be in
 _TYPE = re.compile(r"[\w.+-]+/[\w.+-]+")
 _ID = re.compile(r"[0-9a-f]{16}")
@@ -63,18 +65,17 @@ class Store(Protocol):
     async def get(self, key: str) -> bytes:
         """What is kept under ``key``."""
 
-    async def size(self, key: str) -> int | None:
-        """How long what is kept under ``key`` is; None: nothing is."""
-
-    def link(self, key: str) -> str:
-        """Where a page reads it."""
+    def link(self, key: str, type: str, name: str) -> str:
+        """Where a page reads it: shown there as it is if it is one of SHOWN, and handed over as a file if not. It
+        may be good for a while only: a page asks for it again (``Files.link``) when it is to open the file."""
 
     def door(self, key: str, type: str, name: str) -> dict:
         """Where a page sends the file that is to be kept under ``key``, of SIZE at most: ``{"url", "fields"}``, to
         be posted as a form with those fields and the file last, as ``file``. Open for OFFER seconds, for one file."""
 
-    def shut(self, key: str) -> None:
-        """The file sent for ``key`` has been taken into the conversation: nothing more is taken there."""
+    async def taken(self, key: str) -> int | None:
+        """The file a page sent through ``key``'s door is kept under ``key`` from here on, and nothing more is taken
+        there: how long it is. None: nothing has arrived, and the door stays as it was."""
 
     async def drop(self, key: str) -> None:
         """Nothing is expected under ``key`` any more, and what was kept there is removed."""
@@ -122,8 +123,13 @@ class Local:
     async def get(self, key: str) -> bytes:
         return await asyncio.to_thread(self._path(key).read_bytes)
 
-    def shut(self, key: str) -> None:
+    async def taken(self, key: str) -> int | None:
+        try:
+            size = self._path(key).stat().st_size
+        except (KeyError, FileNotFoundError):
+            return None
         self.expected.pop(key, None)
+        return size
 
     async def drop(self, key: str) -> None:
         self.expected.pop(key, None)
@@ -134,13 +140,7 @@ class Local:
         path.unlink(missing_ok=True)
         path.with_suffix(".json").unlink(missing_ok=True)
 
-    async def size(self, key: str) -> int | None:
-        try:
-            return self._path(key).stat().st_size
-        except (KeyError, FileNotFoundError):
-            return None
-
-    def link(self, key: str) -> str:
+    def link(self, key: str, type: str, name: str) -> str:
         return f"files/{key}"
 
     def door(self, key: str, type: str, name: str) -> dict:
@@ -208,6 +208,111 @@ def _quoted(name: str) -> str:
     return quote(name, safe="")
 
 
+class S3:
+    """A bucket: each file as ``<prefix>kept/room/id``.
+
+    A page sends and reads at S3 itself, at addresses signed here: one to post a form to (good for OFFER seconds,
+    for a file of the type offered and of SIZE at most), and one to read from (good for LINK seconds, and no longer
+    than the credentials that signed it: a page asks for a new one each time it opens a file). What a page sends arrives under ``<prefix>incoming/``, and is moved to
+    ``kept/`` when the page says it has sent it (``taken``): the address to post to can be used again while it
+    lasts, and what is posted then changes nothing that is kept. Nothing here removes what a door let in and nobody
+    took: the bucket does (a lifecycle rule on ``incoming/``)."""
+
+    def __init__(self, bucket: str, prefix: str = "", region: str | None = None, profile: str | None = None, client: Any = None) -> None:
+        self.bucket, self.prefix = bucket, prefix.strip("/") + "/" if prefix.strip("/") else ""
+        self._where, self._client = (region, profile), client
+
+    @classmethod
+    def at(cls, where: str, region: str | None = None, profile: str | None = None) -> S3:
+        """``s3://bucket`` or ``s3://bucket/prefix``."""
+        bucket, _, prefix = where.removeprefix("s3://").partition("/")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+            raise ValueError(f"not a bucket's name: {bucket!r}")
+        # (A browser reads "a/../b" as "b", and asks for another address than the one that was signed.)
+        if any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", part) for part in prefix.strip("/").split("/") if prefix.strip("/")):
+            raise ValueError(f"not a prefix for the files: {prefix!r}")
+        return cls(bucket, prefix, region, profile)
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            from botocore.config import Config
+
+            from .aws import session
+
+            # Signed as S3 asks of every region (SigV4), and for the bucket's own name in its region: an address a
+            # browser is sent on from, it does not post a form to.
+            region, profile = self._where
+            self._client = session(profile).client("s3", region_name=region, config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+        return self._client
+
+    def _name(self, key: str, incoming: bool = False) -> str:
+        room, _, one = key.partition("/")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", room) or not _ID.fullmatch(one):
+            raise KeyError(key)
+        return f"{self.prefix}{'incoming' if incoming else 'kept'}/{key}"
+
+    async def put(self, key: str, data: bytes, type: str, name: str) -> None:
+        await asyncio.to_thread(self.client.put_object, Bucket=self.bucket, Key=self._name(key), Body=data, ContentType=type)
+
+    async def get(self, key: str) -> bytes:
+        def read() -> bytes:
+            return self.client.get_object(Bucket=self.bucket, Key=self._name(key))["Body"].read()
+
+        return await asyncio.to_thread(read)
+
+    def link(self, key: str, type: str, name: str) -> str:
+        # What it is shown as is said in the address, and so signed with it: a picture as a picture, anything else
+        # as a file to keep, whatever was said of it when it was sent.
+        shown = type in SHOWN
+        return self.client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": self._name(key),
+                "ResponseContentType": type if shown else "application/octet-stream",
+                "ResponseContentDisposition": f"{'inline' if shown else 'attachment'}; filename*=UTF-8''{_quoted(name)}",
+                "ResponseCacheControl": "private, max-age=3600",
+            },
+            ExpiresIn=LINK,
+        )
+
+    def door(self, key: str, type: str, name: str) -> dict:
+        signed = self.client.generate_presigned_post(
+            self.bucket,
+            self._name(key, incoming=True),
+            Fields={"Content-Type": type},
+            Conditions=[{"Content-Type": type}, ["content-length-range", 1, SIZE]],
+            ExpiresIn=int(OFFER),
+        )
+        return {"url": signed["url"], "fields": signed["fields"]}
+
+    async def taken(self, key: str) -> int | None:
+        return await asyncio.to_thread(self._take, key)
+
+    def _take(self, key: str) -> int | None:
+        from botocore.exceptions import ClientError
+
+        arrived, kept = self._name(key, incoming=True), self._name(key)
+        try:
+            found = self.client.head_object(Bucket=self.bucket, Key=arrived)
+            # The one that was looked at, and no other sent since: its length is the one answered.
+            self.client.copy_object(Bucket=self.bucket, Key=kept, CopySource={"Bucket": self.bucket, "Key": arrived}, CopySourceIfMatch=found["ETag"])
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound", "PreconditionFailed"):
+                return None
+            raise
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=arrived)
+        except ClientError as error:  # it is kept all the same; the bucket removes what stays under incoming/
+            print(f"  (what was sent for {key} was not removed from where it arrived: {error})", flush=True)
+        return int(found["ContentLength"])
+
+    async def drop(self, key: str) -> None:
+        for name in (self._name(key, incoming=True), self._name(key)):
+            await asyncio.to_thread(self.client.delete_object, Bucket=self.bucket, Key=name)
+
+
 class Files:
     """One room's attachments: the list of them, and the two ways one is added (a page offers and sends it; the expert
     makes it).
@@ -221,6 +326,7 @@ class Files:
         self.kept: dict[str, Attached] = {}
         self.offered: dict[str, tuple[str, str, str, float]] = {}  # an id a page was given a door for -> (name, type, by, until when)
         self.adding = 0  # files being added that are not kept yet: each has its place
+        self.taking: set[str] = set()  # ids whose file is being taken in just now (``sent``): by one at a time
 
     def _key(self, one: str) -> str:
         return f"{self.room}/{one}"
@@ -228,9 +334,17 @@ class Files:
     async def _lapse(self, every: bool = False) -> None:
         """The offers that ran out (or ``every`` one) are withdrawn."""
         now = time.monotonic()
-        for one in [one for one, (*_, until) in self.offered.items() if every or until < now]:
+        gone = [one for one, (*_, until) in self.offered.items() if every or until < now]
+        for one in gone:  # (all of them before anything is waited for: another may be doing the same)
             del self.offered[one]
+        for one in gone:
+            await self._drop(one)
+
+    async def _drop(self, one: str) -> None:
+        try:
             await self.store.drop(self._key(one))
+        except Exception as error:  # noqa: BLE001 - whatever the store could not do: nothing else waits on it
+            print(f"  (what was sent for {self._key(one)} was not removed: {error})", flush=True)
 
     async def close(self) -> None:
         """The conversation is over: nothing more is expected from its pages."""
@@ -243,7 +357,20 @@ class Files:
 
     def shown(self, file: Attached) -> dict:
         """A file as the pages are told of it, with where to read it."""
-        return {"id": file.id, "name": file.name, "mime": file.type, "size": file.size, "by": file.by, "url": self.store.link(self._key(file.id))}
+        return {
+            "id": file.id,
+            "name": file.name,
+            "mime": file.type,
+            "size": file.size,
+            "by": file.by,
+            "url": self.store.link(self._key(file.id), file.type, file.name),
+        }
+
+    def link(self, one: object) -> str | None:
+        """Where a page reads a file of the conversation, as of now (an address it was given earlier may have run
+        out); None: there is no such file."""
+        file = self.kept.get(one) if isinstance(one, str) else None
+        return self.store.link(self._key(file.id), file.type, file.name) if file else None
 
     async def offer(self, name: object, type: object, size: object, by: str) -> dict:
         """A page has a file to attach: where it sends it (``{"id", "url", "fields"}``). Raises ``Refused``."""
@@ -252,23 +379,35 @@ class Files:
         await self._room_for_more()
         one, name = uuid.uuid4().hex[:16], named(name)
         type = typed(type, name)
+        try:
+            door = self.store.door(self._key(one), type, name)
+        except Exception as error:  # the store could not say where (its credentials, say)
+            print(f"  (no address to send {name!r} to: {error})", flush=True)
+            raise Refused("ファイルの送り先を用意できなかった") from error
         self.offered[one] = (name, type, by, time.monotonic() + OFFER)
-        return {"id": one, **self.store.door(self._key(one), type, name)}
+        return {"id": one, **door}
 
     async def sent(self, one: object) -> Attached | None:
         """The page says it has sent what it offered: if it is there, it is in the conversation from here on. If it
         is not, the offer stands until it runs out."""
         await self._lapse()
-        if not isinstance(one, str) or one not in self.offered:
+        if not isinstance(one, str) or one not in self.offered or one in self.taking:
             return None
-        size = await self.store.size(self._key(one))
-        if size is None or one not in self.offered:  # (withdrawn while it was looked for)
+        self.taking.add(one)  # (said twice at once, it is taken in once)
+        try:
+            size = await self.store.taken(self._key(one))
+        except Exception as error:  # noqa: BLE001 - the store could not be asked: the offer stands, the page is told it did not arrive
+            print(f"  (what was sent for {self._key(one)} could not be taken in: {error})", flush=True)
+            return None
+        finally:
+            self.taking.discard(one)
+        if size is None:
+            return None
+        if one not in self.offered or size > SIZE:  # (withdrawn while it was looked for)
+            self.offered.pop(one, None)
+            await self._drop(one)
             return None
         name, type, by, _ = self.offered.pop(one)
-        if size > SIZE:
-            await self.store.drop(self._key(one))
-            return None
-        self.store.shut(self._key(one))
         return await self._keep(one, name, type, by, size)
 
     async def add(self, name: str, data: bytes, type: str = "", by: str = "") -> Attached:

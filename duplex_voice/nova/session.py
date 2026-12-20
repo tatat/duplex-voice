@@ -663,6 +663,8 @@ class Session:
                     self.spawn(self.offered(p, event))
                 if event.get("type") == "file.sent":
                     self.spawn(self.sent(p, event))
+                if event.get("type") == "file.link":
+                    self.linked(p, event)
 
     async def offered(self, p: Participant, event: dict) -> None:
         """``p``'s page has a file to attach: it is told where to send it, or why it is not taken."""
@@ -675,6 +677,16 @@ class Session:
             self.room.put_json({"type": "file.refused", "ref": ref, "message": str(refused)}, to=[p])
             return
         self.room.put_json({"type": "file.upload", "ref": ref, **door}, to=[p])
+
+    def linked(self, p: Participant, event: dict) -> None:
+        """``p``'s page is to open a file: where it reads it, as of now (``url``; none: no such file, or no address
+        could be made)."""
+        try:
+            url = self.talk.files.link(event.get("id")) if self.talk.files else None
+        except Exception as error:  # noqa: BLE001 - the store could not sign one (its credentials, say)
+            print(f"  (no address to read {event.get('id')!r} at: {error})", flush=True)
+            url = None
+        self.room.put_json({"type": "file.link", "ref": event.get("ref"), "id": event.get("id"), "url": url}, to=[p])
 
     async def sent(self, p: Participant, event: dict) -> None:
         """``p``'s page has sent the file it offered: it is in the conversation, and the voice is to know."""
