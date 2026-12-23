@@ -118,6 +118,7 @@ resource "aws_cognito_user_pool_client" "site" {
   allowed_oauth_scopes                 = ["openid"]
   supported_identity_providers         = ["COGNITO"]
   callback_urls                        = ["https://${each.value.host}/oauth2/idpresponse"]
+  logout_urls                          = ["https://${each.value.host}/"] # where signing out (deploy/edge: /signout) ends
   explicit_auth_flows                  = ["ALLOW_REFRESH_TOKEN_AUTH"]
 
   access_token_validity  = 60
@@ -154,6 +155,7 @@ data "archive_file" "edge" {
       userPoolId         = aws_cognito_user_pool.people.id
       userPoolAppId      = aws_cognito_user_pool_client.site[each.key].id
       userPoolDomain     = local.auth_host
+      host               = each.value.host
       nonceSigningSecret = random_password.nonce[each.key].result
     })
   }
@@ -223,31 +225,6 @@ resource "aws_s3_bucket_policy" "site" {
       Condition = { StringEquals = { "AWS:SourceArn" = made.arn } }
     }]
   })
-}
-
-# Pages to try the two sites with: the outer shows the inner in a frame, and each says what its scripts can reach.
-resource "aws_s3_object" "site" {
-  for_each = local.site ? {
-    "${local.sites.outer.path}/index.html" = { from = "outer.html", type = "text/html; charset=utf-8" }
-    "${local.sites.inner.path}/index.html" = { from = "inner.html", type = "text/html; charset=utf-8" }
-  } : {}
-  bucket = aws_s3_bucket.site[0].id
-  key    = each.key
-  content = templatefile("${path.module}/../edge/pages/${each.value.from}", {
-    outer_host = local.sites.outer.host
-    inner_host = local.sites.inner.host
-    inner      = "https://${local.sites.inner.host}"
-    auth       = "https://${local.auth_host}" # the frame passes through it on its way in
-  })
-  content_type = each.value.type
-}
-
-resource "aws_s3_object" "probe" {
-  count        = local.site ? 1 : 0
-  bucket       = aws_s3_bucket.site[0].id
-  key          = "${local.sites.inner.path}/probe.txt"
-  content      = "ok\n"
-  content_type = "text/plain; charset=utf-8"
 }
 
 resource "aws_cloudfront_origin_access_control" "site" {
@@ -371,6 +348,16 @@ resource "aws_route53_record" "auth" {
 output "site_name_servers" {
   description = "What the zone above site_domain hands the domain over to: an NS record there, of these."
   value       = local.site ? aws_route53_zone.site[0].name_servers : []
+}
+
+# What the app's page is built with and put out by (scripts/build_page.sh, deploy/site.sh).
+output "site" {
+  # (Empty where there is no site: an output that is null is not given out at all.)
+  value = { for key, made in aws_s3_bucket.site : "made" => {
+    login  = "https://${local.auth_host}"
+    pages  = "https://${local.sites.inner.host}"
+    bucket = "s3://${made.bucket}/${local.sites.outer.path}"
+  } }
 }
 
 output "site_urls" {

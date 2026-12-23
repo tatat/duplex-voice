@@ -129,7 +129,7 @@ flowchart LR
   - 同じイメージで Runtime を 2 つ動かしている。1 つの Runtime が受け付ける認証は、JWT と SigV4 のどちらか一方のため。コンテナは Runtime ごとに別なので、ページとスクリプトで同じ部屋名を使っても同じ会話にはならない。
   - **JWT 認証**（`deploy/terraform/cognito.tf`）：利用者向け。ページが Cognito でログインし、トークンを付けて直接接続する。
   - **IAM 認証**（`deploy/terraform/main.tf`）：スクリプトでの確認用。AWS の認証情報で署名する。
-- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の設定）を `build/page/` に生成する。静的ファイルとして配信する（[direct.ts](web/src/direct.ts)）。
+- **ページ**：`scripts/build_page.sh` が、ページ一式と `runtime.json`（Runtime と Cognito の設定）を `build/page/` に生成する。静的ファイルとして配信する（[direct.ts](web/src/direct.ts)）。Terraform の変数 `site_domain` を指定した構成では、CloudFront のサイト用にビルドし、`deploy/site.sh` でサイトに置く（[docs/site.md](docs/site.md)）。このビルドは localhost からは配信できない（ログインの戻り先がサイトだけのため）。
 - **Cognito**：ユーザーは管理者が作成する。セルフサインアップは無効（[docs/cognito.md](docs/cognito.md)）。
 - **Lambda**：VOICEVOX のエンジンだけを動かす（`deploy/Dockerfile.voicevox-lambda`）。公式イメージに Lambda Web Adapter を追加したもので、関数 URL を署名付きで呼び出す。arm64、メモリ 10GB、4 スレッド。応答はストリーミングで返す。
 
@@ -145,14 +145,14 @@ POOL=$(terraform output -raw user_pool_id)
 aws cognito-idp admin-create-user --user-pool-id "$POOL" --username NAME --message-action SUPPRESS
 read -rs PASSWORD   # 入力は画面にもシェルの履歴にも残らない
 aws cognito-idp admin-set-user-password --user-pool-id "$POOL" --username NAME --password "$PASSWORD" --permanent   # 5. ユーザーの作成
-cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d build/page 8795                         # 6. ページ
+cd ../.. && scripts/build_page.sh && python3 -m http.server -b 127.0.0.1 -d build/page 8795                         # 6. ページ（site_domain なし）
 ```
 
 - イメージのタグは毎回変える（`v2`、`v3`…）。同じタグでプッシュし直しても Terraform は変更を検出せず、Runtime は前のイメージのまま動く。`push.sh` と `terraform apply` のどちらにも、タグの既定値はない。
 - VOICEVOX のイメージは、`push-voicevox.sh` のあとに `terraform apply` をもう一度実行すると、新しいものに切り替わる（タグではなくダイジェストで参照しているため）。
 - 手順 3 の語彙が必要なのは、既定のフラグ（`app_args`）が `--transcribe-vocabulary duplex-voice-names` を渡すため。語彙がないと Transcribe を開始できず（ページに「Transcribe が切れた」と表示され、再接続を繰り返す）、会議モードで名前を呼んでも応答しない。使わない場合は `-var app_args=…` でそのフラグを外す。
 
-http://127.0.0.1:8795 を開き、手順 5 のユーザーでログインする。同じ URL（`?room=…` 付き）を開いた利用者は同じ会話に参加する。削除は `terraform destroy`。
+http://127.0.0.1:8795 を開き、手順 5 のユーザーでログインする（`site_domain` を指定した構成では、手順 6 の代わりに `deploy/site.sh` を実行し、`https://app.ドメイン/` を開く）。同じ URL（`?room=…` 付き）を開いた利用者は同じ会話に参加する。削除は `terraform destroy`。
 
 スクリプトで確認する場合（ログインなし、IAM 認証の Runtime）は、ローカルで VOICEVOX（`http://127.0.0.1:50021`）を起動しておく。スクリプトが送る音声の合成に使う。
 
@@ -192,5 +192,5 @@ uv run pytest                                 # テスト
 
 - 回答を待つ間に話し続けると、Sonic が同じ質問をもう一度 Opus に問い合わせることがある（両方に回答が返る）。
 - Sonic は入力された音声で応答を止める。この感度を下げる設定はないため、受信済みの音声は最後まで再生する。再生を止めるのは、再生中に 0.7 秒以上続く発声があったときと、Sonic が再生中に聞き取った発言が 6 文字以上だったとき。
-- アプリのページはローカルから配信している。CloudFront と S3 には、Cognito で認証する 2 つのサイトと会話で書いたページの配信までがあり、アプリのページの移設と Entra ID との連携は未対応（[docs/site.md](docs/site.md)、[docs/cognito.md](docs/cognito.md)）。
+- Entra ID との連携は未対応（[docs/site.md](docs/site.md)、[docs/cognito.md](docs/cognito.md)）。
 - 部屋は Runtime のセッションごとに分かれるため、新しい部屋ではコンテナの起動を待つ。起動はページを開いた時点で始まるので、会話を始めるまでに 3〜4 秒あれば待ち時間は出ない（[docs/rooms.md](docs/rooms.md)）。

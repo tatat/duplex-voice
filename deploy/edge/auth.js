@@ -9,6 +9,7 @@ const { Authenticator } = require("cognito-at-edge");
 const config = require("./config.json");
 
 const CALLBACK = "/oauth2/idpresponse";
+const SIGN_OUT = "/signout";
 // Where whoever is sent to sign in was going: the library, with its forgery check on, comes back with the address
 // of the callback itself in that place.
 const RETURN = "__Host-duplex.return";
@@ -25,6 +26,11 @@ const authenticator = new Authenticator({
   sameSite: "Lax",
   cookieExpirationDays: 1, // as long as the client's refresh token lasts
   csrfProtection: { nonceSigningSecret: config.nonceSigningSecret },
+  // Out: the cookies are taken back here, and then what the user pool's own page keeps of the browser.
+  logoutConfiguration: {
+    logoutUri: SIGN_OUT,
+    logoutRedirectUri: `https://${config.userPoolDomain}/logout?${new URLSearchParams({ client_id: config.userPoolAppId, logout_uri: `https://${config.host}/` })}`,
+  },
   logLevel: "warn",
 });
 
@@ -53,8 +59,16 @@ function kept(request) {
 
 exports.handler = async (event) => {
   const { request } = event.Records[0].cf;
-  const response = await authenticator.handle(event);
-  if (response === request || response.status !== "302") return response;
+  // A page given out here may itself be sent back from the user pool with a code of its own (in the address it was
+  // asked with): the library would take any code for one of its own, so it is shown the request without it.
+  const shown = request.uri === CALLBACK ? request : { ...request, querystring: "" };
+  const response = await authenticator.handle({ Records: [{ cf: { ...event.Records[0].cf, request: shown } }] });
+  if (response === shown) {
+    // Signed in already, and at the callback all the same (a second tab's sign-in, ended after the first's): on to
+    // where it was going, and not to a file of that name.
+    return request.uri === CALLBACK ? { status: "302", headers: { location: [{ key: "Location", value: kept(request) }], "set-cookie": [cookie("", 0)] } } : request;
+  }
+  if (response.status !== "302") return response;
   const headers = (response.headers ||= {});
   const to = headers.location?.[0]?.value || "";
   const cookies = headers["set-cookie"] || [];
@@ -62,10 +76,13 @@ exports.handler = async (event) => {
     // Back from signing in, with the tokens set.
     headers.location = [{ key: "Location", value: kept(request) }];
     (headers["set-cookie"] ||= []).push(cookie("", 0));
-  } else if (to.startsWith(`https://${config.userPoolDomain}/`)) {
+  } else if (to.startsWith(`https://${config.userPoolDomain}/authorize?`)) {
     // On the way to sign in.
     const path = request.querystring ? `${request.uri}?${request.querystring}` : request.uri;
     (headers["set-cookie"] ||= []).push(cookie(encodeURIComponent(path), 600));
+  } else if (request.querystring && to === `https://${request.headers.host[0].value}${request.uri}`) {
+    // The tokens made new, and sent back to the same address: with what it was asked with.
+    headers.location = [{ key: "Location", value: `${to}?${request.querystring}` }];
   }
   return response;
 };
