@@ -27,10 +27,14 @@ const authenticator = new Authenticator({
   cookieExpirationDays: 1, // as long as the client's refresh token lasts
   csrfProtection: { nonceSigningSecret: config.nonceSigningSecret },
   // Out: the cookies are taken back here, and then what the user pool's own page keeps of the browser.
-  logoutConfiguration: {
-    logoutUri: SIGN_OUT,
-    logoutRedirectUri: `https://${config.userPoolDomain}/logout?${new URLSearchParams({ client_id: config.userPoolAppId, logout_uri: `https://${config.host}/` })}`,
-  },
+  // (Only where the site is the one a person signs out of: a page of the other, which is written in a
+  // conversation, is not to be the one that does it.)
+  ...(config.signOut && {
+    logoutConfiguration: {
+      logoutUri: SIGN_OUT,
+      logoutRedirectUri: `https://${config.userPoolDomain}/logout?${new URLSearchParams({ client_id: config.userPoolAppId, logout_uri: `https://${config.host}/` })}`,
+    },
+  }),
   logLevel: "warn",
 });
 

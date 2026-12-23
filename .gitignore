@@ -5,3 +5,4 @@ recordings/
 .DS_Store
 build/
 duplex_voice/web/
+/pages/

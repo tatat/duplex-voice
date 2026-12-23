@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from conftest import room, shelf
 
 from duplex_voice import character, expert, pages, server
 from duplex_voice.nova import session as session_module
@@ -81,7 +82,7 @@ async def begun(*flags: str) -> tuple[Session, Socket]:
     """A conversation on its first stream, with one page in the room."""
     room, socket = Room("r"), Socket()
     room.members.append(Participant(cast(Any, socket), "A"))
-    session = Session(room, {}, server.arguments(["--sonic", *flags]), None)
+    session = Session(room, {}, server.arguments(["--sonic", *flags]), None, shelf())
     session.sonic.current = await session.sonic.connect([], "")
     session.sonic.pumps[id(session.sonic.current)] = asyncio.ensure_future(session.sonic.pump(session.sonic.current))
     return session, socket
@@ -443,7 +444,7 @@ def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_q
         for one in (a, b):
             room.number(one)
             room.members.append(one)
-        session = Session(room, {}, server.arguments(["--sonic"]), None)
+        session = Session(room, {}, server.arguments(["--sonic"]), None, shelf())
 
         async def written() -> None:
             async with asyncio.timeout(2):
@@ -493,7 +494,7 @@ def test_a_frame_that_is_no_samples_is_neither_heard_nor_passed_on(opened):
 
 def test_one_who_comes_into_a_full_room_is_told_so_and_is_heard_once_somebody_goes(opened):
     async def run():
-        session = Session(Room("r"), {}, server.arguments(["--sonic"]), None)
+        session = Session(Room("r"), {}, server.arguments(["--sonic"]), None, shelf())
         sockets = [Socket() for _ in range(257)]
         pages = [Participant(cast(Any, socket), f"P{n}") for n, socket in enumerate(sockets)]
         for page in pages:
@@ -614,7 +615,7 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
                 while not answers or answers[-1].done():  # until Haiku has been asked
                     await asyncio.sleep(0)
                 asked = answers[-1]
-                asked.set_result(character.event(pages.ROOM.definition, event))
+                asked.set_result(character.event(room().definition, event))
                 while director.busy and answers[-1] is asked:
                     await asyncio.sleep(0)
 
@@ -749,7 +750,7 @@ def test_the_voice_is_told_all_that_has_happened_to_the_creature_since_it_was_la
     async def send(state):
         pass
 
-    talk, now = Talk(send), time.monotonic()
+    talk, now = Talk(send, shelf()), time.monotonic()
     acts = ["read", "tea", "look", "write", "browse", "doze"] * 2
     talk.body.history[1:] = [character.Did(now - 600 + 50 * n, "do", {"what": act}, "begin" if n == 0 else "whim") for n, act in enumerate(acts)]
     lines = talk.seen()["situation"].split("\n")
@@ -774,7 +775,7 @@ def test_what_is_done_is_written_down_in_the_pages_own_words_and_sent_to_the_pag
             sent.append(message)
 
         noted: list[tuple[str, str]] = []
-        body = character.Body(send, [], lambda line, why: noted.append((line, why)))
+        body = character.Body(send, [], lambda line, why: noted.append((line, why)), page=room())
 
         def doing() -> tuple[str, str]:
             did = cast(character.Did, body.last())
@@ -822,7 +823,7 @@ def test_what_is_done_is_written_down_in_the_pages_own_words_and_sent_to_the_pag
         ]
         # A page that comes in is sent all of it, with the page there is.
         state = body.state()
-        assert state["type"] == "stage.events" and state["page"] == {"url": "pages/room/index.html", "name": "小さな部屋"}
+        assert state["type"] == "stage.events" and state["page"] == {"url": room().url, "name": "小さな部屋"}
         assert [event["name"] for event in state["events"]][:4] == ["do", "asking", "do", "asking"] and state["events"][0]["why"] == "begin"
         assert len(state["events"]) == len([event for event in body.history if isinstance(event, character.Did | character.Asked)])
 
@@ -843,7 +844,7 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
         monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
         monkeypatch.setattr(character.random, "choice", lambda among: among[0])
         monkeypatch.setattr(character.random, "random", lambda: 0.0)  # (a whim lasts the least it may)
-        body = character.Body(send, [])
+        body = character.Body(send, [], page=room())
         least = body.definition.idle[0].stay[0]
 
         def doing() -> tuple[str, str]:
@@ -1056,7 +1057,7 @@ def test_a_question_given_up_while_the_pages_are_being_told_is_no_longer_asked()
                 held.set()
                 await asyncio.Event().wait()  # the page is not taking it
 
-        talk = Talk(send)
+        talk = Talk(send, shelf())
 
         async def ask():
             async with talk.asking():
@@ -1151,7 +1152,7 @@ def test_a_model_whose_stream_ends_is_given_another_once_and_then_cannot_go_on(o
     async def run():
         room, socket = Room("r"), Socket()
         room.members.append(Participant(cast(Any, socket), "A"))
-        session = Session(room, {}, server.arguments(["--sonic"]), None)
+        session = Session(room, {}, server.arguments(["--sonic"]), None, shelf())
         await session.sonic.open()
         failing = asyncio.ensure_future(session.sonic.failed())
         session.sonic.over_for(session.sonic.current, RuntimeError("broken"))

@@ -109,8 +109,7 @@ def tools(talk: Any = None) -> list[Any]:
             usable += [files.read_file, files.attach_file]
             if talk.sandbox:
                 usable.append(sandbox.run_script)
-        if talk.writer:
-            usable.append(ask_builder)
+        usable.append(ask_builder)
     return usable
 
 

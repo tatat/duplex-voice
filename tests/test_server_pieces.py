@@ -7,19 +7,20 @@ from typing import Any, cast
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
+from conftest import RUNTIME, room, shelf
 
-from duplex_voice import character, live, pages, probe, remote, server
+from duplex_voice import character, live, probe, remote, server
 
 
 def test_only_moves_the_page_knows_are_passed_on():
-    room = pages.ROOM.definition
-    assert character.event(room, {"do": "tea", "go": "kitchen"}) == {"type": "character", "do": {"what": "tea"}}
-    assert character.event(room, {"do": "tea", "expression": "neutral"}) == {"type": "character", "do": {"what": "tea"}}  # not a face there is
-    assert character.event(room, '{"expression": "happy"}') == {"type": "character", "expression": {"as": "happy"}}
-    assert character.event(room, {"expression": "neutral"}) is None
+    definition = room().definition
+    assert character.event(definition, {"do": "tea", "go": "kitchen"}) == {"type": "character", "do": {"what": "tea"}}
+    assert character.event(definition, {"do": "tea", "expression": "neutral"}) == {"type": "character", "do": {"what": "tea"}}  # not a face there is
+    assert character.event(definition, '{"expression": "happy"}') == {"type": "character", "expression": {"as": "happy"}}
+    assert character.event(definition, {"expression": "neutral"}) is None
     given: Any
     for given in ({"do": []}, {"do": {"a": 1}}, {"do": 3, "expression": None}, {"do": "nothing"}, {"go": "kitchen"}, [], "not json", '["a"]'):
-        assert character.event(room, given) is None
+        assert character.event(definition, given) is None
 
 
 def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
@@ -39,7 +40,8 @@ def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
             told.append(event)
 
         monkeypatch.setattr(character, "direct", direct)
-        director = character.Director(send, lambda: pages.ROOM.definition)
+        definition = room().definition
+        director = character.Director(send, lambda: definition)
         director.said([{"role": "assistant", "text": "first"}], 1)
         director.said([{"role": "assistant", "text": "second"}], 1)  # said meanwhile: looked at next
         gate.set()
@@ -68,7 +70,7 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
         def __init__(self, brief: Brief) -> None:
             async def send(state) -> None: ...
 
-            self.talk, self.given = Talk(send), brief
+            self.talk, self.given = Talk(send, shelf()), brief
             self.said: list[tuple] = []
             self.works: list[asyncio.Future] = []
 
@@ -294,7 +296,7 @@ def test_the_probe_is_open_only_where_it_was_asked_for():
         can_read_body = True
 
         def __init__(self, probe: bool) -> None:
-            self.app = {"args": server.arguments(["--sonic", "--runtime", *(["--probe"] if probe else [])])}
+            self.app = {"args": server.arguments([*RUNTIME, *(["--probe"] if probe else [])])}
 
         async def json(self) -> Any:
             return {"op": "probe", "speaker": "x"}
@@ -364,7 +366,8 @@ def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
             told.append(event)
 
         monkeypatch.setattr(character, "direct", direct)
-        director = character.Director(send, lambda: pages.ROOM.definition)
+        definition = room().definition
+        director = character.Director(send, lambda: definition)
         director.said([{"role": "assistant", "text": "first"}], 1)
         director.said([{"role": "assistant", "text": "second"}], 1)  # waiting behind the first
         await asyncio.sleep(0)
@@ -408,9 +411,9 @@ def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "WEB", tmp_path)
 
     async def middlewares(*argv: str) -> int:
-        return len(server.application(server.arguments(list(argv))).middlewares)
+        return len(server.application(server.arguments(["--pages", str(tmp_path / "pages"), *argv])).middlewares)
 
-    assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares("--sonic", "--runtime")) + 1
+    assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares(*RUNTIME)) + 1
 
 
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
@@ -425,7 +428,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
     class Session:
         """Stands in for the conversation: goes on until it is cancelled."""
 
-        def __init__(self, room, asked, args, tts, make, store, shelf) -> None:
+        def __init__(self, room, asked, args, tts, shelf, make, store) -> None:
             self.room = room
 
         async def run(self) -> None:
@@ -436,6 +439,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
         monkeypatch.setattr(handler, "ROOMS", {})
         app = web.Application()
         app["args"] = SimpleNamespace(runtime=False)
+        app["shelf"] = None
         app.add_routes(handler.routes())
         async with TestClient(TestServer(app)) as client:
 

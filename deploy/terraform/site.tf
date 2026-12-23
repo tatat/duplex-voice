@@ -5,7 +5,7 @@
 # is let through the other without being asked again: Cognito knows it. The three hosts are of one site, as a
 # browser reckons it, so the cookies go with a request made from a frame.
 #
-# Made only where site_domain is set. The domain is a zone of its own here, which the zone above it hands over to
+# The domain is a zone of its own here, which the zone above it hands over to
 # (an NS record there, of the name servers this gives out: site_name_servers).
 #
 #   (cd ../edge && npm ci && npm run build)              # 1. the function, as one file (build/edge/auth.js)
@@ -13,15 +13,12 @@
 #   terraform apply                                      # 3. the rest (the certificate waits for the NS record)
 
 variable "site_domain" {
-  description = "The domain the sites are under (app., pages. and auth. of it), as a zone of its own in this account. Empty: no sites."
+  description = "The domain the sites are under (app., pages. and auth. of it), as a zone of its own in this account."
   type        = string
-  default     = ""
-}
-
-variable "site_pages" {
-  description = "With site_domain: the Runtime keeps the pages written in conversations in the site's bucket, given out at pages. of the domain. For an image that takes --pages s3://."
-  type        = bool
-  default     = false
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", var.site_domain))
+    error_message = "A domain's name, such as duplex.example.com."
+  }
 }
 
 # CloudFront takes its certificates and its functions from us-east-1, wherever the rest is.
@@ -35,38 +32,36 @@ provider "aws" {
 }
 
 locals {
-  site = var.site_domain != ""
   # The two sites: where each is, and what of the bucket it gives out.
-  sites = local.site ? {
+  sites = {
     outer = { host = "app.${var.site_domain}", path = "outer" }
     inner = { host = "pages.${var.site_domain}", path = "${local.site_pages}shown" } # what duplex_voice/pages.py shows (S3Shelf)
-  } : {}
+  }
   auth_host  = "auth.${var.site_domain}"
-  site_pages = "pages/" # where the pages written in conversations are kept in the bucket: drafts/ and shown/ under it
+  site_pages = "pages/" # where the conversations' pages are kept in the bucket: drafts/ and shown/ under it
 
-  # What the Runtime's container may do there, and what it is started with (main.tf), where it is to write pages.
-  pages_statements = flatten([for arn in(var.site_pages ? aws_s3_bucket.site[*].arn : []) : [
+  # What the Runtime's container may do there, and what it is started with (main.tf): it keeps the conversations'
+  # pages there.
+  pages_statements = [
     {
       Sid      = "Pages"
       Effect   = "Allow"
       Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-      Resource = "${arn}/${local.site_pages}*"
+      Resource = "${aws_s3_bucket.site.arn}/${local.site_pages}*"
     },
     # (Without it, a file that is not there is answered as one that may not be seen.)
-    { Sid = "PagesList", Effect = "Allow", Action = "s3:ListBucket", Resource = arn },
-  ]])
-  pages_args = local.site && var.site_pages ? " --pages s3://${aws_s3_bucket.site[0].bucket}/${trimsuffix(local.site_pages, "/")} --pages-origin https://${local.sites.inner.host}" : ""
+    { Sid = "PagesList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.site.arn },
+  ]
+  pages_args = " --pages s3://${aws_s3_bucket.site.bucket}/${trimsuffix(local.site_pages, "/")} --pages-origin https://${local.sites.inner.host}"
 }
 
 # ---- the domain
 
 resource "aws_route53_zone" "site" {
-  count = local.site ? 1 : 0
-  name  = var.site_domain
+  name = var.site_domain
 }
 
 resource "aws_acm_certificate" "site" {
-  count                     = local.site ? 1 : 0
   provider                  = aws.global
   domain_name               = var.site_domain
   subject_alternative_names = ["*.${var.site_domain}"]
@@ -78,27 +73,24 @@ resource "aws_acm_certificate" "site" {
 
 # (The domain and its wildcard are shown to be ours by one and the same record.)
 resource "aws_route53_record" "certificate" {
-  count   = local.site ? 1 : 0
-  zone_id = aws_route53_zone.site[0].zone_id
-  name    = tolist(aws_acm_certificate.site[0].domain_validation_options)[0].resource_record_name
-  type    = tolist(aws_acm_certificate.site[0].domain_validation_options)[0].resource_record_type
-  records = [tolist(aws_acm_certificate.site[0].domain_validation_options)[0].resource_record_value]
+  zone_id = aws_route53_zone.site.zone_id
+  name    = tolist(aws_acm_certificate.site.domain_validation_options)[0].resource_record_name
+  type    = tolist(aws_acm_certificate.site.domain_validation_options)[0].resource_record_type
+  records = [tolist(aws_acm_certificate.site.domain_validation_options)[0].resource_record_value]
   ttl     = 300
 }
 
 resource "aws_acm_certificate_validation" "site" {
-  count                   = local.site ? 1 : 0
   provider                = aws.global
-  certificate_arn         = aws_acm_certificate.site[0].arn
-  validation_record_fqdns = aws_route53_record.certificate[*].fqdn
+  certificate_arn         = aws_acm_certificate.site.arn
+  validation_record_fqdns = [aws_route53_record.certificate.fqdn]
 }
 
 # ---- signing in
 
 resource "aws_cognito_user_pool_domain" "site" {
-  count                 = local.site ? 1 : 0
   domain                = local.auth_host
-  certificate_arn       = aws_acm_certificate_validation.site[0].certificate_arn
+  certificate_arn       = aws_acm_certificate_validation.site.certificate_arn
   user_pool_id          = aws_cognito_user_pool.people.id
   managed_login_version = 1
   # Cognito takes a domain only where the one above it resolves.
@@ -118,7 +110,7 @@ resource "aws_cognito_user_pool_client" "site" {
   allowed_oauth_scopes                 = ["openid"]
   supported_identity_providers         = ["COGNITO"]
   callback_urls                        = ["https://${each.value.host}/oauth2/idpresponse"]
-  logout_urls                          = ["https://${each.value.host}/"] # where signing out (deploy/edge: /signout) ends
+  logout_urls                          = each.key == "outer" ? ["https://${each.value.host}/"] : [] # where signing out (deploy/edge: /signout) ends
   explicit_auth_flows                  = ["ALLOW_REFRESH_TOKEN_AUTH"]
 
   access_token_validity  = 60
@@ -156,14 +148,14 @@ data "archive_file" "edge" {
       userPoolAppId      = aws_cognito_user_pool_client.site[each.key].id
       userPoolDomain     = local.auth_host
       host               = each.value.host
+      signOut            = each.key == "outer"
       nonceSigningSecret = random_password.nonce[each.key].result
     })
   }
 }
 
 resource "aws_iam_role" "edge" {
-  count = local.site ? 1 : 0
-  name  = "duplex-voice-edge"
+  name = "duplex-voice-edge"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -175,8 +167,7 @@ resource "aws_iam_role" "edge" {
 }
 
 resource "aws_iam_role_policy_attachment" "edge_logs" {
-  count      = local.site ? 1 : 0
-  role       = aws_iam_role.edge[0].name
+  role       = aws_iam_role.edge.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
@@ -184,7 +175,7 @@ resource "aws_lambda_function" "edge" {
   for_each         = local.sites
   provider         = aws.global
   function_name    = "duplex-voice-edge-${each.key}"
-  role             = aws_iam_role.edge[0].arn
+  role             = aws_iam_role.edge.arn
   runtime          = "nodejs22.x"
   handler          = "auth.handler"
   filename         = data.archive_file.edge[each.key].output_path
@@ -197,14 +188,12 @@ resource "aws_lambda_function" "edge" {
 # ---- what is given out
 
 resource "aws_s3_bucket" "site" {
-  count         = local.site ? 1 : 0
   bucket        = "duplex-voice-site-${local.account}"
   force_destroy = true
 }
 
 resource "aws_s3_bucket_public_access_block" "site" {
-  count                   = local.site ? 1 : 0
-  bucket                  = aws_s3_bucket.site[0].id
+  bucket                  = aws_s3_bucket.site.id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -213,22 +202,20 @@ resource "aws_s3_bucket_public_access_block" "site" {
 
 # Read by the two distributions and by nothing else.
 resource "aws_s3_bucket_policy" "site" {
-  count  = local.site ? 1 : 0
-  bucket = aws_s3_bucket.site[0].id
+  bucket = aws_s3_bucket.site.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [for key, made in aws_cloudfront_distribution.site : {
       Effect    = "Allow"
       Principal = { Service = "cloudfront.amazonaws.com" }
       Action    = "s3:GetObject"
-      Resource  = "${aws_s3_bucket.site[0].arn}/${local.sites[key].path}/*"
+      Resource  = "${aws_s3_bucket.site.arn}/${local.sites[key].path}/*"
       Condition = { StringEquals = { "AWS:SourceArn" = made.arn } }
     }]
   })
 }
 
 resource "aws_cloudfront_origin_access_control" "site" {
-  count                             = local.site ? 1 : 0
   name                              = "duplex-voice-site"
   origin_access_control_origin_type = "s3"
   signing_behavior                  = "always"
@@ -237,8 +224,7 @@ resource "aws_cloudfront_origin_access_control" "site" {
 
 # As duplex_voice/pages.py answers a page it gives out itself (POLICY, which a test holds this to).
 resource "aws_cloudfront_response_headers_policy" "pages" {
-  count = local.site ? 1 : 0
-  name  = "duplex-voice-pages"
+  name = "duplex-voice-pages"
   security_headers_config {
     content_security_policy {
       content_security_policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'none'; webrtc 'block'; base-uri 'none'; form-action 'none'"
@@ -257,9 +243,13 @@ resource "aws_cloudfront_response_headers_policy" "pages" {
 # The app's page is come back to with a code in its address (web/src/direct.ts): what it asks for then does not
 # say where from.
 resource "aws_cloudfront_response_headers_policy" "app" {
-  count = local.site ? 1 : 0
-  name  = "duplex-voice-app"
+  name = "duplex-voice-app"
   security_headers_config {
+    # And it is not shown in a frame, anyone's.
+    content_security_policy {
+      content_security_policy = "frame-ancestors 'none'"
+      override                = true
+    }
     content_type_options {
       override = true
     }
@@ -271,8 +261,7 @@ resource "aws_cloudfront_response_headers_policy" "app" {
 }
 
 data "aws_cloudfront_cache_policy" "none" {
-  count = local.site ? 1 : 0
-  name  = "Managed-CachingDisabled"
+  name = "Managed-CachingDisabled"
 }
 
 resource "aws_cloudfront_distribution" "site" {
@@ -287,9 +276,9 @@ resource "aws_cloudfront_distribution" "site" {
 
   origin {
     origin_id                = "bucket"
-    domain_name              = aws_s3_bucket.site[0].bucket_regional_domain_name
+    domain_name              = aws_s3_bucket.site.bucket_regional_domain_name
     origin_path              = "/${each.value.path}"
-    origin_access_control_id = aws_cloudfront_origin_access_control.site[0].id
+    origin_access_control_id = aws_cloudfront_origin_access_control.site.id
   }
 
   default_cache_behavior {
@@ -297,11 +286,11 @@ resource "aws_cloudfront_distribution" "site" {
     viewer_protocol_policy = "redirect-to-https"
     allowed_methods        = ["GET", "HEAD"]
     cached_methods         = ["GET", "HEAD"]
-    cache_policy_id        = data.aws_cloudfront_cache_policy.none[0].id # what is given out depends on who asks
+    cache_policy_id        = data.aws_cloudfront_cache_policy.none.id # what is given out depends on who asks
     compress               = true
     # The inner site's pages are written in conversations: answered with what this app's own server gives them.
     # The app's page: see the policy.
-    response_headers_policy_id = each.key == "inner" ? aws_cloudfront_response_headers_policy.pages[0].id : aws_cloudfront_response_headers_policy.app[0].id
+    response_headers_policy_id = each.key == "inner" ? aws_cloudfront_response_headers_policy.pages.id : aws_cloudfront_response_headers_policy.app.id
 
     lambda_function_association {
       event_type = "viewer-request"
@@ -316,7 +305,7 @@ resource "aws_cloudfront_distribution" "site" {
   }
 
   viewer_certificate {
-    acm_certificate_arn      = aws_acm_certificate_validation.site[0].certificate_arn
+    acm_certificate_arn      = aws_acm_certificate_validation.site.certificate_arn
     ssl_support_method       = "sni-only"
     minimum_protocol_version = "TLSv1.2_2021"
   }
@@ -326,7 +315,7 @@ resource "aws_cloudfront_distribution" "site" {
 
 resource "aws_route53_record" "site" {
   for_each = { for pair in setproduct(keys(local.sites), ["A", "AAAA"]) : "${pair[0]} ${pair[1]}" => pair }
-  zone_id  = aws_route53_zone.site[0].zone_id
+  zone_id  = aws_route53_zone.site.zone_id
   name     = local.sites[each.value[0]].host
   type     = each.value[1]
   alias {
@@ -339,8 +328,7 @@ resource "aws_route53_record" "site" {
 # The domain itself, which Cognito wants to resolve before it takes auth. of it: nothing is given out there (the
 # distribution does not answer to the name).
 resource "aws_route53_record" "apex" {
-  count   = local.site ? 1 : 0
-  zone_id = aws_route53_zone.site[0].zone_id
+  zone_id = aws_route53_zone.site.zone_id
   name    = var.site_domain
   type    = "A"
   alias {
@@ -351,30 +339,28 @@ resource "aws_route53_record" "apex" {
 }
 
 resource "aws_route53_record" "auth" {
-  count   = local.site ? 1 : 0
-  zone_id = aws_route53_zone.site[0].zone_id
+  zone_id = aws_route53_zone.site.zone_id
   name    = local.auth_host
   type    = "A"
   alias {
-    name                   = aws_cognito_user_pool_domain.site[0].cloudfront_distribution
-    zone_id                = aws_cognito_user_pool_domain.site[0].cloudfront_distribution_zone_id
+    name                   = aws_cognito_user_pool_domain.site.cloudfront_distribution
+    zone_id                = aws_cognito_user_pool_domain.site.cloudfront_distribution_zone_id
     evaluate_target_health = false
   }
 }
 
 output "site_name_servers" {
   description = "What the zone above site_domain hands the domain over to: an NS record there, of these."
-  value       = local.site ? aws_route53_zone.site[0].name_servers : []
+  value       = aws_route53_zone.site.name_servers
 }
 
 # What the app's page is built with and put out by (scripts/build_page.sh, deploy/site.sh).
 output "site" {
-  # (Empty where there is no site: an output that is null is not given out at all.)
-  value = { for key, made in aws_s3_bucket.site : "made" => {
+  value = {
     login  = "https://${local.auth_host}"
     pages  = "https://${local.sites.inner.host}"
-    bucket = "s3://${made.bucket}/${local.sites.outer.path}"
-  } }
+    bucket = "s3://${aws_s3_bucket.site.bucket}/${local.sites.outer.path}"
+  }
 }
 
 output "site_urls" {

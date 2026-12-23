@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from botocore.exceptions import ClientError
+from conftest import RUNTIME, shelf
 from test_expert import Opus, Reply, results
 
 from duplex_voice import expert, files, sandbox
@@ -23,7 +24,7 @@ def talk_with(tmp_path, box: Any = None) -> tuple[Talk, list[dict]]:
     async def send(event: dict) -> None:
         sent.append(event)
 
-    return Talk(send, store=files.Local(tmp_path), room="room1", sandbox=box), sent
+    return Talk(send, shelf(), store=files.Local(tmp_path), room="room1", sandbox=box), sent
 
 
 def test_a_file_a_page_offers_is_sent_through_the_door_it_is_given_and_is_then_in_the_conversation(tmp_path):
@@ -164,7 +165,7 @@ def test_the_expert_writes_in_the_chat_and_reads_and_attaches_files(tmp_path, mo
         Reply(["チャットにまとめた。"]),
     )
     assert said == ["チャットにまとめた。"]
-    assert fake.asked[0]["tools"] == ["write_chat", "read_file", "attach_file"]  # no scripts unless there is somewhere to run them
+    assert fake.asked[0]["tools"] == ["write_chat", "read_file", "attach_file", "ask_builder"]  # no scripts unless there is somewhere to run them
     assert "チャット:" in fake.asked[0]["system"] and "ファイル:" in fake.asked[0]["system"] and "run_script" not in fake.asked[0]["system"]
     read, missing = results(fake.asked[1])
     assert read["content"] == [{"text": "要点は三つ"}] and "そのファイルはない" in missing["content"][0]["text"]
@@ -253,7 +254,7 @@ def test_a_script_is_given_the_files_named_and_what_it_leaves_is_attached_when_t
         ),
         Reply(["合計は3。"]),
     )
-    assert said == ["合計は3。"] and fake.asked[0]["tools"][-1] == "run_script" and "run_script" in fake.asked[0]["system"]
+    assert said == ["合計は3。"] and fake.asked[0]["tools"][-2] == "run_script" and "run_script" in fake.asked[0]["system"]
     # The session was gone when the second script was to run: begun again, once, and given its files again.
     assert aws.sessions == 2 and aws.kept == {"in/data.csv": b"a\n1\n2"}
     assert [session for name, session in aws.calls if name == "writeFiles"] == ["s1", "s1", "s2"]
@@ -365,13 +366,13 @@ def test_the_watcher_reads_what_the_voice_said_around_something_written_as_one_a
             return type("Response", (), {"content": [report] if report else []})()
 
     monkeypatch.setattr(llm, "client", lambda: type("Client", (), {"messages": Messages()})())
-    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("", "")
+    assert asyncio.run(watcher.unasked(turns)) == ("", "")
     # What it reports is taken as before: a question let go by is; a promise is not, of an answer the expert was asked for.
     reports += [{"kind": "B", "question": "好きな食べ物を教えて"}, {"kind": "A", "question": "売上を、もう一度調べて"}]
-    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("B", "好きな食べ物を教えて")
-    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("", "")
+    assert asyncio.run(watcher.unasked(turns)) == ("B", "好きな食べ物を教えて")
+    assert asyncio.run(watcher.unasked(turns)) == ("", "")
     reports += [{"kind": "A", "question": "天気を、もう一度調べて"}]
-    assert asyncio.run(watcher.unasked([{"role": "user", "text": "明日の天気は"}, {"role": "assistant", "text": "いま調べてるところなのだ"}], pages=False)) == (
+    assert asyncio.run(watcher.unasked([{"role": "user", "text": "明日の天気は"}, {"role": "assistant", "text": "いま調べてるところなのだ"}])) == (
         "A",
         "天気を、もう一度調べて",
     )
@@ -442,7 +443,7 @@ def test_in_a_bucket_a_page_sends_and_reads_at_addresses_signed_for_it():
         store = files.S3.at("s3://a-bucket/some/where/")
         store._client = aws
         assert (store.bucket, store.prefix) == ("a-bucket", "some/where/")
-        talk = Talk(send, store=store, room="room1")
+        talk = Talk(send, shelf(), store=store, room="room1")
         assert talk.files
         # A page's file: an address to post it to, for that file alone.
         door = await talk.files.offer("表.csv", "text/csv", 3, "たろう")
@@ -507,9 +508,9 @@ def test_in_a_bucket_a_page_sends_and_reads_at_addresses_signed_for_it():
 def test_files_go_through_a_runtime_only_in_a_bucket(capsys):
     from duplex_voice.server import arguments
 
-    assert arguments(["--sonic", "--runtime", "--files", "s3://a-bucket", "--code-interpreter"]).files == "s3://a-bucket"
+    assert arguments([*RUNTIME, "--files", "s3://a-bucket", "--code-interpreter"]).files == "s3://a-bucket"
     with pytest.raises(SystemExit):
-        arguments(["--sonic", "--runtime", "--files", "/tmp/files"])
+        arguments([*RUNTIME, "--files", "/tmp/files"])
     assert "needs s3://BUCKET" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         arguments(["--sonic", "--files", "s3://a-bucket/a/../b"])

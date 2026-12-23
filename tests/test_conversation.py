@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from conftest import shelf
 
 from duplex_voice import character, server
 from duplex_voice import conversation as conversation_module
@@ -21,7 +22,7 @@ class Room:
     def __init__(self, voice: str = "", meeting: str | None = None) -> None:
         self.got: list[tuple] = []  # what it was told, in order
         self.pages: list[dict] = []  # what the pages would be sent (the creature)
-        self.talk = Talk(self.send_json)
+        self.talk = Talk(self.send_json, shelf())
         self.voice_asked, self.meeting = voice, meeting
         self.who: Any = None  # whose microphone the engine is given
 

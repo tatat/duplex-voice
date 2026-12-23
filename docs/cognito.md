@@ -28,7 +28,7 @@ sequenceDiagram
 
 ## ページ
 
-- **接続先の決定**：ページと同じ場所に `runtime.json`（リージョン、JWT 認証の Runtime の ARN、アプリクライアント ID）があれば、Runtime に直接接続する。なければ、ページを配信したサーバーに接続する（ローカルで動かす場合）。`scripts/build_page.sh` が、ページ一式と `runtime.json` を `build/page/` に生成する。
+- **接続先の決定**：ページと同じ場所に `runtime.json`（リージョン、JWT 認証の Runtime の ARN、アプリクライアント ID）があれば、Runtime に直接接続する。なければ、ページを配信したサーバーに接続する（ローカルで動かす場合）。`scripts/build_page.sh` が、ページ一式と `runtime.json` を `build/page/` に生成する（`login` を常に含む）。
 - **ログイン**：`runtime.json` に `login` がない場合、ページが Cognito の `InitiateAuth`（`USER_PASSWORD_AUTH`）を直接呼び出す。`login` がある場合（CloudFront のサイトから配信する構成、[site.md](site.md)）は、Cognito のログイン画面を経由して認可コードで取得する。トークンはそのタブの `sessionStorage` に保存し、期限が切れたらリフレッシュトークンで再取得する。有効期間は、アクセストークンが 60 分、リフレッシュトークンが 1 日。
 - **声の一覧と部屋の状態**：`/invocations` をトークン付きで呼び出す（`op: speakers`）。部屋のセッションに送るため、部屋のコンテナを事前に起動する役割も兼ねる（[rooms.md](rooms.md)）。
 - **会話**：WebSocket の接続先は次の形式。

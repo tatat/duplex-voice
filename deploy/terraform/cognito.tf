@@ -21,13 +21,13 @@ resource "aws_cognito_user_pool_client" "page" {
   generate_secret     = false # a page cannot keep one
   explicit_auth_flows = ["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"]
 
-  # Where the page is given out by the site (site.tf): it signs in at the user pool's own page, and is sent back
-  # with a code.
-  allowed_oauth_flows_user_pool_client = local.site
-  allowed_oauth_flows                  = local.site ? ["code"] : null
-  allowed_oauth_scopes                 = local.site ? ["openid"] : null
-  supported_identity_providers         = local.site ? ["COGNITO"] : null
-  callback_urls                        = local.site ? ["https://${local.sites.outer.host}/"] : null
+  # The page is given out by the site (site.tf): it signs in at the user pool's own page, and is sent back with a
+  # code.
+  allowed_oauth_flows_user_pool_client = true
+  allowed_oauth_flows                  = ["code"]
+  allowed_oauth_scopes                 = ["openid"]
+  supported_identity_providers         = ["COGNITO"]
+  callback_urls                        = ["https://${local.sites.outer.host}/"]
 
   access_token_validity  = 60
   id_token_validity      = 60

@@ -48,12 +48,13 @@ class Talk:
     the notes, all but the last ``keep`` are put there (None: no notes are kept). ``since`` says how long after the
     last words heard a line of the log is printed. ``store``: where the files attached to the conversation are kept,
     as ``room``'s (None: none can be attached). ``sandbox``: where the expert runs scripts (None: it runs none).
-    ``shelf``: where pages written in conversations are kept (None: none is written).
+    ``shelf``: where the conversation's pages are kept, as ``room``'s: the one it begins with, and what is written from it.
     """
 
     def __init__(
         self,
         send: Callable[[dict], Awaitable[None]],
+        shelf: pages.Shelf | pages.S3Shelf,
         *,
         digest: tuple[int, int] | None = None,
         clock: Callable[[str], float] | None = None,
@@ -64,7 +65,6 @@ class Talk:
         store: files.Store | None = None,
         room: str = "",
         sandbox: object = None,
-        shelf: pages.Shelf | pages.S3Shelf | None = None,
     ) -> None:
         self.send = send
         self.many = many or (lambda: False)
@@ -75,14 +75,17 @@ class Talk:
         self.files = files.Files(store, room, self.attached) if store else None
         self.sandbox = sandbox
         # The page written for this conversation, and whoever writes it (asked by the voice or the expert: used, expert.py).
-        self.draft = shelf.draft(room) if shelf else None
+        self.draft = shelf.draft(room)
         self.say = tell or (lambda *said, **how: None)  # what is going on behind the voice, for the pages to show
-        self.writer = writer.Writer(self, lambda text: self.say(text, "page"), self.written) if shelf else None
+        self.writer = writer.Writer(self, lambda text: self.say(text, "page"), self.written)
         self.reshaped: Callable[[], object] = lambda: None  # for whoever has the voice told what its body now is
         self.reported: Callable[[str], object] = lambda text: None  # and what whoever wrote the page says of it
         self.log = Transcript(clock or (lambda who: 0.0), self.history, turns)
         self.memory = Memory(self.log, self.script, tell or (lambda *said, **how: None), *digest) if digest else None
-        self.body = character.Body(send, self.history, self.happened)  # where the creature is, the same on every page
+        # Where the creature is, the same on every page. What is shown is the shelf's from the first: the page last
+        # shown in this conversation, or the app's own, copied there. (Read and written here, where the conversation
+        # is made: a bucket is asked a few times, once for each conversation.)
+        self.body = character.Body(send, self.history, self.happened, page=self.draft.opening())
         self.noticed: Callable[[str], object] = lambda line: None
         self.director = character.Director(self.directed, lambda: self.body.definition)
         self.turn = 0  # the last turn of a user's that the voice itself heard (other ears may hear more)
@@ -108,8 +111,7 @@ class Talk:
             task.cancel()
         await asyncio.gather(*working, return_exceptions=True)
         await self.director.close()
-        if self.writer:
-            await self.writer.close()
+        await self.writer.close()
         if self.files:
             await self.files.close()
 
@@ -267,7 +269,7 @@ class Talk:
             else:
                 print(f"  (do_action with nothing to do: {content})", flush=True)
             return self.seen()
-        if name == voice.ASK_BUILDER and self.writer:
+        if name == voice.ASK_BUILDER:
             try:
                 given = json.loads(content) if isinstance(content, str) else content
             except ValueError:

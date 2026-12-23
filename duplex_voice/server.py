@@ -76,12 +76,12 @@ async def _warm(args) -> None:
 async def _start(app: web.Application) -> None:
     args = app["args"]
     app["watchdog"] = asyncio.ensure_future(_watchdog())
-    if isinstance(app.get("shelf"), pages.Shelf):
-        # The pages written in conversations, at an origin of their own: another port of this server's.
+    if isinstance(app["shelf"], pages.Shelf):
+        # The conversations' pages, at an origin of their own: another port of this server's.
         app["shelf_runner"] = web.AppRunner(app["shelf"].app())
         await app["shelf_runner"].setup()
         await web.TCPSite(app["shelf_runner"], args.host, urlsplit(args.pages_origin).port).start()
-        print(f"pages written in conversations: kept in {app['shelf'].root}, given out at {args.pages_origin}", flush=True)
+        print(f"the conversations' pages: kept in {app['shelf'].root}, given out at {args.pages_origin}", flush=True)
     if args.sonic:
         if "tts" in app:
 
@@ -213,29 +213,35 @@ async def _clips(app: web.Application, speaker: int):
 
 
 def allowed(page: str, more: dict[str, list[str]]) -> str:
-    """The page, with ``more`` added to what it says it may reach (its Content-Security-Policy: web/vite.config.ts):
-    for each directive, the origins besides its own. ValueError where the page does not say the directive."""
+    """The page, saying what it may reach besides where it came from (its Content-Security-Policy:
+    web/vite.config.ts): for each directive, the origins added. Its frame holds what is added and nothing else (not
+    what is at the page's own origin, which the page itself is). ValueError where the page does not say a directive."""
     for directive, origins in more.items():
-        said = f"{directive} 'self'"
-        if origins and page.count(said) != 1:
+        said = FRAMES if directive == "frame-src" else f"{directive} 'self'"
+        if page.count(said) != 1:
             raise ValueError(f"the page does not say {directive}")
-        page = page.replace(said, " ".join([said, *origins])) if origins else page
+        if origins:
+            page = page.replace(said, " ".join([said.removesuffix(" 'none'"), *origins]))
     return page
 
 
+FRAMES = "frame-src 'none'"  # as the page is built: no frame at all, until whoever gives it out says where the pages are
+# The page is not shown in a frame, anyone's (a meta tag cannot say so).
+UNFRAMED = {"Content-Security-Policy": "frame-ancestors 'none'"}
+
+
 async def _index(request: web.Request) -> web.StreamResponse:
-    # The page reaches nothing but where it came from, and its frame holds its own pages and nothing else. With
-    # pages written in conversations, those too, at the origin they are given out at; with files in a bucket, the
-    # bucket, which the page posts to and reads from by itself.
-    shelf, kept = request.app.get("shelf"), request.app.get("files")
+    # The page reaches nothing but where it came from, and its frame holds the conversations' pages, at the origin
+    # they are given out at, and nothing else. With files in a bucket, the bucket too, which the page posts to and
+    # reads from by itself.
+    kept = request.app.get("files")
     bucket = [kept.origin] if isinstance(kept, files.S3) else []
-    more = {"frame-src": [shelf.origin] if shelf else [], "connect-src": bucket, "img-src": bucket}
-    if not any(more.values()):
-        return web.FileResponse(WEB / "index.html")
+    more = {"frame-src": [request.app["shelf"].origin], "connect-src": bucket, "img-src": bucket}
     try:
-        return web.Response(text=allowed((WEB / "index.html").read_text(), more), content_type="text/html")
+        page = allowed((WEB / "index.html").read_text(), more)
     except ValueError as error:
-        raise web.HTTPInternalServerError(text=f"{error}: it is not given out with --pages or --files s3://") from None
+        raise web.HTTPInternalServerError(text=f"{error}: the page is not as this server gives it out (web: npm run build)") from None
+    return web.Response(text=page, content_type="text/html", headers=UNFRAMED)
 
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
@@ -492,14 +498,16 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     chat.add_argument(
         "--pages",
         metavar="WHERE",
-        help="opus may write the page shown in the conversation's frame (the creature and its place). Where those are kept: "
-        "a directory, given out by this server at --pages-origin, apart from the app's own page; or s3://BUCKET[/PREFIX], "
+        default="pages",
+        help="where the pages shown in the conversations' frames (the creature and its place) are kept: each conversation has "
+        "its own, a copy of the app's to begin with, which opus may write (with --live or --sonic). A directory (default: "
+        "%(default)s), given out by this server at --pages-origin, apart from the app's own page; or s3://BUCKET[/PREFIX], "
         "given out by whatever answers at --pages-origin (deploy/terraform/site.tf)",
     )
     chat.add_argument(
         "--pages-origin",
         metavar="URL",
-        help="with --pages: where a browser finds those pages. For a directory, this server answers there, on --host and the port named "
+        help="where a browser finds those pages. For a directory, this server answers there, on --host and the port named "
         "(default: http://HOST:PORT+1); for s3://, the origin of what gives the bucket out (https://HOST)",
     )
 
@@ -546,33 +554,28 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         if not args.sonic:
             parser.error("--runtime needs --sonic")
         args.host, args.port = "0.0.0.0", 8080
-    if args.pages:
-        if not (args.live or args.sonic):
-            parser.error("--pages needs --live or --sonic: opus writes them, and the first pipeline does not ask it")
-        if args.pages.startswith("s3://"):
-            # Given out by something else: nothing is answered here, and the origin is whatever that is at.
-            placed = bool(re.fullmatch(r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?/?", args.pages_origin or ""))
-            try:
-                pages.S3Shelf(args.pages, args.pages_origin or "")
-            except ValueError as error:
-                parser.error(f"--pages: {error}")
-            if not placed:
-                parser.error("--pages s3://BUCKET needs --pages-origin https://HOST: where the bucket's pages are given out")
-            args.pages_origin = args.pages_origin.rstrip("/")
-        else:
-            if args.runtime:
-                parser.error("--pages with --runtime needs s3://BUCKET: a browser cannot reach another port of a Runtime")
-            args.pages_origin = (args.pages_origin or f"http://{args.host}:{args.port + 1}").rstrip("/")
-            try:
-                where = urlsplit(args.pages_origin)
-                placed = where.scheme in ("http", "https") and bool(where.hostname and where.port) and where.port != args.port
-                placed = placed and args.pages_origin == f"{where.scheme}://{where.hostname}:{where.port}"  # and nothing more
-            except ValueError:
-                placed = False
-            if not placed:
-                parser.error("--pages-origin is an origin with a port of its own: http://HOST:PORT")
-    elif args.pages_origin:
-        parser.error("--pages-origin needs --pages")
+    if args.pages.startswith("s3://"):
+        # Given out by something else: nothing is answered here, and the origin is whatever that is at.
+        placed = bool(re.fullmatch(r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?/?", args.pages_origin or ""))
+        try:
+            pages.S3Shelf(args.pages, args.pages_origin or "")
+        except ValueError as error:
+            parser.error(f"--pages: {error}")
+        if not placed:
+            parser.error("--pages s3://BUCKET needs --pages-origin https://HOST: where the bucket's pages are given out")
+        args.pages_origin = args.pages_origin.rstrip("/")
+    else:
+        if args.runtime:
+            parser.error("--runtime needs --pages s3://BUCKET: a browser cannot reach another port of a Runtime")
+        args.pages_origin = (args.pages_origin or f"http://{args.host}:{args.port + 1}").rstrip("/")
+        try:
+            where = urlsplit(args.pages_origin)
+            placed = where.scheme in ("http", "https") and bool(where.hostname and where.port) and where.port != args.port
+            placed = placed and args.pages_origin == f"{where.scheme}://{where.hostname}:{where.port}"  # and nothing more
+        except ValueError:
+            placed = False
+        if not placed:
+            parser.error("--pages-origin is an origin with a port of its own: http://HOST:PORT")
     if args.claude_federation and args.claude != "anthropic":
         parser.error("--claude-federation needs --claude anthropic")
     if not (WEB / "index.html").exists():
@@ -642,12 +645,11 @@ def application(args: argparse.Namespace) -> web.Application:
         else:
             app["files"] = files.Local(args.files)
             app.add_routes(app["files"].routes())
-    if args.pages:
-        if args.pages.startswith("s3://"):
-            app["shelf"] = pages.S3Shelf(args.pages, args.pages_origin, args.aws_region, args.aws_profile)
-            print(f"pages written in conversations: kept in {app['shelf'].root}, given out at {args.pages_origin}", flush=True)
-        else:
-            app["shelf"] = pages.Shelf(args.pages, args.pages_origin)
+    if args.pages.startswith("s3://"):
+        app["shelf"] = pages.S3Shelf(args.pages, args.pages_origin, args.aws_region, args.aws_profile)
+        print(f"the conversations' pages: kept in {app['shelf'].root}, given out at {args.pages_origin}", flush=True)
+    else:
+        app["shelf"] = pages.Shelf(args.pages, args.pages_origin)
     app.add_routes([web.get("/", _index), web.get("/index.html", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
     return app
