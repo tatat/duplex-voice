@@ -27,8 +27,13 @@ PROMPT = """You write the page that the people in a voice conversation see besid
 talk with, and the place it lives in. You are asked from that conversation, in Japanese, by the person's own words or
 by the assistant passing them on (words heard by a speech recognizer: mend what it misheard by what is meant).
 
-- Do what is asked: a new page, or a change to the one there is. Read `notes.md` and the files you need first, where
-  you do not remember them.
+- Do what is asked: a change to the page there is, or another page. Read `notes.md` and the files you need first,
+  where you do not remember them.
+- The draft is never empty. It begins as the page the app comes with: a small room in three dimensions (three.js)
+  and a round creature in it, both built from data, with `notes.md` saying how. Change what there is: a piece of
+  furniture, a colour, the creature's looks, something more to do, each where its notes say. Where another place
+  or creature altogether is asked, keep what serves and rewrite the rest. Stay in three dimensions unless asked
+  otherwise.
 - With what is asked you are given the last of the conversation as it was written down. The person's own words
   there say what is wanted; what you are asked is the assistant's wording of it, often shorter and often begun
   before the person had finished. Go by the conversation.
@@ -117,9 +122,10 @@ class Writer:
             asked = f"Asked:\n{self._taken()}"
             try:
                 draft, fresh = self.talk.draft, self.agent is None
+                draft.begin()
                 self.agent = self.agent or self._made()
                 if fresh:  # it remembers nothing: how things are, and what was kept for whoever goes on
-                    files = ", ".join(draft.names()) or "none yet"
+                    files = ", ".join(draft.names())
                     notes = draft.read(pages.NOTES) if pages.NOTES in draft.names() else "(there are none)"
                     asked += f"\n\nShown now: {self.talk.body.definition.name}\nThe draft's files: {files}\n\nnotes.md:\n{notes}"
                 result = await self.agent.invoke_async(asked, invocation_state=state, limits={"turns": TURNS})

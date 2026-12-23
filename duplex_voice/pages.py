@@ -276,6 +276,7 @@ TYPES = {
 }
 FILES, SIZE = 40, 400_000  # files of a page, and characters of one, at most
 LIB = Path(__file__).parent / "web" / "pages" / "lib"  # what the web build puts there for any page to load (three.js)
+START = HERE / "room"  # the page a draft begins as: the one the app comes with
 
 SHOWN = re.compile(r"[1-9][0-9]{0,5}")  # a copy shown, by its number
 
@@ -325,10 +326,10 @@ class Shelf:
         return self._file(self.root / room / shown / name)
 
     async def _common(self, request: web.Request) -> web.StreamResponse:
-        name = request.match_info["name"]
-        if not re.fullmatch(r"[a-z0-9]+(\.[a-z0-9]+)*\.js", name):
+        room, name = request.match_info["room"], request.match_info["name"]
+        if not re.fullmatch(r"[0-9a-f]{24}", room) or not re.fullmatch(r"[a-z0-9]+(\.[a-z0-9]+)*\.js", name):
             raise web.HTTPNotFound
-        return self._file(HERE / name if request.path == "/stage.js" else LIB / name)
+        return self._file(LIB / name if "lib" in request.match_info else HERE / name)
 
     def _file(self, path: Path) -> web.StreamResponse:
         if not path.is_file() or path.resolve() != path:  # (nothing that leads elsewhere: a link)
@@ -343,13 +344,14 @@ class Shelf:
         return web.FileResponse(path, headers=headers)
 
     def app(self) -> web.Application:
-        """What answers at ``origin``: the files of the pages shown, and what any of them may load (``/stage.js``,
-        ``/lib/``). Nothing is taken there, and nothing else given."""
+        """What answers at ``origin``: the files of the pages shown, and what any of them may load, which lies
+        beside a page there as it does beside the app's own (``../stage.js``, ``../lib/``). Nothing is taken there,
+        and nothing else given."""
         app = web.Application()
         app.add_routes(
             [
-                web.get("/{name:stage\\.js}", self._common),
-                web.get("/lib/{name}", self._common),
+                web.get("/{room}/{name:stage\\.js}", self._common),
+                web.get("/{room}/{lib:lib}/{name}", self._common),
                 web.get("/{room}/{shown}/{name}", self._give),
             ]
         )
@@ -396,6 +398,14 @@ class Draft:
         self.dir.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def begin(self) -> None:
+        """Nothing written yet: the draft is the page the app comes with, its notes with it, to be changed from there."""
+        if self.names(notes=False):
+            return
+        for path in sorted(START.iterdir()):
+            if path.is_file() and (FILE.fullmatch(path.name) or (path.name == NOTES and NOTES not in self.names())):
+                self.write(path.name, path.read_text())
+
     def show(self) -> Page:
         """The draft as it is, as a page to show; Unfit, with what is wrong, where it cannot be shown."""
         names = self.names(notes=False)
@@ -406,8 +416,8 @@ class Draft:
             made = definition(json.loads(self.read("definition.json")))
         except ValueError as error:
             raise Unfit(f"definition.json: {error}") from None
-        if "/stage.js" not in self.read("index.html"):
-            raise Unfit('index.html does not load /stage.js (<script src="/stage.js"></script>, before the page\'s own scripts)')
+        if not re.search(r'<script\s+src=(["\']?)\.\./stage\.js\1\s*>', self.read("index.html")):
+            raise Unfit('index.html does not load ../stage.js (<script src="../stage.js"></script>, before the page\'s own scripts)')
         shown = 1 + max((int(path.name) for path in self.home.iterdir() if SHOWN.fullmatch(path.name)), default=0)
         if not SHOWN.fullmatch(str(shown)):
             raise Unfit("this conversation's page has been shown as many times as it can be")
@@ -445,7 +455,8 @@ anywhere else. All it shows is drawn by its own code (canvas, SVG, DOM, WebGL).{
 wide (17 by 10), from about 340 to 1100 CSS pixels across, and may change size: fill it, and handle resize. Paint
 your own background.
 
-index.html is a whole document. It loads `/stage.js` before its own scripts, which gives it:
+index.html is a whole document. It loads `../stage.js` (`<script src="../stage.js"></script>`) before its own
+scripts, which gives it:
 - `stage.events`: all events so far, oldest first (an array that grows).
 - `stage.now()`: the time now in seconds, on the same clock as the events' `at`, the same for every viewer.
 - `stage.on(fn)`: `fn(null)` is called once the events so far have arrived (and again if they are all sent again:
@@ -513,13 +524,13 @@ The server checks an operation's arguments against `args`, and nothing more. Mak
 can say what it means with them (where to go and what to do, a mood, something of the place itself), and draw every
 value of every argument."""
 
-_THREE = """ three.js is there to load, as a module, the core alone (no add-ons: no OrbitControls, no loaders):
-`<script type="module">import * as THREE from "/lib/three.module.js";`."""
+_THREE = """ three.js is there to load, the core alone (no add-ons: no OrbitControls, no loaders), as a script
+that sets the global `THREE`: `<script src="../lib/three.js"></script>`, before the page's own scripts."""
 
 
 def guide() -> str:
     """How a page is written, for whoever writes one."""
-    return GUIDE.replace("{three}", _THREE if (LIB / "three.module.js").is_file() else "")
+    return GUIDE.replace("{three}", _THREE if (LIB / "three.js").is_file() else "")
 
 
 def _draft(context: ToolContext) -> Draft:

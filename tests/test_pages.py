@@ -23,7 +23,7 @@ TANK: dict[str, Any] = {
     "idle": [{"op": "go", "args": {"to": "hide"}}],
     "on": {"asking": {"op": "go", "args": {"to": "hide"}}},
 }
-INDEX = '<!doctype html><script src="/stage.js"></script><script src="scene.js"></script>'
+INDEX = '<!doctype html><script src="../stage.js"></script><script src="scene.js"></script>'
 
 
 def talk_with(tmp_path) -> tuple[Talk, list[dict]]:
@@ -33,6 +33,26 @@ def talk_with(tmp_path) -> tuple[Talk, list[dict]]:
         sent.append(event)
 
     return Talk(send, room="room1", shelf=pages.Shelf(tmp_path, "http://127.0.0.1:9/")), sent
+
+
+def test_a_draft_begins_as_the_page_the_app_comes_with_and_can_be_shown_as_it_is(tmp_path):
+    draft = pages.Draft(pages.Shelf(tmp_path, "http://pages.test:1"), "room1")
+    draft.begin()
+    assert draft.names() == ["creature.js", "definition.json", "index.html", "notes.md", "plan.js", "room.js"]
+    assert draft.read("notes.md").startswith("# The small room")
+    page = draft.show()
+    assert page.definition == pages.ROOM.definition
+    shown = draft.home / "1"
+    assert sorted(path.name for path in shown.iterdir()) == ["creature.js", "definition.json", "index.html", "plan.js", "room.js"]
+    assert all((shown / name).read_text() == (pages.START / name).read_text() for name in draft.names(notes=False))
+    # There is something there: it is not begun again. Notes alone are kept, and the page put beside them.
+    draft.write("plan.js", "const PLAN = {};")
+    draft.begin()
+    assert draft.read("plan.js") == "const PLAN = {};"
+    other = pages.Draft(draft.shelf, "room2")
+    other.write("notes.md", "# mine")
+    other.begin()
+    assert other.read("notes.md") == "# mine" and "room.js" in other.names()
 
 
 def test_a_page_is_written_a_file_at_a_time_and_shown_as_a_copy_that_stays_as_it_was(tmp_path):
@@ -56,7 +76,8 @@ def test_a_page_is_written_a_file_at_a_time_and_shown_as_a_copy_that_stays_as_it
         ("index.html has not been written", lambda: draft.write("index.html", "<!doctype html>")),
         ("definition.json: ", lambda: draft.write("definition.json", "{}")),
         ("ops: 1 to 8", lambda: draft.write("definition.json", json.dumps(TANK))),
-        ("does not load /stage.js", lambda: draft.write("index.html", INDEX)),
+        ("does not load ../stage.js", lambda: draft.write("index.html", INDEX.replace("../stage.js", "../../stage.js"))),
+        ("does not load ../stage.js", lambda: draft.write("index.html", INDEX)),
     ):
         with pytest.raises(pages.Unfit, match=said):
             draft.show()
@@ -106,8 +127,8 @@ def test_the_pages_written_are_given_out_with_what_they_may_reach_and_nothing_el
             assert got.headers["X-Content-Type-Options"] == "nosniff"
             script = await client.get(path.replace("index.html", "scene.js"))
             assert await script.text() == "draw()" and script.headers["Content-Type"] == "text/javascript; charset=utf-8"
-            assert "window.stage" in await (await client.get("/stage.js")).text()
             home = draft.home.name
+            assert "window.stage" in await (await client.get(f"/{home}/stage.js")).text()
             for other in (
                 f"/{home}/draft/scene.js",
                 f"/{home}/3/scene.js",
@@ -117,6 +138,9 @@ def test_the_pages_written_are_given_out_with_what_they_may_reach_and_nothing_el
                 URL(f"/{home}/1/%2e%2e/%2e%2e/secret.js", encoded=True),
                 URL(f"/{home}/1/..%2fdraft%2fscene.js", encoded=True),
                 "/secret.js",
+                "/stage.js",
+                f"/{home}/lib/missing.js",
+                f"/{home}/secret.js",
                 "/room1/1/scene.js",
                 "/definition.json",
             ):
@@ -246,9 +270,14 @@ def test_whoever_writes_the_page_is_asked_from_the_talk_takes_in_what_is_asked_m
         assert "## definition.json" in first["system"] and "notes.md" in first["system"] and "{three}" not in first["system"]
         begun = first["messages"][0]["content"][0]["text"]
         assert "The conversation, its last turns:\nperson: タコにしてほしいな" in begun
-        assert "- 水槽に住むタコにして" in begun and "Shown now: 小さな部屋" in begun and "none yet" in begun and "(there are none)" in begun
+        assert "- 水槽に住むタコにして" in begun and "Shown now: 小さな部屋" in begun
+        # The draft began as the page the app comes with, its notes with it.
+        assert "The draft's files: creature.js, definition.json, index.html, notes.md, plan.js, room.js" in begun
+        assert "notes.md:\n# The small room" in begun
         wrote = [result["content"][0]["text"] for result in results(fake.asked[1])]
-        assert wrote[2] == "Written. The files there are: definition.json, index.html, scene.js" and wrote[3].startswith("Not written: ../scene.js")
+        assert wrote[2] == "Written. The files there are: creature.js, definition.json, index.html, notes.md, plan.js, room.js, scene.js" and wrote[
+            3
+        ].startswith("Not written: ../scene.js")
         meanwhile = fake.asked[2]["messages"][-1]["content"][-1]["text"]
         assert meanwhile.startswith("<asked-meanwhile>\n- 貝も置いて\n\nThe conversation, its last turns:\nperson: タコにしてほしいな") and meanwhile.endswith(
             "</asked-meanwhile>"
