@@ -227,7 +227,9 @@ class Conversation:
         self.backchannel = brief.backchannel
         history, summary = self.on.told()
         self.base = (
-            llm.base_prompt(brief.persona or self.options.persona) + character.BODY + (f"\n\nこの会話の、前のほうの覚え書き:\n{summary}" if summary else "")
+            llm.base_prompt(brief.persona or self.options.persona)
+            + character.body(self.talk.body.definition)
+            + (f"\n\nこの会話の、前のほうの覚え書き:\n{summary}" if summary else "")
         )
         self.history = [{"role": turn["role"], "content": turn["text"]} for turn in history]
         self.started = True
@@ -382,7 +384,7 @@ class Conversation:
             turns.append({"role": "assistant", "content": spoken})
         # With where its body is now, and what it is doing: it is asked about that, and its body moves by itself too.
         known = "".join(f"\n{note}" for note in self.notes)  # what it was to be told (tell)
-        turns.append({"role": "user", "content": f"{text}\n<system-reminder>Your body now: {self.talk.body.now()}{known}</system-reminder>"})
+        turns.append({"role": "user", "content": f"{text}\n<system-reminder>What your body did last: {self.talk.body.now()}{known}</system-reminder>"})
         merged: list[dict[str, str]] = []
         for turn in turns:  # an interrupted reply nobody heard leaves two user turns in a row
             if merged and merged[-1]["role"] == turn["role"]:

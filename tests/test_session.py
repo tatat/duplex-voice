@@ -8,7 +8,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from duplex_voice import character, expert, server
+from duplex_voice import character, expert, pages, server
 from duplex_voice.nova import session as session_module
 from duplex_voice.nova import sonic as sonic_module
 from duplex_voice.nova import wire
@@ -604,7 +604,7 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
     async def go():
         answers: list[asyncio.Future] = []
 
-        async def direct(turns):
+        async def direct(turns, definition):
             answers.append(asyncio.get_running_loop().create_future())
             return await answers[-1]
 
@@ -614,7 +614,7 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
                 while not answers or answers[-1].done():  # until Haiku has been asked
                     await asyncio.sleep(0)
                 asked = answers[-1]
-                asked.set_result({"type": "character", **event})
+                asked.set_result(character.event(pages.ROOM.definition, event))
                 while director.busy and answers[-1] is asked:
                     await asyncio.sleep(0)
 
@@ -627,6 +627,12 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
             await session.sonic.tool_used(cast(Any, link), {"toolName": "do_action", "toolUseId": "t", "content": json.dumps(given)})
             return [line.split(": ", 1)[1] for line in results(link)[-1]["situation"].split("\n")]
 
+        def doing() -> str:
+            return cast(character.Did, body.last()).args["what"]
+
+        def face() -> str:
+            return next(did.args["as"] for did in reversed(body.done()) if did.op == "expression")
+
         monkeypatch.setattr(character, "direct", direct)
         session, _ = await begun()
         link, body, director = opened[0], session.avatar, cast(Any, session.director)
@@ -636,73 +642,81 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
 
         # Reading on the sofa, and spoken to: it looks around, and is told how things are.
         await session.heard("いまどこにいる？", one)
-        assert await looked() == ["the creature was at the sofa, to read a book", "at the sofa; doing: read a book"]  # spoken to, it reads on
+        assert await looked() == [
+            "to begin with, the creature went to the sofa to read a book",
+            "the creature went to the sofa to read a book",
+        ]  # spoken to, it reads on
 
         # It says it will make tea: Haiku is asked, and what it answers is done, and kept with what was said.
         await session.saying("お茶を淹れてくるのだ")
         await answered({"do": "tea"})
-        assert body.walk().did.place == "kitchen" and session.talk.events()[id(session.turns[-1])] == ["the creature headed to the kitchen to make tea"]
-        assert await looked() == ["the creature headed to the kitchen to make tea", "walking to the kitchen; to do there: make tea"]
+        assert doing() == "tea" and session.talk.events()[id(session.turns[-1])] == ["the creature went to the kitchen to make tea"]
+        assert await looked() == [
+            "the creature went to the kitchen to make tea",
+            "the creature went to the kitchen to make tea",
+        ]  # what happened, and how things are
         await session.heard("外はどう？", one)
         await session.saying("見てみるのだ")
         await answered({"do": "look", "expression": "happy"})
-        assert body.walk().did.place == "window" and body.state()["expression"] == "happy"
-        assert session.talk.events()[id(session.turns[-1])] == ["the creature headed to the window to look out"]
+        assert doing() == "look" and face() == "happy"
+        assert session.talk.events()[id(session.turns[-1])] == ["the creature went to the window to look out"]
 
         # A new stream is told what happened, with the words of the user's that it came after; and so is who reads the transcript.
         await session.sonic.connect(session.history_of(session.turns), "")
         past = [event["textInput"]["content"] for event in opened[-1].sent if "textInput" in event and event["textInput"]["contentName"].startswith("past-")]
         assert past[0] == (  # (the first turn there was: with what the creature was at before anything was said)
-            "<system-reminder>What happened in the room before this: the creature was at the sofa, to read a book.</system-reminder>\n"
+            "<system-reminder>What happened in the room before this: to begin with, the creature went to the sofa to read a book.</system-reminder>\n"
             "いまどこにいる？\n"
-            "<system-reminder>What happened in the room after this: the creature headed to the kitchen to make tea.</system-reminder>"
+            "<system-reminder>What happened in the room after this: the creature went to the kitchen to make tea.</system-reminder>"
         )
-        assert (await session.script())[0]["text"] == "いまどこにいる？\nevent (before this): the creature was at the sofa, to read a book"
+        assert (await session.script())[0]["text"] == "いまどこにいる？\nevent (before this): to begin with, the creature went to the sofa to read a book"
         told = session.history_of(session.turns)
-        session.talk.history.append(character.Did(time.monotonic(), "doze", "whim"))  # what happens after a stream has been told is not something it was told
+        session.talk.history.append(
+            character.Did(time.monotonic(), "do", {"what": "doze"}, "whim")
+        )  # what happens after a stream has been told is not something it was told
         assert len(session.talk.events()[id(session.turns[-1])]) == 2 and all("doze" not in "".join(turn.get("events", [])) for turn in told)
         session.talk.history.pop()
         assert past[1] == "お茶を淹れてくるのだ"  # the note is not in the voice's own words, where it would be its to say again
-        assert "event: the creature headed to the window to look out" in (await session.script())[-1]["text"]
+        assert "event: the creature went to the window to look out" in (await session.script())[-1]["text"]
 
         # What it takes up by itself is kept in the same history, and read with the rest: by who reads the
         # transcript, and by the stream put in this one's place, which is told the conversation so far as it begins.
         # So that one, when it looks, is told only what has happened since.
         assert len(await looked()) == 2 and len(await looked()) == 1
-        session.talk.history.append(character.Did(time.monotonic(), "write", "whim"))
-        assert (await session.script())[-1]["text"].endswith("event: the creature headed to the desk to write, of its own accord")
+        session.talk.history.append(character.Did(time.monotonic(), "do", {"what": "write"}, "whim"))
+        assert (await session.script())[-1]["text"].endswith("event: the creature went to the desk to write, of its own accord")
         switching = asyncio.ensure_future(session.sonic.switch())
         await asyncio.sleep(0)  # the stream is being opened, told the conversation as it was read just now
-        session.talk.history.append(character.Did(time.monotonic(), "doze", "whim"))  # which this is not in
+        session.talk.history.append(character.Did(time.monotonic(), "do", {"what": "doze"}, "whim"))  # which this is not in
         assert await switching
         link = cast(Link, session.sonic.current)
         carried = "".join(event["textInput"]["content"] for event in link.sent if "textInput" in event)
-        assert "the creature headed to the desk to write, of its own accord" in carried and "doze" not in carried
-        assert (await looked())[:-1] == ["the creature headed to the sofa to doze, of its own accord"]  # (and how things are now)
+        assert "the creature went to the desk to write, of its own accord" in carried and "doze" not in carried
+        assert (await looked())[:-1] == ["the creature went to the sofa to doze, of its own accord"]  # (and how things are now)
 
         # It goes to make tea itself, through its tool: it is told what has happened with that; and of what Haiku
         # answers about the words of that turn, even a turn late, only the face is done.
         await session.heard("のど渇かない？", one)
         await session.saying("のどが渇いたのだ")
-        assert (await named({"do": "tea"}))[-2:] == ["the creature headed to the kitchen to make tea", "walking to the kitchen; to do there: make tea"]
+        assert (await named({"do": "tea"}))[-2:] == ["the creature went to the kitchen to make tea", "the creature went to the kitchen to make tea"]
         session.note("user", "（ほかの人どうしの話）", one)  # heard by the ears alone: no turn of the model's
         await session.saying("お茶を淹れてくるのだ")
         await answered({"do": "doze", "expression": "sleepy"})
         await answered({"do": "doze"})  # and what it was asked meanwhile, of the same turn
-        assert body.walk().did.act == "tea" and body.state()["expression"] == "sleepy"
+        assert doing() == "tea" and face() == "sleepy"
         # A face of its own, and nothing to do: what to do is Haiku's to say, and the face is not.
         await session.heard("えっ、雪だよ", one)
         await named({"expression": "surprised"})
         await session.saying("ほんとなのだ")
         await answered({"do": "look", "expression": "happy"})
-        assert body.walk().did.place == "window" and body.state()["expression"] == "surprised"
+        assert doing() == "look" and face() == "surprised"
         # What Haiku answers of an earlier turn's words does not undo what the voice has named since.
         await session.heard("なにか飲む？", one)
         await session.saying("うーん")  # (Haiku is asked of this)
         await session.heard("眠そうだね", one)
         await named({"do": "doze"})
         await answered({"do": "tea"})
-        assert body.walk().did.act == "doze"
+        assert doing() == "doze"
 
     asyncio.run(go())
 
@@ -710,13 +724,13 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
 def test_a_stream_put_in_anothers_place_before_anything_is_said_is_told_nothing_and_so_all_of_it_when_it_looks(opened):
     async def run():
         session, _ = await begun()
-        session.talk.history.append(character.Did(time.monotonic(), "tea", "whim"))
+        session.talk.history.append(character.Did(time.monotonic(), "do", {"what": "tea"}, "whim"))
         assert await session.sonic.switch()
         link = opened[-1]
         assert link.told == [] and not session.talk.told
         await session.sonic.tool_used(cast(Any, link), {"toolName": "look_around", "toolUseId": "t", "content": "{}"})
         lines = [line.split(": ", 1)[1] for line in results(link)[-1]["situation"].split("\n")]
-        assert lines[:2] == ["the creature was at the sofa, to read a book", "the creature headed to the kitchen to make tea, of its own accord"]
+        assert lines[:2] == ["to begin with, the creature went to the sofa to read a book", "the creature went to the kitchen to make tea, of its own accord"]
 
     asyncio.run(run())
 
@@ -729,78 +743,80 @@ def test_the_voice_is_told_all_that_has_happened_to_the_creature_since_it_was_la
 
     talk, now = Talk(send), time.monotonic()
     acts = ["read", "tea", "look", "write", "browse", "doze"] * 2
-    talk.body.history[:] = [character.Did(now - 600 + 50 * n, act, "whim") for n, act in enumerate(acts)]
+    talk.body.history[1:] = [character.Did(now - 600 + 50 * n, "do", {"what": act}, "begin" if n == 0 else "whim") for n, act in enumerate(acts)]
     lines = talk.seen()["situation"].split("\n")
-    assert len(lines) == len(acts) + 1 and lines[0] == "10 min ago: the creature was at the sofa, to read a book" and lines[-1].startswith("now: ")
+    assert (
+        len(lines) == len(acts) + 1
+        and lines[0] == "10 min ago: to begin with, the creature went to the sofa to read a book"
+        and lines[-1].startswith("latest: ")
+    )
     assert talk.seen()["situation"].split("\n") == [lines[-1]]  # and then only what is new
 
 
-def test_what_happens_to_the_creature_is_written_down_and_what_it_does_is_done_where_that_is_done():
+def do(what: str, **more: Any) -> dict:
+    """An event that has the room's creature do something (and whatever else is named)."""
+    return {"do": {"what": what}, **more}
+
+
+def test_what_is_done_is_written_down_in_the_pages_own_words_and_sent_to_the_pages():
     async def go():
-        async def send(state):
-            pass
+        sent: list[dict] = []
+
+        async def send(message):
+            sent.append(message)
 
         noted: list[tuple[str, str]] = []
         body = character.Body(send, [], lambda line, why: noted.append((line, why)))
 
-        def doing() -> tuple[str, str, str]:
-            did = body.walk().did
-            return did.place, did.act, did.why
+        def doing() -> tuple[str, str]:
+            did = cast(character.Did, body.last())
+            return did.args["what"], did.why
 
-        assert body.now() == "at the sofa; doing: read a book"
+        assert body.now() == "the creature went to the sofa to read a book"
         body.heard()
         body.said("本を読んでいるのだ")  # spoken to and speaking, it reads on
-        assert doing() == ("sofa", "read", "whim") and body.arrived()
+        assert doing() == ("read", "begin") and not sent
         await body.asking(True)
-        assert body.now() == "walking to the desk; to do there: look something up" and body.thinking
-        await body.asking(False)
-        await body.move({"do": "tea"})
-        happened = len(body.history)
-        await body.move({"do": "tea"})  # what it is doing already: nothing has happened
-        assert len(body.history) == happened
-        await body.move({"do": "face", "expression": "happy"})
-        await body.move({})
-        assert doing() == ("front", "face", "said") and body.state()["expression"] == "happy"
-        await body.asking(True)
-        await body.asking(False)
-        began = body.walk().began
-        await body.move({"do": "write"})  # where it is going already: its own to be at from now on, and the walk goes on
-        assert doing() == ("desk", "write", "said") and body.walk().began == began
-        await body.move({"do": "doze"})
-        began = body.walk().began
-        await body.move({"do": "read"})  # on its way to where that is done too: the walk goes on as it was
-        assert doing() == ("sofa", "read", "said") and body.walk().began == began
-        await body.move({"do": "write"})
-        body.history.append(character.Did(time.monotonic(), "write", "whim", 5.0))  # at the desk writing, as its own life might have it
-        await body.move({"do": "write"})  # and it says that it will: no longer a whim, to be left for another
-        assert doing() == ("desk", "write", "said")
-        assert noted == [
-            ("the creature headed to the desk to look something up while the expert's answer is waited for", "asked"),
-            ("the creature headed to the kitchen to make tea", "said"),
-            ("the creature headed right in front of the user", "said"),
-            ("the creature headed to the desk to look something up while the expert's answer is waited for", "asked"),
-            ("the creature decided to write", "said"),
-            ("the creature headed to the sofa to doze", "said"),
-            ("the creature decided to read a book", "said"),
-            ("the creature headed to the desk to write", "said"),
-            ("the creature decided to write", "said"),
+        assert doing() == ("research", "asked") and body.thinking
+        assert [m["event"] for m in sent] == [
+            {"at": sent[0]["event"]["at"], "kind": "app", "name": "asking", "on": True},
+            {"at": sent[1]["event"]["at"], "kind": "op", "name": "do", "args": {"what": "research"}, "why": "asked"},
         ]
-        # What it has taken up, as anyone is told it later: the same words, from the same record.
-        told = [line for _, line in body.taken()]
-        assert (
-            told
-            == [
-                "the creature was at the sofa, to read a book",  # where it was to begin with, which was not something that happened
-                *(line for line, _ in noted[:-1]),
-                "the creature decided to write, of its own accord",
-                noted[-1][0],
-            ]
-        )
-        # A face lasts a few seconds, and where it is is worked out from when it set off.
-        body.history.append(character.Faced(time.monotonic() - character.FACE - 1, "sleepy"))
-        assert body.state()["expression"] == "neutral"
-        body.history[:] = [character.Did(0.0, "read", "whim"), character.Did(time.monotonic() - 3600, "tea", "said")]
-        assert body.now() == "at the kitchen; doing: make tea"
+        assert all(m["type"] == "stage.event" and m["now"] >= m["event"]["at"] >= 0 for m in sent)
+        await body.asking(False)
+        await body.move(do("tea"))
+        happened = len(body.history)
+        await body.move(do("tea"))  # what it is doing already: nothing has happened
+        assert len(body.history) == happened
+        await body.move(do("face", expression={"as": "happy"}))
+        await body.move({})
+        await body.move({"do": {"what": "fly"}, "sing": {}})  # not what the page has: nothing
+        assert doing() == ("face", "said") and sent[-1]["event"]["name"] == "expression"
+        await body.move({"expression": {"as": "happy"}})  # a face lasts a moment: made again, it is made again
+        assert [m["event"]["name"] for m in sent[-2:]] == ["expression", "expression"]
+        await body.move(do("write"))
+        body.history.append(character.Did(time.monotonic(), "do", {"what": "write"}, "whim", 5.0))  # writing, as its own life might have it
+        await body.move(do("write"))  # and it says that it will: no longer a whim, to be left for another
+        assert doing() == ("write", "said")
+        assert noted == [
+            ("the creature went to the desk to look something up, while the expert is asked", "asked"),
+            ("the creature went to the kitchen to make tea", "said"),
+            ("the creature went to right in front of the user", "said"),
+            ("the creature went to the desk to write", "said"),
+            ("the creature went to the desk to write", "said"),
+        ]
+        # What was done, as anyone is told it later: the same words, from the same record (a face is not in it).
+        assert [line for _, line in body.taken()] == [
+            "to begin with, the creature went to the sofa to read a book",
+            *(line for line, _ in noted[:-1]),
+            "the creature went to the desk to write, of its own accord",
+            noted[-1][0],
+        ]
+        # A page that comes in is sent all of it, with the page there is.
+        state = body.state()
+        assert state["type"] == "stage.events" and state["page"] == {"url": "pages/room/index.html", "name": "小さな部屋"}
+        assert [event["name"] for event in state["events"]][:4] == ["do", "asking", "do", "asking"] and state["events"][0]["why"] == "begin"
+        assert len(state["events"]) == len([event for event in body.history if isinstance(event, character.Did | character.Asked)])
 
     asyncio.run(go())
 
@@ -818,62 +834,198 @@ def test_the_creature_lives_its_own_life_through_the_talk_and_leaves_what_it_wen
         monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
         monkeypatch.setattr(character.random, "choice", lambda among: among[0])
+        monkeypatch.setattr(character.random, "random", lambda: 0.0)  # (a whim lasts the least it may)
         body = character.Body(send, [])
+        least = body.definition.idle[0].stay[0]
 
         def doing() -> tuple[str, str]:
-            return body.walk().did.place, body.walk().did.why
+            did = cast(character.Did, body.last())
+            return did.args["what"], did.why
 
         life = asyncio.ensure_future(body.live())
         try:
             await lived()
+            assert doing() == ("read", "begin")  # as things are to begin with, for a moment
             body.heard()
             clock[0] += 5
             await lived()
-            assert doing() == ("kitchen", "whim")  # spoken to a moment ago, and off to something of its own
-            await body.move({"do": "look"})
+            assert doing() == ("tea", "whim")  # spoken to a moment ago, and off to something of its own
+            await body.move(do("look"))
             body.said("あ" * 200)  # 26 seconds of it
             clock[0] += 20
             await lived()
-            assert doing() == ("window", "said")  # long since it began, and it is still speaking
+            assert doing() == ("look", "said")  # long since it began, and it is still speaking
             clock[0] += 6 + character.QUIET - 1
             await lived()
-            assert doing() == ("window", "said")  # not yet quiet for long enough
+            assert doing() == ("look", "said")  # not yet quiet for long enough
             clock[0] += 2
             await lived()
-            assert doing() == ("kitchen", "whim")  # left for something of its own, somewhere else
-            await body.move({"do": "tea"})  # what it is at already, it now says it will do
-            assert doing() == ("kitchen", "said")
+            assert doing() == ("tea", "whim")  # left for something of its own
+            await body.move(do("tea"))  # what it is at already, it now says it will do
+            assert doing() == ("tea", "said")
             clock[0] += character.QUIET + 60
             await lived()
-            assert doing() == ("shelf", "whim")  # and what it leaves is not what it takes up next
-            # A whim lasts from when it gets there: not left on the way, nor as soon as it is there.
-            monkeypatch.setattr(character.random, "random", lambda: 0.0)  # (the next: ten seconds of it)
-            there = body.walk().there()
-            clock[0] = there + 9
+            assert doing() == ("browse", "whim")  # and what it leaves is not what it takes up next
+            # A whim lasts as long as the page says: not left before that.
+            clock[0] += least - 1
             await lived()
-            assert doing() == ("shelf", "whim")
-            clock[0] = there + 16 + 1
+            assert doing() == ("browse", "whim")
+            clock[0] += 2
             await lived()
-            assert doing() == ("kitchen", "whim")
+            assert doing() == ("tea", "whim")
             # Taking something up by itself is no talk: the quiet is counted from the words, as before.
             assert body.talked() < clock[0] - 60
-            # With the expert it stays at the desk however long the answer takes, and for a quiet while after it.
+            # With the expert it stays at what the page has for that however long the answer takes, and for a quiet while after it.
             await body.asking(True)
             clock[0] += 300
             await lived()
-            assert doing() == ("desk", "asked")
+            assert doing() == ("research", "asked")
             await body.asking(False)
             clock[0] += character.QUIET - 1
             await lived()
-            assert doing() == ("desk", "asked")
+            assert doing() == ("research", "asked")
             clock[0] += 2
             await lived()
-            assert doing() == ("kitchen", "whim")
+            assert doing() == ("tea", "whim")
         finally:
             life.cancel()
             await asyncio.gather(life, return_exceptions=True)
 
     asyncio.run(go())
+
+
+def test_a_page_with_nothing_to_do_while_idle_is_left_as_it_is_and_what_the_record_does_not_tell_of_still_lasts_its_time(monkeypatch):
+    async def go():
+        sent: list[dict] = []
+
+        async def send(message):
+            sent.append(message)
+
+        async def lived(life):
+            for _ in range(5):
+                await pause(0)
+            assert not life.done()  # (it has not fallen over)
+
+        clock, pause = [1000.0], asyncio.sleep
+        monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
+        monkeypatch.setattr(character.random, "random", lambda: 0.0)
+        wave = {"wave": {"say": "手を振る", "args": {}, "told": "it waved"}}
+        bare = pages.Page("pages/bare/index.html", pages.definition({"name": "n", "describe": "d", "ops": wave}))
+        body = character.Body(send, [], page=bare)
+        life = asyncio.ensure_future(body.live())
+        clock[0] += 600  # long past when a whim would be due
+        await lived(life)
+        assert not sent and body.now() == "nothing has been done yet" and body.history == [character.Shown(1000.0, bare)]
+        await body.asking(True)  # nothing is done for that either: the pages are told all the same
+        assert [m["event"]["name"] for m in sent] == ["asking"]
+        await body.asking(False)
+        await body.move(character.event(bare.definition, {"wave": True}) or {})
+        assert body.now() == "it waved" and sent[-1]["event"] == {"at": sent[-1]["event"]["at"], "kind": "op", "name": "wave", "args": {}, "why": "said"}
+        life.cancel()
+        await asyncio.gather(life, return_exceptions=True)
+
+        # Something to do while idle that the record does not tell of (a blink): done once, and again when its time is up.
+        blink = {"blink": {"say": "まばたき", "args": {}}}
+        idle = pages.Page("pages/idle/index.html", pages.definition({"name": "n", "describe": "d", "ops": blink, "idle": [{"op": "blink", "stay": [10, 16]}]}))
+        sent.clear()
+        body = character.Body(send, [], page=idle)
+        life = asyncio.ensure_future(body.live())
+        clock[0] += 3
+        await lived(life)
+        assert len(sent) == 1 and body.now() == "nothing has been done yet"
+        clock[0] += 9
+        await lived(life)
+        assert len(sent) == 1
+        clock[0] += 2
+        await lived(life)
+        assert len(sent) == 2
+        life.cancel()
+        await asyncio.gather(life, return_exceptions=True)
+
+    asyncio.run(go())
+
+
+def test_what_is_chosen_while_idle_is_not_how_things_are_already_operation_by_operation(monkeypatch):
+    async def go():
+        async def send(message):
+            pass
+
+        clock, pause = [1000.0], asyncio.sleep
+        monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
+        monkeypatch.setattr(character.random, "choice", lambda among: among[0])
+        ops = {name: {"say": "s", "args": {"to": {"enum": ["a", "b"]}}, "told": name + " {to}"} for name in ("go", "light")}
+        idle = [{"op": "go", "args": {"to": "a"}}, {"op": "light", "args": {"to": "a"}}, {"op": "go", "args": {"to": "b"}}]
+        body = character.Body(send, [], page=pages.Page("pages/two/index.html", pages.definition({"name": "n", "describe": "d", "ops": ops, "idle": idle})))
+        life = asyncio.ensure_future(body.live())
+        done: list[str] = []
+        for _ in range(3):
+            clock[0] += 60
+            for _ in range(3):
+                await pause(0)
+            done.append(body.now())
+        life.cancel()
+        await asyncio.gather(life, return_exceptions=True)
+        assert done == ["go a", "go a; light a", "light a; go b"]  # (the light being on, going where it is already is not chosen again)
+
+    asyncio.run(go())
+
+
+def test_a_definition_that_cannot_be_used_is_refused_in_words():
+    good: dict[str, Any] = {
+        "name": "n",
+        "describe": "d",
+        "ops": {"go": {"say": "行く", "args": {"to": {"enum": ["a", "b"], "words": {"a": "the a"}}}, "told": "went to {to}"}},
+    }
+    made = pages.definition({**good, "idle": [{"op": "go", "args": {"to": "a"}}], "on": {"asking": {"op": "go", "args": {"to": "b"}}}})
+    assert made.ops["go"].line({"to": "a"}) == "went to the a" and made.ops["go"].line({"to": "b"}) == "went to b"
+    assert made.given({"go": "a"}) == {"go": {"to": "a"}} and made.given({"go": "c"}) == {} and made.given('{"go": "b"}') == {"go": {"to": "b"}}
+
+    def op(**changed: Any) -> dict:
+        return {**good, "ops": {"go": {**good["ops"]["go"], **changed}}}
+
+    number = {"level": {"type": "number", "minimum": 0, "maximum": 1}}
+    several = pages.definition(op(args={**number, "on": {"type": "boolean"}}, told="set to {level}"))
+    assert several.schema()["properties"]["go"]["additionalProperties"] is False
+    assert several.given({"go": {"level": 0.5, "on": True}}) == {"go": {"level": 0.5, "on": True}}
+    for wrong in (
+        {"level": 2, "on": True},
+        {"level": float("nan"), "on": True},
+        {"level": True, "on": True},
+        {"level": -(10**400), "on": True},
+        {"level": 0.5},
+        {"level": 0.5, "on": True, "x": 1},
+        0.5,
+    ):
+        assert several.given({"go": wrong}) == {}
+    none = pages.definition(op(args={}, told="went"))
+    assert none.schema()["properties"]["go"]["enum"] == [True] and none.given({"go": True}) == {"go": {}} and none.given({"go": False}) == {}
+    unfit: list[Any] = [
+        [],
+        {**good, "ops": {}},
+        {**good, "ops": {"type": good["ops"]["go"]}},  # an event names its kind by that
+        {**good, "ops": {"Go": good["ops"]["go"]}},
+        {**good, "name": ""},
+        {**good, "begin": {"op": []}},
+        {**good, "begin": {"op": "go", "args": {"to": "c"}}},
+        {**good, "idle": [{"op": "go", "args": {"to": "a"}, "stay": [5, 2]}]},
+        {**good, "idle": [{"op": "go", "args": {"to": "a"}, "stay": [5, float("inf")]}]},
+        {**good, "on": {"asking": {"op": "fly"}}},
+        op(told="went to {where}"),
+        op(told="went to {where-to}"),
+        op(told="went to {to"),
+        op(args={"to": {"enum": ["a", "a"]}}),
+        op(args={"to": {"enum": ["a"], "words": {"z": "the z"}}}),
+        op(args={"to": {"type": "number", "minimum": 0, "maximum": float("inf")}}, told=""),
+        op(args={"to": {"type": "number", "minimum": 1, "maximum": 0}}, told=""),
+        op(args={"to": {"type": "number", "minimum": 0, "maximum": 10**400}}, told=""),
+        op(args={"to": {"type": "text"}}, told=""),
+        op(say=""),
+    ]
+    for given in unfit:
+        with pytest.raises(pages.Unfit):
+            pages.definition(given)
 
 
 def test_a_voice_is_told_to_find_out_how_its_creature_is_before_saying_what_it_does(opened):
@@ -892,7 +1044,7 @@ def test_a_question_given_up_while_the_pages_are_being_told_is_no_longer_asked()
         held = asyncio.Event()
 
         async def send(state):
-            if state.get("why") == "asked" and not held.is_set():
+            if state.get("event", {}).get("why") == "asked" and not held.is_set():
                 held.set()
                 await asyncio.Event().wait()  # the page is not taking it
 
@@ -1075,41 +1227,41 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         quiet_since(quiet)
         # What it takes up when it is no moment to say so is not lost: it is told all of it at the next there is.
         began = time.monotonic()
-        session.talk.body.history[:] = [
-            character.Did(began - 100, "read", "whim"),
-            character.Did(began - 30, "browse", "whim"),
-            character.Did(began - 10, "tea", "whim"),
+        session.talk.body.history[1:] = [  # (all but which page is shown)
+            character.Did(began - 100, "do", {"what": "read"}, "begin"),
+            character.Did(began - 30, "do", {"what": "browse"}, "whim"),
+            character.Did(began - 10, "do", {"what": "tea"}, "whim"),
         ]
-        session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
+        session.talk.happened("the creature went to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == []  # nobody has said anything yet: it does not begin the talk
         session.talk.heard("こんにちは")
         session.sonic.opus = {"question": "q", "answer": "a", "after": 1}
-        session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
+        session.talk.happened("the creature went to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == []  # it has an answer of the expert's to say first
         session.sonic.opus = False
         link.fail = True
-        session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
+        session.talk.happened("the creature went to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert not session.state["unasked"] and not session.sonic.noticed  # not told: nothing says it was
         assert not session.talk.told  # nor that it knows what happened
         link.fail = False
         quiet_since(time.monotonic())
-        session.talk.happened("the creature headed to the window to look out, of its own accord", "whim")
+        session.talk.happened("the creature went to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == []  # someone has just spoken: let go by
         quiet_since(time.monotonic() - sonic.QUIET - 1)
         session.talk.happened("the creature decided to write", "said")  # what it did because it said so: not news to it
         await asyncio.sleep(0.01)
         assert notes(link) == []
-        session.talk.happened("the creature headed to the kitchen to make tea, of its own accord", "whim")
+        session.talk.happened("the creature went to the kitchen to make tea, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert notes(link) == [
-            "<system-reminder>1 min ago: the creature was at the sofa, to read a book\n"
-            "30 s ago: the creature headed to the bookshelf to pick a book, of its own accord\n"
-            "10 s ago: the creature headed to the kitchen to make tea, of its own accord\n"
-            "now: at the kitchen; doing: make tea</system-reminder>"
+            "<system-reminder>1 min ago: to begin with, the creature went to the sofa to read a book\n"
+            "30 s ago: the creature went to the bookshelf to pick a book, of its own accord\n"
+            "10 s ago: the creature went to the kitchen to make tea, of its own accord\n"
+            "latest: the creature went to the kitchen to make tea</system-reminder>"
         ]
         assert session.state["unasked"]  # what it says of this is not an answer that was waited for
         watched: list[int] = []
@@ -1133,13 +1285,13 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         assert [event["wait_ms"] for event in told if event["type"] == "session.output_transcript.delta"] == [None]
         quiet_since(time.monotonic() - sonic.QUIET - 1)
         session.state["until"] = 0
-        session.talk.happened("the creature headed to the sofa to doze, of its own accord", "whim")
+        session.talk.happened("the creature went to the sofa to doze, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert len(notes(link)) == 1  # not again so soon
         monkeypatch.setattr(sonic, "APART", 0.0)
-        session.talk.happened("the creature headed to the sofa to doze, of its own accord", "whim")
+        session.talk.happened("the creature went to the sofa to doze, of its own accord", "whim")
         await asyncio.sleep(0.01)
-        assert notes(link)[1:] == ["<system-reminder>now: at the kitchen; doing: make tea</system-reminder>"]  # only what is new to it
+        assert notes(link)[1:] == ["<system-reminder>latest: the creature went to the kitchen to make tea</system-reminder>"]  # only what is new to it
         session.speech(False)
         assert not session.state["unasked"]  # what follows a person's words is an answer again
         session.sonic.watch_said()

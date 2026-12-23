@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from . import files, live, llm, nova, probe, sandbox, voice, websearch
+from . import files, live, llm, nova, pages, probe, sandbox, voice, websearch
 from .asr import DEFAULT_MODEL, Transcriber
 from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
@@ -75,6 +75,12 @@ async def _warm(args) -> None:
 async def _start(app: web.Application) -> None:
     args = app["args"]
     app["watchdog"] = asyncio.ensure_future(_watchdog())
+    if "shelf" in app:
+        # The pages written in conversations, at an origin of their own: another port of this server's.
+        app["shelf_runner"] = web.AppRunner(app["shelf"].app())
+        await app["shelf_runner"].setup()
+        await web.TCPSite(app["shelf_runner"], args.host, urlsplit(args.pages_origin).port).start()
+        print(f"pages written in conversations: kept in {app['shelf'].root}, given out at {args.pages_origin}", flush=True)
     if args.sonic:
         if "tts" in app:
 
@@ -183,6 +189,8 @@ async def _stop(app: web.Application) -> None:
     if "tts" in app:
         await app["tts"].close()
     await llm.close()
+    if "shelf_runner" in app:
+        await app["shelf_runner"].cleanup()
     if "engine" in app:
         await _reap(app["engine"])
 
@@ -203,8 +211,19 @@ async def _clips(app: web.Application, speaker: int):
         raise
 
 
-async def _index(request: web.Request) -> web.FileResponse:
-    return web.FileResponse(WEB / "index.html")
+FRAMES = "frame-src 'self'"  # as the page says what its frame may hold (web/index.html)
+
+
+async def _index(request: web.Request) -> web.StreamResponse:
+    shelf = request.app.get("shelf")
+    if not shelf:
+        return web.FileResponse(WEB / "index.html")
+    # The page lets its frame hold its own pages and nothing else (frame-src): with pages written in conversations,
+    # those too, at the origin they are given out at.
+    page = (WEB / "index.html").read_text()
+    if FRAMES not in page:
+        raise web.HTTPInternalServerError(text="the page does not say what its frame may hold: it is not given out with --pages")
+    return web.Response(text=page.replace(FRAMES, f"{FRAMES} {shelf.origin}"), content_type="text/html")
 
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
@@ -458,6 +477,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="with --files: opus may run Python scripts on the files and attach what they make (Amazon Bedrock AgentCore, at --aws-region)",
     )
 
+    chat.add_argument(
+        "--pages",
+        metavar="DIR",
+        help="opus may write the page shown in the conversation's frame (the creature and its place). Where those are kept: "
+        "a directory. They are given out at --pages-origin, apart from the app's own page",
+    )
+    chat.add_argument(
+        "--pages-origin",
+        metavar="URL",
+        help="with --pages: where a browser finds those pages, which this server answers at, on --host and the port named (default: http://HOST:PORT+1)",
+    )
+
     aws = parser.add_argument_group("AWS")
     aws.add_argument("--aws-profile", help="for --asr transcribe and --tts polly (default: the AWS CLI's)")
     aws.add_argument("--aws-region", default="ap-northeast-1")
@@ -501,6 +532,22 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         if not args.sonic:
             parser.error("--runtime needs --sonic")
         args.host, args.port = "0.0.0.0", 8080
+    if args.pages:
+        if not (args.live or args.sonic):
+            parser.error("--pages needs --live or --sonic: opus writes them, and the first pipeline does not ask it")
+        if args.runtime:
+            parser.error("--pages is not for --runtime: the pages are given out by this server, at an origin of their own")
+        args.pages_origin = (args.pages_origin or f"http://{args.host}:{args.port + 1}").rstrip("/")
+        try:
+            where = urlsplit(args.pages_origin)
+            placed = where.scheme in ("http", "https") and bool(where.hostname and where.port) and where.port != args.port
+            placed = placed and args.pages_origin == f"{where.scheme}://{where.hostname}:{where.port}"  # and nothing more
+        except ValueError:
+            placed = False
+        if not placed:
+            parser.error("--pages-origin is an origin with a port of its own: http://HOST:PORT")
+    elif args.pages_origin:
+        parser.error("--pages-origin needs --pages")
     if args.claude_federation and args.claude != "anthropic":
         parser.error("--claude-federation needs --claude anthropic")
     if not (WEB / "index.html").exists():
@@ -570,7 +617,9 @@ def application(args: argparse.Namespace) -> web.Application:
         else:
             app["files"] = files.Local(args.files)
             app.add_routes(app["files"].routes())
-    app.add_routes([web.get("/", _index), web.get("/api/speakers", _speakers)])
+    if args.pages:
+        app["shelf"] = pages.Shelf(args.pages, args.pages_origin)
+    app.add_routes([web.get("/", _index), web.get("/index.html", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
     return app
 

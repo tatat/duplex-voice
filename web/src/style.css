@@ -100,17 +100,17 @@ body:not([data-screen="call"]) .incall { display: none; }
 .peoplebar { position: absolute; z-index: 1; top: 12px; left: 16px; max-width: 45%; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .peoplebar .hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
 
-/* the room the voice lives in (room/scene.ts), with what is said in bubbles */
-/* as large as the stage lets it be, keeping its shape (680 by 400): the scene places the bubbles by its width */
+/* what the voice lives in: a page in a frame (stage.ts), with what is said in bubbles over it */
+/* as large as the stage lets it be, keeping its shape (680 by 400) */
 .room { flex: none; position: relative; width: min(100cqw - 24px, 100cqh * 1.7); }
-.room svg { display: block; width: 100%; height: auto; }
+.room iframe { display: block; width: 100%; aspect-ratio: 680 / 400; border: 0; }
 .room-bubble { position: absolute; max-width: min(24em, 70%); padding: .55em .85em; border-radius: 12px; font-size: clamp(13px, 1.7cqw, 18px); line-height: 1.5;
   background: #ffffff; color: #2c2c2a; border: 1px solid #b4b2a9; pointer-events: none; opacity: 0; transition: opacity .25s;
   display: flex; flex-direction: column; justify-content: flex-end; max-height: calc(4.5em + 1.1em + 2px); overflow: hidden; overflow-wrap: anywhere; }
 .room-bubble.shown { opacity: 1; }
 .room-bubble b { font-size: .85em; font-weight: 600; color: #77746c; }
 .room-bubble b:empty { display: none; }
-.room-bubble.say { transform: translateY(-100%); }
+.room-bubble.say { left: 50%; top: 8px; transform: translateX(-50%); }
 .room-bubble.say.opus { border-color: var(--warn); }
 .room-bubble.hear { left: 50%; bottom: 8px; transform: translateX(-50%); background: #e9efe9; border-color: #c0dd97; text-align: center; }
 

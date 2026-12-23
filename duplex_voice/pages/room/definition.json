@@ -1,0 +1,44 @@
+{
+  "name": "小さな部屋",
+  "describe": "あなたは小さな部屋に住む生きもので、相手からはその姿が見えている。部屋にはキッチン、本棚、ソファ、窓辺、机がある。お茶を淹れる、本を選ぶ、本を読む、うとうとする、窓の外を眺める、書きものをするは本当にできるので、頼まれたり、したくなったりしたら、そう言えばよい（「お茶淹れてくるね」）。",
+  "direct": "- 発言が何かをしに行くと言っているときだけ、do を指定する（「お茶淹れてくるね」なら tea、「ちょっと寝るね」なら doze、「そっちに行くね」なら face）。\n- 最後の assistant の発言そのものに気持ちがはっきり出ているときだけ、expression を付ける（喜んでいる、驚いている、眠そう）。それより前の発言の気持ちは引きずらない。",
+  "ops": {
+    "do": {
+      "say": "すること。指定すると、体はそれをする場所へ行き、続けているあいだそこにいる。",
+      "args": {
+        "what": {
+          "type": "string",
+          "enum": ["tea", "browse", "read", "doze", "look", "write", "research", "face"],
+          "description": "tea: お茶を淹れる（キッチン）\nbrowse: 本を選ぶ（本棚）\nread: 本を読む（ソファ）\ndoze: うとうとする（ソファ）\nlook: 窓の外を眺める（窓辺）\nwrite: 書きものをする（机）\nresearch: 調べものをする（机）\nface: 相手のすぐ前に行く（手前）",
+          "words": {
+            "tea": "the kitchen to make tea",
+            "browse": "the bookshelf to pick a book",
+            "read": "the sofa to read a book",
+            "doze": "the sofa to doze",
+            "look": "the window to look out",
+            "write": "the desk to write",
+            "research": "the desk to look something up",
+            "face": "right in front of the user"
+          }
+        }
+      },
+      "told": "the creature went to {what}"
+    },
+    "expression": {
+      "say": "表情。数秒で戻る。",
+      "args": {
+        "as": { "type": "string", "enum": ["happy", "surprised", "sleepy"], "description": "happy（うれしい）、surprised（おどろいた）、sleepy（ねむい）" }
+      }
+    }
+  },
+  "begin": { "op": "do", "args": { "what": "read" }, "stay": [4, 4] },
+  "idle": [
+    { "op": "do", "args": { "what": "tea" } , "stay": [14, 20] },
+    { "op": "do", "args": { "what": "browse" } , "stay": [14, 20] },
+    { "op": "do", "args": { "what": "read" } , "stay": [14, 20] },
+    { "op": "do", "args": { "what": "doze" } , "stay": [14, 20] },
+    { "op": "do", "args": { "what": "look" } , "stay": [14, 20] },
+    { "op": "do", "args": { "what": "write" } , "stay": [14, 20] }
+  ],
+  "on": { "asking": { "op": "do", "args": { "what": "research" } } }
+}

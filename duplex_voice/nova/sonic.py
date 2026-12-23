@@ -262,8 +262,11 @@ class Sonic:
                 )
             )
         # Its body moves by itself too, whoever else moves it: it can find out where it is and what it has been doing.
-        tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
+        definition = self.talk.body.definition
+        tools.append(wire.tool(character.NAME, character.description("自分の"), definition.schema()))
         tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
+        if self.talk.writer:
+            tools.append(wire.tool(voice.CHANGE, voice.CHANGING, {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]}))
         await self._begin(
             link,
             {
@@ -286,7 +289,8 @@ class Sonic:
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
                 + voice.chat(bool(self.on.talk.files))
-                + character.BODY_TOOL
+                + (voice.PAGES_TOOL if self.on.talk.writer else "")
+                + character.body_tool(definition)
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
                 + (prompts.ROOM if brief.many else "")
@@ -405,6 +409,7 @@ class Sonic:
                         and asks == self.asks
                         and not self.talk.waiting
                         and still is last
+                        and self.watching["turn"] != last["id"]  # (not asked for a page meanwhile: tool_used)
                         and not self.hearing
                         and self.on.attending
                     ):
@@ -505,6 +510,8 @@ class Sonic:
         """A tool called: one the conversation does at once (to move, to look, to step back), or (any other) to ask
         the expert, which takes its time beside the stream."""
         name = body.get("toolName")
+        if name == voice.CHANGE and (last := self.log.last_user()):
+            self.watching["turn"] = last["id"]  # it says it has asked, and has: not the expert, whom the watcher looks for
         found = await self.on.called(name, body.get("content"))
         if found is not None:
             await self.give(link, body["toolUseId"], found)

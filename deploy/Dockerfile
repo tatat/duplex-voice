@@ -9,7 +9,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc ./
 RUN npm ci
 COPY web ./
-COPY duplex_voice/room.json /src/duplex_voice/room.json
+COPY duplex_voice/pages /src/duplex_voice/pages
 RUN npm run build
 
 FROM voicevox/voicevox_engine:cpu-arm64-0.26.2@sha256:6cc4b90515e12c8a45f7f1a90a40e4e34be6ed8fe9c725035c98b112ae88289c

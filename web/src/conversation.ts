@@ -6,7 +6,7 @@ import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
 import type { ActivityEvent, Attachment, Present, Roster, Speakers } from "./protocol";
-import { RoomScene } from "./room/scene";
+import { Stage } from "./stage";
 import { Store } from "./store";
 
 export type StateName = "off" | "connecting" | "idle" | "hearing" | "thinking" | "speaking";
@@ -110,7 +110,7 @@ export class Conversation {
   // Chosen as the page opens, so that asking for the voices can wake the room's container on the Runtime.
   readonly room = (new URLSearchParams(location.search).get("room") || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)
     || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => (b % 36).toString(36)).join("");
-  readonly scene = new RoomScene();
+  readonly scene = new Stage();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
     turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], using: "", held: false, sending: 0,

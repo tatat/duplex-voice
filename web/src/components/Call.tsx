@@ -7,7 +7,7 @@ import type { Conversation, View } from "../conversation";
 import { Log } from "./Log";
 import { People } from "./People";
 
-// The room is drawn by hand, at every frame (room/scene.ts): this only gives it somewhere to be.
+// The room is a page of its own in a frame, which is not React's to draw (stage.ts): this only gives it somewhere to be.
 function Room({ c }: { c: Conversation }) {
   const room = useRef<HTMLDivElement>(null);
   useEffect(() => {

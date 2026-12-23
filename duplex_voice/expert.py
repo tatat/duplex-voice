@@ -58,6 +58,12 @@ _SCRIPTS = """
 - 計算、集計、グラフの作成、テキストでも画像でもないファイルの処理は run_script で行う。添付の id を files に渡すと in/ に置かれる。多くても4回まで。
 - スクリプトが OUT（実行ごとのディレクトリ、out/1 など）に書いたファイルは、そのままでは相手に見えない。相手に渡すものだけを attach_file の path で添付する。途中の結果や作り直す前のものは添付しない。作り直したときは、最後の実行のパスを渡す。"""
 
+_PAGES = """
+
+見えている場所とキャラクター:
+- 相手の画面には、話す係の体（小さな生きもの）とそのいる場所が見えている。相手がそれを別のものにしたい、作りたい、直したいと言ったときは、change_page で、それを作る係に頼む。頼む文には、相手の求めを落とさずに書く。
+- 作るのには数分かかり、できると相手の画面が変わる。頼んだら、頼んだことと、数分かかることを答える。"""
+
 WRITTEN = 20_000  # characters written in the chat at a time
 
 _SENTENCE = re.compile(r"[。！？!?]")
@@ -81,6 +87,18 @@ async def write_chat(markdown: str, tool_context: ToolContext) -> str:
     return "チャットに書いた。"
 
 
+@tool(context=True)
+async def change_page(request: str, tool_context: ToolContext) -> str:
+    """相手に見えている、話す係の体とそのいる場所を、作り変えるように頼む。作る係が数分かけて作り、できると相手の画面が変わる。
+
+    Args:
+        request: 何にしてほしいか、どう直してほしいか。相手の求めを落とさずに書く。
+    """
+    state = tool_context.invocation_state
+    state["note"]("ページを作る係に頼む")
+    return state["talk"].writer.ask(request)
+
+
 def tools(talk: Any = None) -> list[Any]:
     """What the expert may use: each a function, told of in its own words (its docstring). ``talk``: the conversation
     it answers in (Talk), which says what there is to use there: its chat, its files, somewhere to run scripts."""
@@ -91,6 +109,8 @@ def tools(talk: Any = None) -> list[Any]:
             usable += [files.read_file, files.attach_file]
             if talk.sandbox:
                 usable.append(sandbox.run_script)
+        if talk.writer:
+            usable.append(change_page)
     return usable
 
 
@@ -101,11 +121,14 @@ def _about(usable: list[Any]) -> str:
         + (_CHAT if write_chat in usable else "")
         + (_FILES if files.read_file in usable else "")
         + (_SCRIPTS if sandbox.run_script in usable else "")
+        + (_PAGES if change_page in usable else "")
     )
 
 
-def _model() -> AnthropicModel:
-    """Opus, through the process's client: wherever that goes (Anthropic's API, by key or federated; Bedrock)."""
+def _model(most: int = 16000, patience: float | None = None) -> AnthropicModel:
+    """Opus, through the process's client: wherever that goes (Anthropic's API, by key or federated; Bedrock).
+    ``most``: the tokens of one reply, thinking and what it writes for its tools with them. ``patience``: seconds a
+    request may take, where that is longer than the client's own (which is a voice's, waiting for an answer)."""
     params: dict[str, Any] = {"output_config": {"effort": "low"}}
     if llm.FALLBACK:  # Anthropic's own, and in beta: asked for as the plain messages API takes what it does not know
         params |= {
@@ -114,7 +137,8 @@ def _model() -> AnthropicModel:
         }
     # max_tokens: thinking counts toward it, and so does what it writes for its tools (a script, a page of the chat);
     # the prompt sets the reply's length
-    return AnthropicModel(client=llm.client(), model_id=llm.DEEP, max_tokens=16000, params=params)
+    client = llm.client().with_options(timeout=patience) if patience else llm.client()
+    return AnthropicModel(client=client, model_id=llm.DEEP, max_tokens=most, params=params)
 
 
 @contextlib.asynccontextmanager

@@ -49,7 +49,7 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
         room = ROOMS[key] = Room(key)
         room.direct = offers
         make = request.app.get("engine")  # the first pipeline: the voice in the app is its own, not one that reads for a model
-        session = Session(room, asked, request.app["args"], None if make else request.app.get("tts"), make, request.app.get("files"))
+        session = Session(room, asked, request.app["args"], None if make else request.app.get("tts"), make, request.app.get("files"), request.app.get("shelf"))
         room.task = asyncio.ensure_future(session.run())
     room.count += 1
     # Who signed in, where the page came with a token; else what the page calls itself.
