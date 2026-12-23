@@ -1,6 +1,6 @@
 # ログインと、ページから Runtime への直接接続
 
-AWS にデプロイした構成では、ページは自前のサーバーを経由しない。Cognito でログインし、取得したトークンを付けて AgentCore Runtime に直接接続する（[direct.ts](../web/src/direct.ts)）。ページは静的ファイルだけで構成され、任意の場所から配信できる。ただし HTTPS（ローカルなら localhost）での配信が必要。マイクと AudioWorklet は、セキュアコンテキストでしか使えないため。
+AWS にデプロイした構成では、ページは自前のサーバーを経由しない。Cognito でログインし、取得したトークンを付けて AgentCore Runtime に直接接続する（[direct.ts](../web/src/direct.ts)）。ページは静的ファイルだけで構成される。下の図と「ページ」の節のログインは、ページがユーザー名とパスワードを受け取る構成（`runtime.json` に `login` がない場合）のもので、この構成のページは任意の場所から配信できる。CloudFront のサイトから配信する構成は [site.md](site.md)。ただし HTTPS（ローカルなら localhost）での配信が必要。マイクと AudioWorklet は、セキュアコンテキストでしか使えないため。
 
 ```mermaid
 sequenceDiagram
@@ -28,8 +28,8 @@ sequenceDiagram
 
 ## ページ
 
-- **接続先の決定**：ページと同じ場所に `runtime.json`（リージョン、JWT 認証の Runtime の ARN、アプリクライアント ID）があれば、Runtime に直接接続する。なければ、ページを配信したサーバーに接続する（ローカルで動かす場合）。`scripts/build_page.sh` が、ページ一式と `runtime.json` を `build/page/` に生成する。
-- **ログイン**：ページが Cognito の `InitiateAuth`（`USER_PASSWORD_AUTH`）を直接呼び出す。トークンはそのタブの `sessionStorage` に保存し、期限が切れたらリフレッシュトークンで再取得する。有効期間は、アクセストークンが 60 分、リフレッシュトークンが 1 日。
+- **接続先の決定**：ページと同じ場所に `runtime.json`（リージョン、JWT 認証の Runtime の ARN、アプリクライアント ID）があれば、Runtime に直接接続する。なければ、ページを配信したサーバーに接続する（ローカルで動かす場合）。`scripts/build_page.sh` が、ページ一式と `runtime.json` を `build/page/` に生成する（`login` を常に含む）。
+- **ログイン**：`runtime.json` に `login` がない場合、ページが Cognito の `InitiateAuth`（`USER_PASSWORD_AUTH`）を直接呼び出す。`login` がある場合（CloudFront のサイトから配信する構成、[site.md](site.md)）は、Cognito のログイン画面を経由して認可コードで取得する。トークンはそのタブの `sessionStorage` に保存し、期限が切れたらリフレッシュトークンで再取得する。有効期間は、アクセストークンが 60 分、リフレッシュトークンが 1 日。
 - **声の一覧と部屋の状態**：`/invocations` をトークン付きで呼び出す（`op: speakers`）。部屋のセッションに送るため、部屋のコンテナを事前に起動する役割も兼ねる（[rooms.md](rooms.md)）。
 - **会話**：WebSocket の接続先は次の形式。
 
@@ -60,8 +60,6 @@ sequenceDiagram
 ## 未対応
 
 - **Entra ID**：Entra ID でログインし、Cognito がフェデレーションでトークンを発行する構成は未対応。現在は Cognito のユーザーで直接ログインする。
-- **ページの配信**：CloudFront と S3 での配信は未対応。現在はローカルから配信している。
-  - CloudFront に Entra ID の認証を付ける場合、その認証がトークンを HttpOnly のクッキーに保存すると、ページの JavaScript から読めない。対処は 2 通りある。ページでもう一度 Cognito のログイン（PKCE）を行う方法（Entra ID のセッションが残っていれば画面は出ない）と、認証済みの利用者にだけトークンを返す API を同じ CloudFront の配下に追加する方法。
 - **トークンの期限と接続**：Runtime がトークンを検証するのは接続時だけと推測している（未確認）。Sonic のストリームの更新はコンテナ内で完結するため、トークンは関係しない。ページが WebSocket を再接続するときは、その時点で有効なトークンを付ける。
 
 ## 参考

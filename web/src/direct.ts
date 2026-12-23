@@ -3,6 +3,9 @@
 // when the page is put out on its own (scripts/build_page.sh); served by this app's own server, it is not.
 //
 // runtime.json: {"region": "...", "runtime": "<the Runtime's ARN>", "client": "<the user pool's app client>"}
+// With "login" as well (the origin of the user pool's own sign-in page), the person signs in there and not in this
+// page: where the page is given out only to whoever has signed in already (deploy/terraform/site.tf), Cognito
+// knows them, and sends the browser back at once with a code, which is traded for the tokens (PKCE).
 
 import type { Speakers } from "./protocol";
 
@@ -10,6 +13,7 @@ export interface Runtime {
   region: string;
   runtime: string;
   client: string;
+  login?: string;
 }
 
 // Not there (this app's own server has none): null. There and not readable is a failure, told as one: taken for
@@ -20,6 +24,8 @@ export const directReady: Promise<Runtime | null> = fetch("runtime.json", { cach
     if (!response.ok) throw new Error(String(response.status));
     const config: Runtime = await response.json();
     if (!config.region || !config.runtime || !config.client) throw new Error("region, runtime, client");
+    if (config.login !== undefined && !/^https:\/\/[a-z0-9.-]+$/.test(config.login)) throw new Error("login");
+    await back(config).catch(() => {}); // (not traded: signed in again when a token is needed)
     return config;
   } catch (error) {
     throw new Error(`runtime.json を読めません（${error instanceof Error ? error.message : error}）`);
@@ -114,13 +120,87 @@ async function get(config: Runtime, had: Kept): Promise<string> {
       delete sessionStorage.cognito; // run out or taken back: sign in again
     }
   }
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    if (config.login) {
+      if (sessionStorage.cognitoFailed) {
+        delete sessionStorage.cognitoFailed; // (the next to ask tries again: opening the page again does)
+        return reject(new Error("サインインできません（ページを開き直してください）。"));
+      }
+      return void leave(config); // (nothing more is done here: the page is left)
+    }
     signIn(async (user, password) => {
       resolve(keep(await cognito(config, "InitiateAuth", {
         AuthFlow: "USER_PASSWORD_AUTH", ClientId: config.client, AuthParameters: { USERNAME: user.trim(), PASSWORD: password },
       })));
     });
   });
+}
+
+// ---- signing in at the user pool's own page
+
+interface Leaving {
+  state: string;
+  verifier: string;
+  from: string; // the page's own address in its site (its room is in it), which it is at again on the way back
+}
+
+const random = (bytes: number): string => url64(crypto.getRandomValues(new Uint8Array(bytes)));
+const url64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+// Where Cognito sends the browser back to: this page, without what it was asked with.
+const here = (): string => `${location.origin}/`;
+
+async function leave(config: Runtime): Promise<void> {
+  const leaving: Leaving = { state: random(16), verifier: random(48), from: location.pathname + location.search };
+  sessionStorage.cognitoLeaving = JSON.stringify(leaving);
+  const challenge = url64(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(leaving.verifier))));
+  const asked = new URLSearchParams({
+    response_type: "code", client_id: config.client, redirect_uri: here(), scope: "openid",
+    state: leaving.state, code_challenge: challenge, code_challenge_method: "S256",
+  });
+  location.assign(`${config.login}/oauth2/authorize?${asked}`);
+}
+
+// Back from the sign-in page with a code: the address is put back as it was before anything else reads it (the room
+// is in it), and the code kept to be traded once runtime.json says where.
+const returned: { code: string; verifier: string } | null = (() => {
+  const given = new URLSearchParams(location.search);
+  const code = given.get("code"), state = given.get("state");
+  if (!code && !given.has("error")) return null;
+  let leaving: Partial<Leaving> = {};
+  try {
+    leaving = JSON.parse(sessionStorage.cognitoLeaving || "{}");
+  } catch {
+    // nothing this tab kept
+  }
+  if (!state || leaving.state !== state || !leaving.verifier) {
+    // Not what this tab asked for: someone else sent the browser through the sign-in page and on to here (a
+    // browser that is signed in is given a code without being asked). It is not traded, and not left in the
+    // address either, which is passed on as the room's link.
+    for (const name of ["code", "state", "error", "error_description"]) given.delete(name);
+    history.replaceState(null, "", location.pathname + (given.size ? `?${given}` : ""));
+    return null;
+  }
+  delete sessionStorage.cognitoLeaving;
+  // (An address of this site's own: nothing that a browser would read as another's.)
+  history.replaceState(null, "", /^\/(?![\/\\])/.test(leaving.from || "") ? leaving.from : "/");
+  if (!code) sessionStorage.cognitoFailed = "1"; // refused there: told once, and not asked for over and over
+  return code ? { code, verifier: leaving.verifier } : null;
+})();
+
+/** The code is traded for the tokens. One that is no longer taken is let go: whoever needs a token is told once,
+ *  and goes to sign in again after. */
+async function back(config: Runtime): Promise<void> {
+  if (!config.login || !returned) return;
+  sessionStorage.cognitoFailed = "1"; // until the tokens are here: a code that is never taken is not asked for over and over
+  const response = await fetch(`${config.login}/oauth2/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", client_id: config.client, code: returned.code, redirect_uri: here(), code_verifier: returned.verifier }),
+  });
+  if (!response.ok) return;
+  const answer = await response.json();
+  keep({ AccessToken: answer.access_token, RefreshToken: answer.refresh_token, ExpiresIn: answer.expires_in });
+  delete sessionStorage.cognitoFailed;
 }
 
 function address(config: Runtime, path: string): string {
@@ -150,7 +230,9 @@ export async function directLogout(config: Runtime | null): Promise<void> {
   if (config && had.refresh) {
     await cognito(config, "RevokeToken", { ClientId: config.client, Token: had.refresh }).catch(() => {});
   }
-  location.reload();
+  // Signed in at the user pool's page, the browser is known there and to what gives this page out: both forget it.
+  if (config?.login) location.assign("signout");
+  else location.reload();
 }
 
 /** The conversation's socket. A browser cannot set headers on one, so the token goes as a subprotocol. */

@@ -25,7 +25,7 @@ import aiohttp
 
 from . import character
 from .speaker import Listener, Unsupported
-from .voice import PACES, chat
+from .voice import PACES, PAGES, chat
 
 SESSIONS = "https://api.openai.com/v1/live/sessions"
 KEYCHAIN = "duplex-voice-openai"
@@ -67,11 +67,11 @@ async def api_key() -> str:
     return _key
 
 
-def _config(model: str, voice: str, persona: str, pace: str, body: str, files: bool = False, pages: bool = False) -> dict:
+def _config(model: str, voice: str, persona: str, pace: str, body: str, files: bool = False) -> dict:
     """A session: who the voice is, and which voice."""
     return {
         "model": model,
-        "instructions": _INSTRUCTIONS.format(persona=persona, pace=PACES[pace]) + chat(files, pages) + body,
+        "instructions": _INSTRUCTIONS.format(persona=persona, pace=PACES[pace]) + chat(files) + PAGES + body,
         "audio": {"output": {"voice": voice}},
         "delegation": {"type": "client"},
     }
@@ -131,9 +131,7 @@ class Live:
             raise RuntimeError("OpenAI の API キーがサーバーに設定されていません")
         history, summary = self.on.told()
         talk = self.on.talk
-        session = _config(
-            self.args.live_model, brief.voice, brief.persona, self.args.pace, character.body(talk.body.definition), bool(talk.files), bool(talk.writer)
-        )
+        session = _config(self.args.live_model, brief.voice, brief.persona, self.args.pace, character.body(talk.body.definition), bool(talk.files))
         if summary:
             session["instructions"] += f"\n\nこの会話の、前のほうの覚え書き:\n{summary}"
         session["input"] = _input(history)

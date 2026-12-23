@@ -236,9 +236,7 @@ class Body:
     out from those by the page, the same on every one.
     """
 
-    def __init__(
-        self, send, history: list, note=None, page: pages.Page = pages.ROOM
-    ) -> None:  # (the conversation's history: what is not the creature's is passed over)
+    def __init__(self, send, history: list, note=None, *, page: pages.Page) -> None:  # (the conversation's history: what is not the creature's is passed over)
         # ``note(line, why)``: what was done, in words, as it is (``why``: Did's).
         self.send, self.history, self.note = send, history, note or (lambda line, why: None)
         self.began = time.monotonic()

@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from conftest import RUNTIME
 
 from duplex_voice import server
 
@@ -28,7 +29,7 @@ def test_with_nothing_asked_it_is_the_first_pipeline_on_this_machine():
 
 
 def test_a_runtime_listens_where_agentcore_asks():
-    args = server.arguments(["--sonic", "--runtime", "--port", "9000"])
+    args = server.arguments([*RUNTIME, "--port", "9000"])
     assert (args.host, args.port) == ("0.0.0.0", 8080)
 
 
@@ -83,12 +84,12 @@ def test_an_engine_is_started_where_the_address_says(capsys):
         ([], {"/ws/sonic"}, {"/ws", "/invocations", "/ping"}),
         (["--live"], {"/ws/sonic"}, {"/ws", "/invocations", "/ping"}),
         (["--sonic"], {"/ws/sonic"}, {"/ws", "/invocations", "/ping"}),
-        (["--sonic", "--runtime"], {"/ws/sonic", "/ws", "/ping", "/invocations"}, set()),
+        (RUNTIME, {"/ws/sonic", "/ws", "/ping", "/invocations"}, set()),
     ],
 )
-def test_only_the_engine_chosen_has_its_doors(argv, there, not_there):
+def test_only_the_engine_chosen_has_its_doors(argv, there, not_there, tmp_path):
     async def paths() -> set[str]:
-        app = server.application(server.arguments(argv))
+        app = server.application(server.arguments(["--pages", str(tmp_path), *argv]))
         return {route.resource.canonical for route in app.router.routes() if route.resource is not None}
 
     found = asyncio.run(paths())

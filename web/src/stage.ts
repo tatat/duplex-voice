@@ -12,9 +12,9 @@
 //   heard(turn, text, name)     what a person has said so far in a turn
 //   hush()                      the voice was cut off
 //
-// The frame is kept from this page, its storage and its cookies (sandbox). A page given out beside this one may run
-// scripts and nothing else: it is then of no origin at all. One written in a conversation is given out at an origin
-// of its own, and is left that origin, so that it may load its own files as any page does. The bubbles are this
+// The frame is kept from this page, its storage and its cookies (sandbox). The page in it is a conversation's own,
+// given out at another origin than this page's, and is left that origin, so that it may load its own files as any
+// page does. The bubbles are this
 // page's, and what is said stays out of the frame: the page in it is told that the voice speaks, and for how long,
 // not what it says.
 
@@ -90,7 +90,8 @@ export class Stage {
     this.frame?.remove();
     this.loaded = false;
     const frame = (this.frame = document.createElement("iframe"));
-    // (Left this page's origin, a page could reach all that this one can: only another's is left to it.)
+    // (Left this page's origin, a page could reach all that this one can: only another's is left to it. None is
+    // given out at this one, and the page's policy lets none in.)
     frame.setAttribute("sandbox", new URL(this.url).origin === location.origin ? "allow-scripts" : "allow-scripts allow-same-origin");
     frame.referrerPolicy = "no-referrer";
     frame.title = "声の主が過ごしている場所";

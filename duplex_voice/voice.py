@@ -20,5 +20,5 @@ ASKING_BUILDER = "自分の体と、いる場所を、作り変えるように�
 PAGES_TOOL = f"\n- 相手に見えているあなたの体と、いる場所は、作り変えられる。別のものにしてほしい、作ってほしい、見た目を直してほしい、最初の部屋に戻してほしいと言われたら、できたことにせず、黙って {ASK_BUILDER} を呼ぶ。呼んだら、頼んだことと、数分かかることを伝える。できたかどうかは look_around で確かめる。"
 
 
-def chat(files: bool, pages: bool = False) -> str:
-    return CHAT + (FILES if files else "") + (PAGES if pages else "")
+def chat(files: bool) -> str:
+    return CHAT + (FILES if files else "")

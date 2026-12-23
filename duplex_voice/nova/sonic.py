@@ -269,10 +269,9 @@ class Sonic:
         definition = self.talk.body.definition
         tools.append(wire.tool(character.NAME, character.description("自分の"), definition.schema()))
         tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
-        if self.talk.writer:
-            tools.append(
-                wire.tool(voice.ASK_BUILDER, voice.ASKING_BUILDER, {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]})
-            )
+        tools.append(
+            wire.tool(voice.ASK_BUILDER, voice.ASKING_BUILDER, {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]})
+        )
         await self._begin(
             link,
             {
@@ -295,7 +294,7 @@ class Sonic:
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
                 + voice.chat(bool(self.on.talk.files))
-                + (voice.PAGES_TOOL if self.on.talk.writer else "")
+                + voice.PAGES_TOOL
                 + character.body_tool(definition)
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
@@ -390,7 +389,7 @@ class Sonic:
                         ]
                     )[-6:]
                     try:
-                        kind, question = await unasked(recent, pages=bool(self.talk.writer))
+                        kind, question = await unasked(recent)
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
                         print(f"  (not watched: {error})", flush=True)
                         kind, question = "", ""

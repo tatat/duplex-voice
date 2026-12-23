@@ -48,14 +48,13 @@ class Session:
         asked: dict,
         args,
         tts,
+        shelf: pages.Shelf | pages.S3Shelf,
         make: Callable[[Listener], Speaker] | None = None,
         store: files.Store | None = None,
-        shelf: pages.Shelf | None = None,
     ) -> None:
         """``tts``: another voice that reads what Nova Sonic writes. ``make``: the engine, where it is neither Nova
         Sonic nor GPT-Live (the first pipeline, which the server puts together). ``store``: where the files attached
-        to the conversation are kept (None: none can be attached). ``shelf``: where pages written in conversations are
-        kept (None: the expert writes none)."""
+        to the conversation are kept (None: none can be attached). ``shelf``: where the conversations' pages are kept."""
         self.room, self.asked, self.args, self.tts = room, asked, args, tts
         # The engine, as the pages and the log are told of it.
         self.name = "パイプライン" if make else "GPT-Live" if self.args.live else "Nova Sonic"
@@ -102,6 +101,7 @@ class Session:
         digest_over, keep = (int(n) for n in os.environ.get("DUPLEX_SONIC_DIGEST", f"{DIGEST},{KEEP}").split(","))
         self.talk = Talk(
             self.room.send_json,
+            shelf,
             digest=(digest_over, keep),
             clock=lambda who: self.people[who].at() if who in self.people else 0.0,
             turns=transcript.seeded(),
@@ -111,7 +111,6 @@ class Session:
             store=store,
             room=self.room.key,
             sandbox=sandbox.Sandbox() if store and sandbox.enabled() else None,
-            shelf=shelf,
         )
         self.log, self.avatar, self.director = self.talk.log, self.talk.body, self.talk.director
         assert self.talk.memory
