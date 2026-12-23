@@ -384,7 +384,7 @@ class Sonic:
                         ]
                     )[-6:]
                     try:
-                        kind, question = await unasked(recent)
+                        kind, question = await unasked(recent, pages=bool(self.talk.writer))
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
                         print(f"  (not watched: {error})", flush=True)
                         kind, question = "", ""
@@ -414,8 +414,9 @@ class Sonic:
                         and self.on.attending
                     ):
                         self.watching["turn"], self.watching["wrote"] = last["id"], question
-                        print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
-                        self.on.tell(f"Haiku: the expert was not asked; putting the question to the voice again: {question}")
+                        whom = "the page's writer" if kind == "C" else "the expert"
+                        print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of {whom}, so put to the voice again: {question}", flush=True)
+                        self.on.tell(f"Haiku: {whom} was not asked; putting it to the voice again: {question}")
                         self.on.unasked(False)  # a question is put to it: what it says next is an answer
                         await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", question, interactive=True))
                     elif question:

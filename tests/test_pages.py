@@ -365,3 +365,46 @@ def test_the_voice_begins_again_for_a_new_page_once_nothing_is_going_on_or_is_to
 
     assert asyncio.run(go(True)) == ["renewed"]
     assert asyncio.run(go(False)) == ["あなたの体と、いる場所が変わった。あなたは水槽に住むタコ。泳ぐ、岩かげに隠れることができる。"]
+
+
+def test_the_watcher_takes_up_a_request_for_the_page_the_voice_said_it_passed_on_and_did_not(monkeypatch):
+    from duplex_voice import llm
+    from duplex_voice.nova import prompts, watcher
+
+    given: list[dict] = []
+    reports: list[dict] = []
+
+    class Messages:
+        async def create(self, **asked: Any) -> Any:
+            given.append(asked)
+            report = type("Block", (), {"type": "tool_use", "input": reports.pop(0)})()
+            return type("Response", (), {"content": [report]})()
+
+    monkeypatch.setattr(llm, "client", lambda: type("Client", (), {"messages": Messages()})())
+    turns = [{"role": "user", "text": "床にクッションを置いて"}, {"role": "assistant", "text": "あわせてお願いしておくね"}]
+    reports += [{"kind": "C", "question": "床にクッションを置いて"}] * 2
+    # Where no pages are written, the fast model is not told of it, and such a report is not taken up.
+    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("", "")
+    assert (
+        given[0]["system"] == prompts.WATCH
+        and given[0]["tools"] == [prompts.REPORT]
+        and "C" not in given[0]["tools"][0]["input_schema"]["properties"]["kind"]["enum"]
+    )
+    assert "作る係" not in given[0]["messages"][0]["content"]
+    # Where they are: taken up, the voice having said in so many words that it passed the request on.
+    assert asyncio.run(watcher.unasked(turns, pages=True)) == ("C", "床にクッションを置いて")
+    told = given[1]["system"]
+    assert prompts.WATCH_PAGES in told and prompts.WATCH_PAGES_WORDING in told and "次の A、B、C のどれかに" in told
+    assert told.index("B. 取りこぼし") < told.index("C. 作る係に頼んでいない") < told.index("A のときは")
+    assert given[1]["tools"][0]["input_schema"]["properties"]["kind"]["enum"] == ["none", "A", "B", "C"]
+    assert given[1]["messages"][0]["content"].endswith("user の最後の発言を、体と場所を作る係に頼んだか: いいえ")
+    assert prompts.REPORT["input_schema"]["properties"]["kind"]["enum"] == ["none", "A", "B"]  # type: ignore[index]
+    assert "作る係に頼むべきなのに" in given[1]["tools"][0]["description"]
+    # Not where the voice did not say so, nor where the last words are the user's; a request of a word or two is one.
+    reports += [{"kind": "C", "question": "床にクッションを置いて"}] * 2 + [{"kind": "C", "question": "猫に"}, {"kind": "A", "question": "猫に"}]
+    said = [{"role": "user", "text": "床にクッションを置いて"}, {"role": "assistant", "text": "クッションいいね"}]
+    assert asyncio.run(watcher.unasked(said, pages=True)) == ("", "")
+    assert asyncio.run(watcher.unasked([*turns, {"role": "user", "text": "お願いね"}], pages=True)) == ("", "")
+    short = [{"role": "user", "text": "猫にして"}, {"role": "assistant", "text": "頼んでおくね 待ってて"}]
+    assert asyncio.run(watcher.unasked(short, pages=True)) == ("C", "猫に")
+    assert asyncio.run(watcher.unasked(short, pages=True)) == ("", "")  # (a question for the expert is longer)

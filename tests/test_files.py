@@ -365,13 +365,13 @@ def test_the_watcher_reads_what_the_voice_said_around_something_written_as_one_a
             return type("Response", (), {"content": [report] if report else []})()
 
     monkeypatch.setattr(llm, "client", lambda: type("Client", (), {"messages": Messages()})())
-    assert asyncio.run(watcher.unasked(turns)) == ("", "")
+    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("", "")
     # What it reports is taken as before: a question let go by is; a promise is not, of an answer the expert was asked for.
     reports += [{"kind": "B", "question": "好きな食べ物を教えて"}, {"kind": "A", "question": "売上を、もう一度調べて"}]
-    assert asyncio.run(watcher.unasked(turns)) == ("B", "好きな食べ物を教えて")
-    assert asyncio.run(watcher.unasked(turns)) == ("", "")
+    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("B", "好きな食べ物を教えて")
+    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("", "")
     reports += [{"kind": "A", "question": "天気を、もう一度調べて"}]
-    assert asyncio.run(watcher.unasked([{"role": "user", "text": "明日の天気は"}, {"role": "assistant", "text": "いま調べてるところなのだ"}])) == (
+    assert asyncio.run(watcher.unasked([{"role": "user", "text": "明日の天気は"}, {"role": "assistant", "text": "いま調べてるところなのだ"}], pages=False)) == (
         "A",
         "天気を、もう一度調べて",
     )
