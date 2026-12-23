@@ -59,9 +59,35 @@ const pages = (): Plugin => ({
   },
 });
 
+// What the page as built may load and reach (index.html says only what its frame may hold, which is all a page
+// served from here while it is worked on can keep to): its own files, and nothing sent anywhere but where it came
+// from. (What a script that got into the page could still do is take the whole page somewhere else, with what it
+// read in the address: no policy holds a page where it is.) Whoever gives the page out adds to 'self' what it is set up to reach besides (server.py, build_page.sh).
+const POLICY = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self'",
+  "connect-src 'self'",
+  "frame-src 'self'",
+  "worker-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join("; ");
+
+const policy = (): Plugin => ({
+  name: "policy",
+  apply: "build",
+  transformIndexHtml(html) {
+    const held = `content="frame-src 'self'"`;
+    if (html.split(held).length !== 2) throw new Error("index.html does not say what its frame may hold");
+    return html.replace(held, `content="${POLICY}"`);
+  },
+});
+
 export default defineConfig({
   base: "./", // beside whatever address the page is put at (the server's root, a folder in a bucket)
-  plugins: [react(), pages()],
+  plugins: [react(), pages(), policy()],
   build: { outDir: "../duplex_voice/web", emptyOutDir: true },
   server: {
     proxy: { "/api": server, "/files": server, "/ws": { target: server, ws: true } },

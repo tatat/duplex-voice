@@ -212,19 +212,30 @@ async def _clips(app: web.Application, speaker: int):
         raise
 
 
-FRAMES = "frame-src 'self'"  # as the page says what its frame may hold (web/index.html)
+def allowed(page: str, more: dict[str, list[str]]) -> str:
+    """The page, with ``more`` added to what it says it may reach (its Content-Security-Policy: web/vite.config.ts):
+    for each directive, the origins besides its own. ValueError where the page does not say the directive."""
+    for directive, origins in more.items():
+        said = f"{directive} 'self'"
+        if origins and page.count(said) != 1:
+            raise ValueError(f"the page does not say {directive}")
+        page = page.replace(said, " ".join([said, *origins])) if origins else page
+    return page
 
 
 async def _index(request: web.Request) -> web.StreamResponse:
-    shelf = request.app.get("shelf")
-    if not shelf:
+    # The page reaches nothing but where it came from, and its frame holds its own pages and nothing else. With
+    # pages written in conversations, those too, at the origin they are given out at; with files in a bucket, the
+    # bucket, which the page posts to and reads from by itself.
+    shelf, kept = request.app.get("shelf"), request.app.get("files")
+    bucket = [kept.origin] if isinstance(kept, files.S3) else []
+    more = {"frame-src": [shelf.origin] if shelf else [], "connect-src": bucket, "img-src": bucket}
+    if not any(more.values()):
         return web.FileResponse(WEB / "index.html")
-    # The page lets its frame hold its own pages and nothing else (frame-src): with pages written in conversations,
-    # those too, at the origin they are given out at.
-    page = (WEB / "index.html").read_text()
-    if FRAMES not in page:
-        raise web.HTTPInternalServerError(text="the page does not say what its frame may hold: it is not given out with --pages")
-    return web.Response(text=page.replace(FRAMES, f"{FRAMES} {shelf.origin}"), content_type="text/html")
+    try:
+        return web.Response(text=allowed((WEB / "index.html").read_text(), more), content_type="text/html")
+    except ValueError as error:
+        raise web.HTTPInternalServerError(text=f"{error}: it is not given out with --pages or --files s3://") from None
 
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:

@@ -580,3 +580,20 @@ def test_a_bucket_of_pages_is_given_out_at_an_origin_that_is_named_whole():
         parsed()
     with pytest.raises(SystemExit):
         server.arguments(["--sonic", "--runtime", "--pages", "/tmp/pages"])
+
+
+def test_the_page_is_given_out_saying_what_it_may_reach_besides_where_it_came_from():
+    from duplex_voice import server
+
+    page = "<meta content=\"img-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'\">"
+    more = {"frame-src": ["https://pages.test"], "connect-src": ["https://b.s3.test"], "img-src": ["https://b.s3.test"]}
+    assert server.allowed(page, more) == (
+        "<meta content=\"img-src 'self' https://b.s3.test; connect-src 'self' https://b.s3.test; frame-src 'self' https://pages.test; base-uri 'none'\">"
+    )
+    assert server.allowed(page, {"frame-src": [], "connect-src": []}) == page
+    with pytest.raises(ValueError, match="connect-src"):
+        server.allowed("<meta content=\"frame-src 'self'\">", more)
+    # The page as it is built says each of them, once.
+    built = server.WEB / "index.html"
+    if built.is_file():
+        assert "https://pages.test" in server.allowed(built.read_text(), more)

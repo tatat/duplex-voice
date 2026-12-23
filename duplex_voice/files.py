@@ -243,8 +243,20 @@ class S3:
             # Signed as S3 asks of every region (SigV4), and for the bucket's own name in its region: an address a
             # browser is sent on from, it does not post a form to.
             region, profile = self._where
-            self._client = session(profile).client("s3", region_name=region, config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+            self._client = session(profile).client(
+                "s3", region_name=region, config=Config(signature_version="s3v4", s3={"addressing_style": "virtual", "us_east_1_regional_endpoint": "regional"})
+            )
         return self._client
+
+    @property
+    def origin(self) -> str:
+        """Where a page posts to and reads from: the bucket's own, as the addresses signed here have it."""
+        from urllib.parse import urlsplit
+
+        signed = urlsplit(self.client.generate_presigned_url("get_object", Params={"Bucket": self.bucket, "Key": "x"}))
+        if not (signed.hostname or "").startswith(f"{self.bucket}.s3"):  # (a name with dots in it is not given a host of its own)
+            raise ValueError(f"the bucket {self.bucket} has no address of its own (it is reached at {signed.netloc}, which is every bucket's)")
+        return f"{signed.scheme}://{signed.netloc}"
 
     def _name(self, key: str, incoming: bool = False) -> str:
         room, _, one = key.partition("/")

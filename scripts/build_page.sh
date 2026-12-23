@@ -25,21 +25,34 @@ REGION="$(output region)" RUNTIME="$(output jwt_runtime_arn)" CLIENT="$(output u
 (cd web && npm ci --silent && npm run --silent build)
 rm -rf "$OUT" && mkdir -p "$OUT"
 cp -R duplex_voice/web/. "$OUT/"
-# Where the site is (deploy/terraform/site.tf): the page signs in at the user pool's own page, and its frame may hold
-# the pages written in conversations, which pass through that sign-in page on their way in.
-SITE="$(cd deploy/terraform && terraform output -json site)"
-python3 - "$OUT" "$REGION" "$RUNTIME" "$CLIENT" "$SITE" <<'PY'
+# Where there is a site (deploy/terraform/site.tf), the page signs in at the user pool's own page, and its frame may
+# hold the pages written in conversations, which pass through that sign-in page on their way in.
+SITE="$(cd deploy/terraform && terraform output -json site)" FILES="$(output files_bucket)"
+python3 - "$OUT" "$REGION" "$RUNTIME" "$CLIENT" "$SITE" "$FILES" <<'PY'
 import json, pathlib, sys
 
-out, region, runtime, client, site = pathlib.Path(sys.argv[1]), *sys.argv[2:5], json.loads(sys.argv[5]).get("made")
+out, region, runtime, client, site, files = pathlib.Path(sys.argv[1]), *sys.argv[2:5], json.loads(sys.argv[5]).get("made"), sys.argv[6]
 config = {"region": region, "runtime": runtime, "client": client}
+# What the page reaches besides where it came from (its Content-Security-Policy: web/vite.config.ts): Cognito, the
+# Runtime, and the bucket of the conversations' files.
+bucket = f"https://{files}.s3.{region}.amazonaws.com"
+more = {
+    "connect-src": [f"https://cognito-idp.{region}.amazonaws.com", f"https://bedrock-agentcore.{region}.amazonaws.com", f"wss://bedrock-agentcore.{region}.amazonaws.com", bucket],
+    "img-src": [bucket],
+    "frame-src": [],
+}
 if site:
     config["login"] = site["login"]
-    index, frames = out / "index.html", "frame-src 'self'"
-    page = index.read_text()
-    if page.count(frames) != 1:
-        sys.exit("index.html does not say what its frame may hold")
-    index.write_text(page.replace(frames, f"{frames} {site['pages']} {site['login']}"))
+    more["connect-src"].append(site["login"])
+    more["frame-src"] += [site["pages"], site["login"]]
+index = out / "index.html"
+page = index.read_text()
+for directive, origins in more.items():
+    said = f"{directive} 'self'"
+    if origins and page.count(said) != 1:
+        sys.exit(f"index.html does not say {directive}")
+    page = page.replace(said, " ".join([said, *origins]))
+index.write_text(page)
 (out / "runtime.json").write_text(json.dumps(config))
 PY
 echo "$OUT: $(ls "$OUT" | wc -l | tr -d ' ') files, runtime.json included"

@@ -514,3 +514,15 @@ def test_files_go_through_a_runtime_only_in_a_bucket(capsys):
     with pytest.raises(SystemExit):
         arguments(["--sonic", "--files", "s3://a-bucket/a/../b"])
     assert "not a prefix" in capsys.readouterr().err
+
+
+def test_a_bucket_is_named_to_the_page_by_a_host_of_its_own_in_every_region(monkeypatch):
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "test")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    for region in ("ap-northeast-1", "us-east-1"):
+        store = files.S3.at("s3://a-bucket", region)
+        assert store.origin == f"https://a-bucket.s3.{region}.amazonaws.com"
+        assert store.door("room1/0123456789abcdef", "text/plain", "a.txt")["url"].startswith(store.origin)
+    with pytest.raises(ValueError, match="no address of its own"):
+        _ = files.S3.at("s3://a.dotted.bucket", "ap-northeast-1").origin
