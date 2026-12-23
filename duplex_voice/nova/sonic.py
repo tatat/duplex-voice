@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from .. import character, transcript, voice
+from .. import character, transcript, voice, writer
 from ..speaker import Listener, Unsupported
 from . import prompts, wire
 from .watcher import joined, unasked
@@ -242,6 +242,10 @@ class Sonic:
                 said = f"<system-reminder>What happened in the room before this: {'; '.join(turn['before'])}.</system-reminder>\n{said}"
             if turn["role"] == "user" and answered(index):
                 said += "\n<system-reminder>ask_expert was called for this, and the answer it brought was said.</system-reminder>"
+            if turn["role"] == "user" and turn.get("built"):
+                # The same of what was asked of whoever writes the page: told the words alone, a new stream takes
+                # saying that it has asked to be the asking.
+                said += f"\n<system-reminder>{voice.ASK_BUILDER} was called for this.</system-reminder>"
             if turn["role"] == "user" and (events := transcript.after(history, index)):
                 # Put with the user's words, as the note above is: a note in its own would be its to say again.
                 said += f"\n<system-reminder>What happened in the room after this: {'; '.join(events)}.</system-reminder>"
@@ -266,7 +270,9 @@ class Sonic:
         tools.append(wire.tool(character.NAME, character.description("自分の"), definition.schema()))
         tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
         if self.talk.writer:
-            tools.append(wire.tool(voice.CHANGE, voice.CHANGING, {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]}))
+            tools.append(
+                wire.tool(voice.ASK_BUILDER, voice.ASKING_BUILDER, {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]})
+            )
         await self._begin(
             link,
             {
@@ -511,9 +517,11 @@ class Sonic:
         """A tool called: one the conversation does at once (to move, to look, to step back), or (any other) to ask
         the expert, which takes its time beside the stream."""
         name = body.get("toolName")
-        if name == voice.CHANGE and (last := self.log.last_user()):
-            self.watching["turn"] = last["id"]  # it says it has asked, and has: not the expert, whom the watcher looks for
         found = await self.on.called(name, body.get("content"))
+        if name == voice.ASK_BUILDER and found and found.get("result") != writer.NOTHING and (last := self.log.last_user()):
+            # Asked of whoever writes the page, and taken (the turn is the last there is, as for the expert: expert).
+            self.watching["turn"] = last["id"]  # it says it has asked, and has: nothing for the watcher to take up
+            last["built"] = True  # a stream opened after this is told so: see begin
         if found is not None:
             await self.give(link, body["toolUseId"], found)
         elif name != prompts.LEAVE:

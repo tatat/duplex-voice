@@ -49,6 +49,7 @@ by the assistant passing them on (words heard by a speech recognizer: mend what 
 SAID = 12  # turns of the conversation it is shown with what is asked
 PATIENCE = 600.0  # seconds a request to the model may take: a file is a long reply
 TURNS = 60  # times it is asked for one piece of work, at most: a file each time, and more to put one right
+NOTHING = "何を頼むのかが書かれていない。"  # what whoever asks is told where nothing was asked
 MOST = 48_000  # tokens of one reply: a script of some size is one of them
 
 
@@ -69,7 +70,7 @@ class Writer:
     def ask(self, text: object) -> str:
         """Asked for something: begun, or put before it where it is at work. What whoever asked is told, at once."""
         if not isinstance(text, str) or not text.strip():
-            return "何を頼むのかが書かれていない。"
+            return NOTHING
         self.asked.append(text.strip())
         if self.busy:
             print(f"page       <- (meanwhile) {text.strip()}", flush=True)

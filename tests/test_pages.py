@@ -256,9 +256,9 @@ def test_whoever_writes_the_page_is_asked_from_the_talk_takes_in_what_is_asked_m
         monkeypatch.setattr(expert, "_model", lambda most=0, patience=None: fake)
         talk.heard("タコにしてほしいな")
         # Asked by the voice, through its tool: begun, and the voice goes on.
-        answer = await talk.used(voice.CHANGE, json.dumps({"request": "水槽に住むタコにして"}))
+        answer = await talk.used(voice.ASK_BUILDER, json.dumps({"request": "水槽に住むタコにして"}))
         assert answer and "数分かかる" in answer["result"] and talk.writer.busy
-        assert (await talk.used(voice.CHANGE, {"request": " "}))["result"] == "何を頼むのかが書かれていない。"  # type: ignore[index]
+        assert (await talk.used(voice.ASK_BUILDER, {"request": " "}))["result"] == "何を頼むのかが書かれていない。"  # type: ignore[index]
         await asyncio.wait_for(reached.wait(), 5)
         # Asked for more while it works (by the expert, as it happens): the same work takes it in at its next step.
         assert "追加で伝えた" in talk.writer.ask("貝も置いて")
@@ -318,16 +318,16 @@ def test_the_expert_hands_a_page_to_whoever_writes_it_and_has_no_way_without(tmp
         return "頼んだ。"
 
     monkeypatch.setattr(talk.writer, "ask", ask)
-    said, fake = answered(talk, monkeypatch, Reply([], stop="tool_use", content=[call("change_page", request="温泉のペンギンにして")]), Reply(["頼んだよ。"]))
+    said, fake = answered(talk, monkeypatch, Reply([], stop="tool_use", content=[call("ask_builder", request="温泉のペンギンにして")]), Reply(["頼んだよ。"]))
     assert said == ["頼んだよ。"] and asked == ["温泉のペンギンにして"]
-    assert fake.asked[0]["tools"] == ["write_chat", "change_page"] and "change_page" in fake.asked[0]["system"]
+    assert fake.asked[0]["tools"] == ["write_chat", "ask_builder"] and "ask_builder" in fake.asked[0]["system"]
     (result,) = results(fake.asked[1])
     assert result["content"][0]["text"] == "頼んだ。"
     # Without somewhere to keep pages, there is nobody to write one: neither the expert nor the voice is given the way.
     plain = Talk(talk.send, room="room1")
     _, fake = answered(plain, monkeypatch, Reply(["はい。"]))
     assert fake.asked[0]["tools"] == ["write_chat"] and "見えている場所" not in fake.asked[0]["system"]
-    assert plain.writer is None and asyncio.run(plain.used(voice.CHANGE, {"request": "x"})) is None
+    assert plain.writer is None and asyncio.run(plain.used(voice.ASK_BUILDER, {"request": "x"})) is None
 
 
 def test_the_voice_begins_again_for_a_new_page_once_nothing_is_going_on_or_is_told_where_it_cannot():
@@ -365,6 +365,41 @@ def test_the_voice_begins_again_for_a_new_page_once_nothing_is_going_on_or_is_to
 
     assert asyncio.run(go(True)) == ["renewed"]
     assert asyncio.run(go(False)) == ["あなたの体と、いる場所が変わった。あなたは水槽に住むタコ。泳ぐ、岩かげに隠れることができる。"]
+
+
+def test_a_request_the_voice_passes_on_is_marked_on_the_turn_it_was_asked_in_and_one_with_nothing_in_it_is_not(tmp_path):
+    from duplex_voice.nova.sonic import Sonic
+
+    async def go() -> None:
+        talk, _ = talk_with(tmp_path)
+        assert talk.writer
+        talk.writer._work = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+        turns = [
+            {"role": "user", "id": 1, "text": "こんにちは"},
+            {"role": "assistant", "id": 2, "text": "やあ"},
+            {"role": "user", "id": 3, "text": "壁を水色にして"},
+        ]
+        given: list[dict] = []
+
+        class Stub:
+            def __init__(self) -> None:
+                self.watching = {"turn": 0}
+
+            log = type("Log", (), {"last_user": lambda self: turns[2]})()
+            on = type("On", (), {"called": staticmethod(talk.used)})()
+
+            async def give(self, link: Any, use: str, found: dict) -> None:
+                given.append(found)
+
+        stub = Stub()
+        await Sonic.tool_used(stub, None, {"toolName": voice.ASK_BUILDER, "toolUseId": "t1", "content": json.dumps({"request": " "})})  # type: ignore[arg-type]
+        assert given[-1] == {"result": "何を頼むのかが書かれていない。"} and stub.watching["turn"] == 0 and "built" not in turns[2]
+        await Sonic.tool_used(stub, None, {"toolName": voice.ASK_BUILDER, "toolUseId": "t2", "content": json.dumps({"request": "壁を水色に"})})  # type: ignore[arg-type]
+        assert "数分かかる" in given[-1]["result"] and stub.watching["turn"] == 3
+        assert [turn.get("built") for turn in turns] == [None, None, True]
+        await talk.close()
+
+    asyncio.run(go())
 
 
 def test_the_watcher_takes_up_a_request_for_the_page_the_voice_said_it_passed_on_and_did_not(monkeypatch):

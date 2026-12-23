@@ -670,6 +670,14 @@ def test_a_voice_that_moves_the_creature_with_haiku_has_what_it_names_and_is_tol
             "<system-reminder>What happened in the room after this: the creature went to the kitchen to make tea.</system-reminder>"
         )
         assert (await session.script())[0]["text"] == "いまどこにいる？\nevent (before this): to begin with, the creature went to the sofa to read a book"
+        # And that whoever writes the page was asked, with the words of the user's it was asked for.
+        assert not any("ask_builder" in said for said in past)
+        last = session.sonic.log.last_user()
+        assert last and last["text"] == "外はどう？"
+        last["built"] = True  # (as tool_used leaves it: test_pages)
+        await session.sonic.connect(session.history_of(session.turns), "")
+        past = [event["textInput"]["content"] for event in opened[-1].sent if "textInput" in event and event["textInput"]["contentName"].startswith("past-")]
+        assert [said.split("\n")[0] for said in past if "<system-reminder>ask_builder was called for this.</system-reminder>" in said] == ["外はどう？"]
         told = session.history_of(session.turns)
         session.talk.history.append(
             character.Did(time.monotonic(), "do", {"what": "doze"}, "whim")

@@ -61,7 +61,7 @@ _SCRIPTS = """
 _PAGES = """
 
 見えている場所とキャラクター:
-- 相手の画面には、話す係の体（小さな生きもの）とそのいる場所が見えている。相手がそれを別のものにしたい、作りたい、直したいと言ったときは、change_page で、それを作る係に頼む。頼む文には、相手の求めを落とさずに書く。
+- 相手の画面には、話す係の体（小さな生きもの）とそのいる場所が見えている。相手がそれを別のものにしたい、作りたい、直したいと言ったときは、ask_builder で、それを作る係に頼む。頼む文には、相手の求めを落とさずに書く。
 - 作るのには数分かかり、できると相手の画面が変わる。頼んだら、頼んだことと、数分かかることを答える。"""
 
 WRITTEN = 20_000  # characters written in the chat at a time
@@ -88,7 +88,7 @@ async def write_chat(markdown: str, tool_context: ToolContext) -> str:
 
 
 @tool(context=True)
-async def change_page(request: str, tool_context: ToolContext) -> str:
+async def ask_builder(request: str, tool_context: ToolContext) -> str:
     """相手に見えている、話す係の体とそのいる場所を、作り変えるように頼む。作る係が数分かけて作り、できると相手の画面が変わる。
 
     Args:
@@ -110,7 +110,7 @@ def tools(talk: Any = None) -> list[Any]:
             if talk.sandbox:
                 usable.append(sandbox.run_script)
         if talk.writer:
-            usable.append(change_page)
+            usable.append(ask_builder)
     return usable
 
 
@@ -121,7 +121,7 @@ def _about(usable: list[Any]) -> str:
         + (_CHAT if write_chat in usable else "")
         + (_FILES if files.read_file in usable else "")
         + (_SCRIPTS if sandbox.run_script in usable else "")
-        + (_PAGES if change_page in usable else "")
+        + (_PAGES if ask_builder in usable else "")
     )
 
 

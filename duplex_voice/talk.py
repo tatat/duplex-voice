@@ -267,7 +267,7 @@ class Talk:
             else:
                 print(f"  (do_action with nothing to do: {content})", flush=True)
             return self.seen()
-        if name == voice.CHANGE and self.writer:
+        if name == voice.ASK_BUILDER and self.writer:
             try:
                 given = json.loads(content) if isinstance(content, str) else content
             except ValueError:
