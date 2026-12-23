@@ -254,6 +254,22 @@ resource "aws_cloudfront_response_headers_policy" "pages" {
   }
 }
 
+# The app's page is come back to with a code in its address (web/src/direct.ts): what it asks for then does not
+# say where from.
+resource "aws_cloudfront_response_headers_policy" "app" {
+  count = local.site ? 1 : 0
+  name  = "duplex-voice-app"
+  security_headers_config {
+    content_type_options {
+      override = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+  }
+}
+
 data "aws_cloudfront_cache_policy" "none" {
   count = local.site ? 1 : 0
   name  = "Managed-CachingDisabled"
@@ -284,7 +300,8 @@ resource "aws_cloudfront_distribution" "site" {
     cache_policy_id        = data.aws_cloudfront_cache_policy.none[0].id # what is given out depends on who asks
     compress               = true
     # The inner site's pages are written in conversations: answered with what this app's own server gives them.
-    response_headers_policy_id = each.key == "inner" ? aws_cloudfront_response_headers_policy.pages[0].id : null
+    # The app's page: see the policy.
+    response_headers_policy_id = each.key == "inner" ? aws_cloudfront_response_headers_policy.pages[0].id : aws_cloudfront_response_headers_policy.app[0].id
 
     lambda_function_association {
       event_type = "viewer-request"

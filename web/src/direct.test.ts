@@ -6,8 +6,12 @@ const store: Record<string, string> = {};
 vi.stubGlobal("sessionStorage", store);
 // runtime.json is asked for as the module is loaded; then Cognito, as each test has it answer.
 const cognito = vi.fn<(body: { AuthFlow: string }) => Promise<Response>>();
+const asked: string[] = [];
+let runtime: object | null = null; // what runtime.json says (null: there is none)
 vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-  if (url === "runtime.json") return new Response("", { status: 404 });
+  asked.push(url);
+  if (url === "runtime.json") return runtime ? new Response(JSON.stringify(runtime)) : new Response("", { status: 404 });
+  if (url.endsWith("/oauth2/token")) return new Response("{}", { status: 400 });
   return cognito(JSON.parse(String(init?.body)));
 }));
 
@@ -19,6 +23,26 @@ vi.stubGlobal("history", { replaceState: (_state: unknown, _title: string, to: s
 
 const { onSignIn, token } = await import("./direct");
 expect(put).toEqual(["/index.html?room=r1"]);
+
+test("a code this tab did not ask for is taken out of the address, and not traded", async () => {
+  runtime = { ...CONFIG, login: "https://auth.test" };
+  store.cognitoLeaving = JSON.stringify({ state: "mine", verifier: "v", from: "/" });
+  for (const [search, left] of [
+    ["?room=r3&code=theirs&state=theirs", "/?room=r3"],
+    ["?code=theirs", "/"],
+    ["?code=theirs&state=", "/"],
+    ["?error=access_denied&room=r3", "/?room=r3"],
+  ] as const) {
+    vi.resetModules();
+    put.length = asked.length = 0;
+    vi.stubGlobal("location", { origin: "https://app.test", pathname: "/", search, assign: () => {} });
+    await (await import("./direct")).directReady;
+    expect(put).toEqual([left]);
+    expect(asked).toEqual(["runtime.json"]);
+  }
+  expect(JSON.parse(store.cognitoLeaving!).state).toBe("mine"); // (what this tab is waiting for is still its own)
+  runtime = null;
+});
 expect(store.cognitoLeaving).toBeUndefined();
 const CONFIG = { region: "ap-northeast-1", runtime: "arn:runtime", client: "client" };
 const granted = (access: string) => new Response(JSON.stringify({ AuthenticationResult: { AccessToken: access, RefreshToken: "r2", ExpiresIn: 3600 } }));

@@ -161,18 +161,25 @@ async function leave(config: Runtime): Promise<void> {
 }
 
 // Back from the sign-in page with a code: the address is put back as it was before anything else reads it (the room
-// is in it), and the code kept to be traded once runtime.json says where. A code that is not this tab's own is let go.
+// is in it), and the code kept to be traded once runtime.json says where.
 const returned: { code: string; verifier: string } | null = (() => {
   const given = new URLSearchParams(location.search);
   const code = given.get("code"), state = given.get("state");
-  if (!state || !(code || given.get("error"))) return null;
+  if (!code && !given.has("error")) return null;
   let leaving: Partial<Leaving> = {};
   try {
     leaving = JSON.parse(sessionStorage.cognitoLeaving || "{}");
   } catch {
     // nothing this tab kept
   }
-  if (leaving.state !== state || !leaving.verifier) return null;
+  if (!state || leaving.state !== state || !leaving.verifier) {
+    // Not what this tab asked for: someone else sent the browser through the sign-in page and on to here (a
+    // browser that is signed in is given a code without being asked). It is not traded, and not left in the
+    // address either, which is passed on as the room's link.
+    for (const name of ["code", "state", "error", "error_description"]) given.delete(name);
+    history.replaceState(null, "", location.pathname + (given.size ? `?${given}` : ""));
+    return null;
+  }
   delete sessionStorage.cognitoLeaving;
   // (An address of this site's own: nothing that a browser would read as another's.)
   history.replaceState(null, "", /^\/(?![\/\\])/.test(leaving.from || "") ? leaving.from : "/");
