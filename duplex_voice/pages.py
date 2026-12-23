@@ -21,6 +21,7 @@ import json
 import math
 import re
 import secrets
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -406,6 +407,27 @@ class Draft:
             if path.is_file() and (FILE.fullmatch(path.name) or (path.name == NOTES and NOTES not in self.names())):
                 self.write(path.name, path.read_text())
 
+    def reset(self) -> None:
+        """The draft is the page the app comes with again: whatever was written is gone from it, its notes too. What
+        has been shown stays as it was."""
+        # Made beside the draft and put in its place whole: whatever lies in the old one goes with it, and the old
+        # one stays as it was where the new cannot be made.
+        fresh, old = self.home / "draft.new", self.home / "draft.old"
+        for left in (fresh, old):
+            if left.is_symlink() or left.is_file():
+                left.unlink()
+            shutil.rmtree(left, ignore_errors=True)
+        fresh.mkdir(parents=True)
+        for path in sorted(START.iterdir()):
+            if path.is_file() and (FILE.fullmatch(path.name) or path.name == NOTES):
+                (fresh / path.name).write_text(path.read_text())
+        if self.dir.is_symlink() or self.dir.exists():
+            self.dir.rename(old)
+        fresh.rename(self.dir)
+        if old.is_symlink():
+            old.unlink()
+        shutil.rmtree(old, ignore_errors=True)
+
     def show(self) -> Page:
         """The draft as it is, as a page to show; Unfit, with what is wrong, where it cannot be shown."""
         names = self.names(notes=False)
@@ -586,6 +608,19 @@ async def edit_page_file(name: str, old: str, new: str, tool_context: ToolContex
         return f"Not changed: {error}"
     tool_context.invocation_state["note"](f"ページを直す（{name}）")
     return "Changed."
+
+
+@tool(context=True)
+async def reset_page(tool_context: ToolContext) -> str:
+    """Put the page back to the one the app comes with (the small room and the round creature): every file of the
+    draft is replaced by that page's, notes.md too. Nobody sees it until show_page."""
+    draft = _draft(tool_context)
+    try:
+        draft.reset()
+    except OSError as error:
+        return f"Not put back, and the draft is as it was: {error}"
+    tool_context.invocation_state["note"]("ページを初期の部屋に戻す")
+    return f"Put back. What you remember of the files no longer holds: the files there are {', '.join(draft.names())}, as the app comes with them."
 
 
 @tool(context=True)

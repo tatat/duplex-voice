@@ -17,7 +17,7 @@ PAGES = "\n- 相手に見えているあなたの体と、いる場所は、裏�
 # The same, for a voice that has a tool for it (Nova Sonic).
 ASK_BUILDER = "ask_builder"
 ASKING_BUILDER = "自分の体と、いる場所を、作り変えるように頼む。相手の頼みを request に落とさずに書く。作るのには数分かかり、できると相手の画面が変わる。作っている途中の追加の頼みも、これで伝える。"
-PAGES_TOOL = f"\n- 相手に見えているあなたの体と、いる場所は、作り変えられる。別のものにしてほしい、作ってほしい、見た目を直してほしいと言われたら、できたことにせず、黙って {ASK_BUILDER} を呼ぶ。呼んだら、頼んだことと、数分かかることを伝える。できたかどうかは look_around で確かめる。"
+PAGES_TOOL = f"\n- 相手に見えているあなたの体と、いる場所は、作り変えられる。別のものにしてほしい、作ってほしい、見た目を直してほしい、最初の部屋に戻してほしいと言われたら、できたことにせず、黙って {ASK_BUILDER} を呼ぶ。呼んだら、頼んだことと、数分かかることを伝える。できたかどうかは look_around で確かめる。"
 
 
 def chat(files: bool, pages: bool = False) -> str:

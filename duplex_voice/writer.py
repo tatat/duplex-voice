@@ -27,13 +27,19 @@ PROMPT = """You write the page that the people in a voice conversation see besid
 talk with, and the place it lives in. You are asked from that conversation, in Japanese, by the person's own words or
 by the assistant passing them on (words heard by a speech recognizer: mend what it misheard by what is meant).
 
-- Do what is asked: a change to the page there is, or another page. Read `notes.md` and the files you need first,
-  where you do not remember them.
+- The page as it is now is where you start from, whatever is asked. Take what is asked as the present place and
+  creature taken one step further: make the change that does it, and leave as it is everything that was not spoken
+  of, what was asked for earlier included. Read `notes.md` and the files you need first, where you do not remember
+  them.
 - The draft is never empty. It begins as the page the app comes with: a small room in three dimensions (three.js)
-  and a round creature in it, both built from data, with `notes.md` saying how. Change what there is: a piece of
-  furniture, a colour, the creature's looks, something more to do, each where its notes say. Where another place
-  or creature altogether is asked, keep what serves and rewrite the rest. Stay in three dimensions unless asked
-  otherwise.
+  and a round creature in it, both built from data, with `notes.md` saying how and where each kind of change goes.
+- Where another place or creature altogether is asked, that too is made out of the present page: keep how it is
+  built (the data, the code that draws from it, three dimensions) and replace in the data what was asked to be
+  another: the place, the creature, or both, and not the one that was not spoken of. Write a part anew only where what is there cannot be made into what is asked.
+- Asked to put everything back as it was to begin with (the first room, the default), call reset_page, then
+  show_page. Asked for that and something more, reset first and make the change from there. reset_page undoes
+  all there is: where a part only is to go back (the room, and not the creature as it now is), change that part
+  back yourself instead.
 - With what is asked you are given the last of the conversation as it was written down. The person's own words
   there say what is wanted; what you are asked is the assistant's wording of it, often shorter and often begun
   before the person had finished. Go by the conversation.
@@ -101,7 +107,7 @@ class Writer:
         agent = Agent(
             model=expert._model(MOST, PATIENCE),
             system_prompt=PROMPT.format(guide=pages.guide()),
-            tools=[pages.read_page_file, pages.write_page_file, pages.edit_page_file, pages.show_page],
+            tools=[pages.read_page_file, pages.write_page_file, pages.edit_page_file, pages.reset_page, pages.show_page],
             callback_handler=None,
             # Its conversation grows by every file it writes and reads: the oldest of it is put in fewer words when it
             # nears what the model takes, and dropped where that is not enough. The files stay, and its notes: what is

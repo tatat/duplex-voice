@@ -49,6 +49,18 @@ def test_a_draft_begins_as_the_page_the_app_comes_with_and_can_be_shown_as_it_is
     draft.write("plan.js", "const PLAN = {};")
     draft.begin()
     assert draft.read("plan.js") == "const PLAN = {};"
+    # Put back: the page and its notes are the app's again, and whatever else lay there is gone. What was shown stays.
+    draft.write("extra.js", "x")
+    draft.write("notes.md", "# changed")
+    changed = draft.show()
+    (draft.dir / "link.js").symlink_to(tmp_path / "key")
+    (draft.dir / "stray").mkdir()
+    draft.reset()
+    assert sorted(path.name for path in draft.dir.iterdir()) == ["creature.js", "definition.json", "index.html", "notes.md", "plan.js", "room.js"]
+    assert all(draft.read(name) == (pages.START / name).read_text() for name in draft.names())
+    assert changed.url.endswith("/2/index.html") and (draft.home / "2" / "plan.js").read_text() == "const PLAN = {};"
+    assert (draft.home / "2" / "extra.js").read_text() == "x" and (shown / "plan.js").read_text() == (pages.START / "plan.js").read_text()
+    assert sorted(path.name for path in draft.home.iterdir()) == ["1", "2", "draft"] and draft.show().url.endswith("/3/index.html")
     other = pages.Draft(draft.shelf, "room2")
     other.write("notes.md", "# mine")
     other.begin()
@@ -266,7 +278,7 @@ def test_whoever_writes_the_page_is_asked_from_the_talk_takes_in_what_is_asked_m
         assert talk.writer.work
         await asyncio.wait_for(talk.writer.work, 5)
         first = fake.asked[0]
-        assert first["tools"] == ["read_page_file", "write_page_file", "edit_page_file", "show_page"]
+        assert first["tools"] == ["read_page_file", "write_page_file", "edit_page_file", "reset_page", "show_page"]
         assert "## definition.json" in first["system"] and "notes.md" in first["system"] and "{three}" not in first["system"]
         begun = first["messages"][0]["content"][0]["text"]
         assert "The conversation, its last turns:\nperson: タコにしてほしいな" in begun
