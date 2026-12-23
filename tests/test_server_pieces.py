@@ -8,18 +8,18 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
-from duplex_voice import character, live, probe, remote, server
+from duplex_voice import character, live, pages, probe, remote, server
 
 
 def test_only_moves_the_page_knows_are_passed_on():
-    act = character.ACTS[0]
-    assert character.event({"do": act, "go": "kitchen"}) == {"type": "character", "do": act}
-    assert character.WHERE["tea"] == "kitchen" and character.WHERE["face"] == "front"  # what is done says where
-    assert character.event({"do": act, "expression": "neutral"}) == {"type": "character", "do": act}  # no face named
-    assert character.event({"expression": "neutral"}) is None
+    room = pages.ROOM.definition
+    assert character.event(room, {"do": "tea", "go": "kitchen"}) == {"type": "character", "do": {"what": "tea"}}
+    assert character.event(room, {"do": "tea", "expression": "neutral"}) == {"type": "character", "do": {"what": "tea"}}  # not a face there is
+    assert character.event(room, '{"expression": "happy"}') == {"type": "character", "expression": {"as": "happy"}}
+    assert character.event(room, {"expression": "neutral"}) is None
     given: Any
     for given in ({"do": []}, {"do": {"a": 1}}, {"do": 3, "expression": None}, {"do": "nothing"}, {"go": "kitchen"}, [], "not json", '["a"]'):
-        assert character.event(given) is None
+        assert character.event(room, given) is None
 
 
 def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
@@ -28,7 +28,7 @@ def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
         told: list[dict] = []
         gate = asyncio.Event()
 
-        async def direct(turns):
+        async def direct(turns, definition):
             asked.append(turns[-1]["text"])
             await gate.wait()
             return {"type": "character", "do": turns[-1]["text"]}
@@ -39,7 +39,7 @@ def test_a_move_that_could_not_be_told_does_not_come_back_later(monkeypatch):
             told.append(event)
 
         monkeypatch.setattr(character, "direct", direct)
-        director = character.Director(send)
+        director = character.Director(send, lambda: pages.ROOM.definition)
         director.said([{"role": "assistant", "text": "first"}], 1)
         director.said([{"role": "assistant", "text": "second"}], 1)  # said meanwhile: looked at next
         gate.set()
@@ -353,7 +353,7 @@ def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
         told: list[dict] = []
         ended: list[str] = []
 
-        async def direct(turns):
+        async def direct(turns, definition):
             asked.append(turns[-1]["text"])
             try:
                 await asyncio.Event().wait()
@@ -364,7 +364,7 @@ def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):
             told.append(event)
 
         monkeypatch.setattr(character, "direct", direct)
-        director = character.Director(send)
+        director = character.Director(send, lambda: pages.ROOM.definition)
         director.said([{"role": "assistant", "text": "first"}], 1)
         director.said([{"role": "assistant", "text": "second"}], 1)  # waiting behind the first
         await asyncio.sleep(0)
@@ -425,7 +425,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
     class Session:
         """Stands in for the conversation: goes on until it is cancelled."""
 
-        def __init__(self, room, asked, args, tts, make, store) -> None:
+        def __init__(self, room, asked, args, tts, make, store, shelf) -> None:
             self.room = room
 
         async def run(self) -> None:

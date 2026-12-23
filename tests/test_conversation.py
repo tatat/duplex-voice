@@ -71,7 +71,7 @@ class Room:
         return [what[1] for what in self.got if what[0] == "voice"]
 
     def creature(self) -> list[dict]:
-        return [m for m in self.pages if m.get("type") == "character.state"]
+        return [m["event"] for m in self.pages if m.get("type") == "stage.event" and m["event"]["kind"] == "op"]
 
 
 class Recognizer:
@@ -126,7 +126,7 @@ def written(monkeypatch):
         for delta in reply["deltas"]:
             yield delta
 
-    async def direct(turns):  # Haiku, asked what the creature should do on what is said: by default, nothing
+    async def direct(turns, definition):  # Haiku, asked what the creature should do on what is said: by default, nothing
         reply.setdefault("directed", []).append(turns)
         return reply.get("move")
 
@@ -179,7 +179,7 @@ def test_a_turn_is_answered_a_phrase_at_a_time_and_its_words_are_said_as_a_page_
 
 def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(written):
     async def scenario():
-        written["move"] = {"type": "character", "do": "tea"}
+        written["move"] = {"type": "character", "do": {"what": "tea"}}
         made, room = await begun(Recognizer())
         talk = room.talk
         of = lambda kind: [event for event in talk.body.history if isinstance(event, kind)]  # noqa: E731
@@ -187,7 +187,10 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
         await turn(made)
         assert of(character.Heard) and not of(character.Said)  # spoken to: when is kept, for how long it stays at what it went to do
         # The model is told where its body is, with what was said; what is kept of the conversation is the words alone.
-        assert written["told"][-1]["content"] == "今日はいい天気だね\n<system-reminder>Your body now: at the sofa; doing: read a book</system-reminder>"
+        assert (
+            written["told"][-1]["content"]
+            == "今日はいい天気だね\n<system-reminder>What your body did last: the creature went to the sofa to read a book</system-reminder>"
+        )
         assert made.history[-1] == {"role": "user", "content": "今日はいい天気だね"} and talk.turns[-1]["text"] == "今日はいい天気だね"
         unit = room.units()[0]
         count = len(room.creature())  # nothing said yet, as far as a page has played
@@ -199,9 +202,9 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
             while talk.director.busy:
                 await asyncio.sleep(0)
         told = room.creature()
-        assert len(told) > count and (told[-1]["to"], told[-1]["act"], told[-1]["why"]) == ("kitchen", "tea", "said")
+        assert len(told) > count and (told[-1]["name"], told[-1]["args"], told[-1]["why"]) == ("do", {"what": "tea"}, "said")
         assert [t["text"] for t in written["directed"][0]] == ["今日はいい天気だね", "そうだね。"]
-        assert talk.events()[id(talk.turns[-1])] == ["the creature headed to the kitchen to make tea"]
+        assert talk.events()[id(talk.turns[-1])] == ["the creature went to the kitchen to make tea"]
         # A piece of a phrase that comes without words (the rest of one being made) is nothing said.
         made.units[99] = ""
         made.played(99, False)
@@ -216,7 +219,7 @@ def test_the_creature_goes_on_with_what_it_is_doing_as_the_conversation_goes(wri
             async with asyncio.timeout(2):
                 while room.creature()[-1]["why"] != "asked":
                     await asyncio.sleep(0)
-            assert room.creature()[-1]["to"] == "desk" and talk.waiting == 1
+            assert room.creature()[-1]["args"] == {"what": "research"} and talk.waiting == 1
         assert not talk.waiting and not talk.body.thinking
         await made.close()
         await talk.close()
@@ -267,7 +270,7 @@ def test_what_it_is_told_goes_to_the_model_with_the_next_turn_and_is_known_from_
         made, room = await begun(Recognizer())
         await made.tell("部屋にもう 1 人入ってきた。")
         await turn(made)
-        assert written["told"][-1]["content"].endswith("doing: read a book\n部屋にもう 1 人入ってきた。</system-reminder>")
+        assert written["told"][-1]["content"].endswith("to read a book\n部屋にもう 1 人入ってきた。</system-reminder>")
         assert not made.notes  # given with a turn that was taken
         await turn(made)
         assert "入ってきた" not in written["told"][-1]["content"]

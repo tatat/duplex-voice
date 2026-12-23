@@ -88,7 +88,7 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         memory, _ = make(log)
         await memory.digest()
         log.history.extend(talk(8).turns[:6])
-        log.history.append("the creature headed to the kitchen to make tea")  # after the last turn, which is said back to the one before
+        log.history.append("the creature went to the kitchen to make tea")  # after the last turn, which is said back to the one before
         log.history.extend(talk(4).turns[:3])
         await memory.digest()
         # All but the last three, and on to the next turn of a user's: a new stream is told the rest from one, so
@@ -96,7 +96,7 @@ def test_the_next_notes_go_on_from_the_last(haiku):
         assert (memory.text, memory.upto) == ("二回目", 13) and log.between()[id(log.turns[12])] and log.turns[13]["role"] == "user"
         asked = fake.asked[1]["messages"][0]["content"]
         assert asked.startswith("これまでの覚え書き:\n一回目\n\n書き起こし:\n") and asked.count("発言0") == 1  # only the turns since
-        assert asked.endswith("話し手: 返事5\nevent: the creature headed to the kitchen to make tea")
+        assert asked.endswith("話し手: 返事5\nevent: the creature went to the kitchen to make tea")
 
     asyncio.run(run())
 

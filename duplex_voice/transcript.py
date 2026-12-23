@@ -66,6 +66,7 @@ def history(turns: list[dict], events: dict[int | None, list[str]], before: list
                     "role": turn["role"],
                     "text": f"{turn['name']}：{said}" if named and turn["role"] == "user" and turn.get("name") else said,
                     **({"asked": list(turn["asked"])} if turn.get("asked") else {}),
+                    **({"built": True} if turn.get("built") else {}),
                     **({"events": happened} if happened else {}),
                 }
             )

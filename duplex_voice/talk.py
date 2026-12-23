@@ -20,7 +20,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import ClassVar
 
-from . import character, expert, files, transcript
+from . import character, expert, files, pages, transcript, voice, writer
 from .memory import Memory
 from .transcript import Speaker, Transcript
 
@@ -48,6 +48,7 @@ class Talk:
     the notes, all but the last ``keep`` are put there (None: no notes are kept). ``since`` says how long after the
     last words heard a line of the log is printed. ``store``: where the files attached to the conversation are kept,
     as ``room``'s (None: none can be attached). ``sandbox``: where the expert runs scripts (None: it runs none).
+    ``shelf``: where pages written in conversations are kept (None: none is written).
     """
 
     def __init__(
@@ -63,6 +64,7 @@ class Talk:
         store: files.Store | None = None,
         room: str = "",
         sandbox: object = None,
+        shelf: pages.Shelf | None = None,
     ) -> None:
         self.send = send
         self.many = many or (lambda: False)
@@ -72,14 +74,20 @@ class Talk:
         self.history: list[character.Happened | Wrote | files.Attached | dict] = []
         self.files = files.Files(store, room, self.attached) if store else None
         self.sandbox = sandbox
+        # The page written for this conversation, and whoever writes it (asked by the voice or the expert: used, expert.py).
+        self.draft = pages.Draft(shelf, room) if shelf else None
+        self.say = tell or (lambda *said, **how: None)  # what is going on behind the voice, for the pages to show
+        self.writer = writer.Writer(self, lambda text: self.say(text, "page"), self.written) if shelf else None
+        self.reshaped: Callable[[], object] = lambda: None  # for whoever has the voice told what its body now is
+        self.reported: Callable[[str], object] = lambda text: None  # and what whoever wrote the page says of it
         self.log = Transcript(clock or (lambda who: 0.0), self.history, turns)
         self.memory = Memory(self.log, self.script, tell or (lambda *said, **how: None), *digest) if digest else None
         self.body = character.Body(send, self.history, self.happened)  # where the creature is, the same on every page
         self.noticed: Callable[[str], object] = lambda line: None
-        self.director = character.Director(self.directed)
+        self.director = character.Director(self.directed, lambda: self.body.definition)
         self.turn = 0  # the last turn of a user's that the voice itself heard (other ears may hear more)
-        # the one of those in which the voice last named, through its tool, something for the creature to do; a face for it
-        self.named: dict[str, int | None] = {"do": None, "expression": None}
+        # the one of those in which the voice last did, through its tool, each of the page's operations
+        self.named: dict[str, int] = {}
         self.told = 0.0  # when the voice was last told what had happened to the creature (seen)
         self.waiting = 0  # the questions the expert is being asked
         self.life: asyncio.Future | None = None
@@ -100,6 +108,8 @@ class Talk:
             task.cancel()
         await asyncio.gather(*working, return_exceptions=True)
         await self.director.close()
+        if self.writer:
+            await self.writer.close()
         if self.files:
             await self.files.close()
 
@@ -189,6 +199,18 @@ class Talk:
 
     # ---- the creature
 
+    async def show(self, page: pages.Page) -> None:
+        """Another page is shown in the frame from here on: another creature, which can do other things."""
+        print(f"  {self.since()}  [page] {page.definition.name} ({page.url})", flush=True)
+        await self.body.show(page)
+        self.named = {}
+        self.reshaped()
+
+    async def written(self, text: str) -> None:
+        """Whoever writes the page has done a piece of work, and says what (Writer's ``done``): for the voice to know."""
+        self.say(f"The page's writer: {text}", "page", done=True)
+        self.reported(text)
+
     def happened(self, line: str, why: str) -> None:
         """The creature has taken something up (Body's ``note``). What it took up by itself is for whoever would have
         the voice notice it (``noticed``)."""
@@ -207,7 +229,7 @@ class Talk:
         lines = [f"{ago(did.at)}: {line}" for did, line in self.body.taken() if did.at > self.told]
         if told:
             self.told = now
-        return {"situation": "\n".join([*lines, f"now: {self.body.now()}"])}
+        return {"situation": "\n".join([*lines, f"latest: {self.body.now()}"])}
 
     def renewed(self, at: float) -> None:
         """The voice is another from here on (a new stream), which was told the conversation as it was at ``at``, and
@@ -221,10 +243,10 @@ class Talk:
 
     async def directed(self, event: dict) -> None:
         """What Haiku would have the creature do on the voice's words: but for what the voice has named itself,
-        something to do or a face, in the turn those words were said in or since (Haiku's answer may come a turn late)."""
+        in the turn those words were said in or since (Haiku's answer may come a turn late)."""
         of = self.director.of
         for key, named in self.named.items():
-            if key in event and named is not None and named >= of:
+            if key in event and named >= of:
                 print(f"  (the voice has named its own: not {key} {event[key]})", flush=True)
                 event = {k: v for k, v in event.items() if k != key}
         if len(event) < 2:  # nothing but its type
@@ -236,15 +258,21 @@ class Talk:
         happened to its body since it was last told, and how things are now), so that it need not wait to go on.
         None: not one of the creature's."""
         if name == character.NAME:
-            event = character.event(content)
+            event = character.event(self.body.definition, content)
             if event:
-                for key in self.named:
-                    if key in event:
+                for key in event:
+                    if key != "type":
                         self.named[key] = self.turn  # of this, in this turn, Haiku has no say (directed)
                 await self.moved(event)
             else:
                 print(f"  (do_action with nothing to do: {content})", flush=True)
             return self.seen()
+        if name == voice.ASK_BUILDER and self.writer:
+            try:
+                given = json.loads(content) if isinstance(content, str) else content
+            except ValueError:
+                given = None
+            return {"result": self.writer.ask(given.get("request") if isinstance(given, dict) else None)}
         if name == character.LOOK:
             found = self.seen()
             print("  [look_around] " + found["situation"].replace("\n", " / "), flush=True)

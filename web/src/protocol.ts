@@ -69,18 +69,14 @@ export interface ActivityEvent {
   done?: boolean;
 }
 
-/** Where the creature is, as the server has it (character.py, Body.state): told by every engine's server. */
-export interface CharacterState {
-  type: "character.state";
-  /** What it took this up for, as the server keeps it: not drawn. */
-  why: "whim" | "said" | "asked";
-  from: { i: number; j: number };
-  to: string;
-  elapsed: number;
-  act: string;
-  expression?: string;
-  expression_left?: number;
-}
+/** Something that has happened in the conversation's page (the one in the frame), with when: in seconds since the
+ * conversation began. An operation of the page's definition, as the server did it (character.py, Body.event); or
+ * something of the conversation itself, the last three of which this page says for itself (stage.ts). */
+export type StageEvent =
+  | { at: number; kind: "op"; name: string; args: Record<string, unknown>; why: "begin" | "whim" | "said" | "asked" }
+  | { at: number; kind: "app"; name: "asking"; on: boolean }
+  | { at: number; kind: "app"; name: "said"; seconds: number }
+  | { at: number; kind: "app"; name: "hush" | "heard" };
 
 export type LiveEvent =
   /** `sdp`: GPT-Live's answer to the offer this page sent (WebRTC). */
@@ -111,7 +107,10 @@ export type LiveEvent =
   | { type: "room.summary"; text: string }
   | { type: "session.input_transcript.other"; turn: number; text: string; same: boolean; name?: string }
   | ({ type: "activity" } & ActivityEvent)
-  | CharacterState
+  /** The page in the frame, and all that has happened in it so far: as a page comes in, and when the page changes. */
+  | { type: "stage.events"; page: { url: string; name: string }; now: number; events: StageEvent[] }
+  /** One more thing has happened there. */
+  | { type: "stage.event"; now: number; event: StageEvent }
   | ({ type: "session.input_transcript.delta" } & Transcript)
   | ({ type: "session.output_transcript.delta" } & Transcript)
   | { type: "opus" }

@@ -205,8 +205,10 @@ async def main() -> None:
                     log(page.name, f"members {event['members']}  floor {event['floor']}  muted {event.get('muted')}  many {event['many']}")
                 elif kind == "room.history":
                     log(page.name, f"history of {len(event['turns'])} turns: {event['turns']}")
-                elif kind == "character.state":
-                    log(page.name, f"creature        {event['from']} -> {event['to']}  {event.get('act')}  {event.get('why')}  {event.get('expression')}")
+                elif kind == "stage.events":
+                    log(page.name, f"page            {event['page']['url']}  {len(event['events'])} events so far")
+                elif kind == "stage.event":
+                    log(page.name, f"creature        {event['event']}")
                 elif kind in ("file.upload", "file.refused"):
                     page.doors.put_nowait(event)
                 elif kind == "attachment":

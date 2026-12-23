@@ -13,11 +13,11 @@ from typing import Any
 import aiohttp
 import numpy as np
 
-from .. import files, llm, sandbox, transcript, voice
+from .. import files, llm, pages, sandbox, transcript, voice
 from ..live import VOICES as LIVE_VOICES
 from ..live import Live
 from ..recognizers import TranscribeSession
-from ..speaker import Brief, Listener, Speaker
+from ..speaker import Brief, Listener, Speaker, Unsupported
 from ..stretch import Stretch
 from ..talk import Talk
 from . import prompts, speech, wire
@@ -42,10 +42,20 @@ class Session:
     """A room's conversation with the model: what the pages send up, what the model tells of (it is the model's
     ``Listener``, speaker.py), and what is kept between."""
 
-    def __init__(self, room: Room, asked: dict, args, tts, make: Callable[[Listener], Speaker] | None = None, store: files.Store | None = None) -> None:
+    def __init__(
+        self,
+        room: Room,
+        asked: dict,
+        args,
+        tts,
+        make: Callable[[Listener], Speaker] | None = None,
+        store: files.Store | None = None,
+        shelf: pages.Shelf | None = None,
+    ) -> None:
         """``tts``: another voice that reads what Nova Sonic writes. ``make``: the engine, where it is neither Nova
         Sonic nor GPT-Live (the first pipeline, which the server puts together). ``store``: where the files attached
-        to the conversation are kept (None: none can be attached)."""
+        to the conversation are kept (None: none can be attached). ``shelf``: where pages written in conversations are
+        kept (None: the expert writes none)."""
         self.room, self.asked, self.args, self.tts = room, asked, args, tts
         # The engine, as the pages and the log are told of it.
         self.name = "パイプライン" if make else "GPT-Live" if self.args.live else "Nova Sonic"
@@ -101,6 +111,7 @@ class Session:
             store=store,
             room=self.room.key,
             sandbox=sandbox.Sandbox() if store and sandbox.enabled() else None,
+            shelf=shelf,
         )
         self.log, self.avatar, self.director = self.talk.log, self.talk.body, self.talk.director
         assert self.talk.memory
@@ -140,6 +151,8 @@ class Session:
         self.engine: Speaker = make(self) if make else Live(self, self.args) if self.args.live else Sonic(self, self.args)  # what talks
         # What the creature takes up by itself, the voice may say a word about (an engine that can).
         self.talk.noticed = lambda line: self.spawn(self.engine.happened(line))
+        self.talk.reshaped = lambda: self.spawn(self.reshape())
+        self.talk.reported = lambda text: self.spawn(self.engine.tell(f"体と場所を作る係から: {text}"))
         self.made = make is not None
         self.began = 0.0  # when the model was first listening
         self.marked: set[str] = set()  # the firsts already printed (mark)
@@ -239,6 +252,22 @@ class Session:
         """To every page, without waiting for it."""
         sending = asyncio.ensure_future(self.room.send_json(data))
         sending.add_done_callback(lambda task: task.cancelled() or task.exception())
+
+    async def reshape(self) -> None:
+        """The page in the frame is another: what the voice is told of its body, and the tool it moves it by, are an
+        engine's from its beginning, so it begins again, once nothing is going on (an answer of the expert's is given
+        first; until then the voice is moved by its words alone). An engine that cannot is told."""
+        shown = self.talk.body.page
+        while self.talk.waiting or self.engine.busy or self.engine.hearing or self.playing(0.5):
+            await asyncio.sleep(0.1)
+            if self.talk.body.page is not shown:
+                return  # another has been shown meanwhile, which has this done for itself
+        try:
+            await self.engine.renew()
+        except Unsupported:
+            await self.engine.tell(f"あなたの体と、いる場所が変わった。{shown.definition.describe}")
+        except Exception as error:  # noqa: BLE001 - it goes on as it was, moved by its words
+            print(f"  (the voice was not begun again for the page: {error})", flush=True)
 
     def unasked(self, on: bool = True) -> None:
         self.state["unasked"] = on

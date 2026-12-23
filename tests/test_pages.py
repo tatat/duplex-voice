@@ -1,0 +1,457 @@
+"""The pages written in a conversation: written a file at a time by the expert, shown in every page's frame, and
+given out at an origin of their own."""
+
+import asyncio
+import json
+from typing import Any
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from test_expert import Opus, Reply, results
+from test_files import answered, call
+from yarl import URL
+
+from duplex_voice import character, expert, pages, voice
+from duplex_voice.speaker import Unsupported
+from duplex_voice.talk import Talk
+
+TANK: dict[str, Any] = {
+    "name": "タコの水槽",
+    "describe": "あなたは水槽に住むタコ。泳ぐ、岩かげに隠れることができる。",
+    "ops": {"go": {"say": "行く", "args": {"to": {"enum": ["swim", "hide"], "words": {"hide": "behind the rock"}}}, "told": "the octopus went {to}"}},
+    "begin": {"op": "go", "args": {"to": "swim"}},
+    "idle": [{"op": "go", "args": {"to": "hide"}}],
+    "on": {"asking": {"op": "go", "args": {"to": "hide"}}},
+}
+INDEX = '<!doctype html><script src="../stage.js"></script><script src="scene.js"></script>'
+
+
+def talk_with(tmp_path) -> tuple[Talk, list[dict]]:
+    sent: list[dict] = []
+
+    async def send(event: dict) -> None:
+        sent.append(event)
+
+    return Talk(send, room="room1", shelf=pages.Shelf(tmp_path, "http://127.0.0.1:9/")), sent
+
+
+def test_a_draft_begins_as_the_page_the_app_comes_with_and_can_be_shown_as_it_is(tmp_path):
+    draft = pages.Draft(pages.Shelf(tmp_path, "http://pages.test:1"), "room1")
+    draft.begin()
+    assert draft.names() == ["creature.js", "definition.json", "index.html", "notes.md", "plan.js", "room.js"]
+    assert draft.read("notes.md").startswith("# The small room")
+    page = draft.show()
+    assert page.definition == pages.ROOM.definition
+    shown = draft.home / "1"
+    assert sorted(path.name for path in shown.iterdir()) == ["creature.js", "definition.json", "index.html", "plan.js", "room.js"]
+    assert all((shown / name).read_text() == (pages.START / name).read_text() for name in draft.names(notes=False))
+    # There is something there: it is not begun again. Notes alone are kept, and the page put beside them.
+    draft.write("plan.js", "const PLAN = {};")
+    draft.begin()
+    assert draft.read("plan.js") == "const PLAN = {};"
+    # Put back: the page and its notes are the app's again, and whatever else lay there is gone. What was shown stays.
+    draft.write("extra.js", "x")
+    draft.write("notes.md", "# changed")
+    changed = draft.show()
+    (draft.dir / "link.js").symlink_to(tmp_path / "key")
+    (draft.dir / "stray").mkdir()
+    draft.reset()
+    assert sorted(path.name for path in draft.dir.iterdir()) == ["creature.js", "definition.json", "index.html", "notes.md", "plan.js", "room.js"]
+    assert all(draft.read(name) == (pages.START / name).read_text() for name in draft.names())
+    assert changed.url.endswith("/2/index.html") and (draft.home / "2" / "plan.js").read_text() == "const PLAN = {};"
+    assert (draft.home / "2" / "extra.js").read_text() == "x" and (shown / "plan.js").read_text() == (pages.START / "plan.js").read_text()
+    assert sorted(path.name for path in draft.home.iterdir()) == ["1", "2", "draft"] and draft.show().url.endswith("/3/index.html")
+    other = pages.Draft(draft.shelf, "room2")
+    other.write("notes.md", "# mine")
+    other.begin()
+    assert other.read("notes.md") == "# mine" and "room.js" in other.names()
+
+
+def test_a_page_is_written_a_file_at_a_time_and_shown_as_a_copy_that_stays_as_it_was(tmp_path):
+    shelf = pages.Shelf(tmp_path, "http://pages.test:1/")
+    draft, other = pages.Draft(shelf, "room1"), pages.Draft(shelf, "room2")
+    assert draft.names() == [] and draft.home != other.home and "room1" not in str(draft.home)
+    for name in ("../x.js", "a/b.js", ".env", "x.py", "X.js", "x", "x.html.exe", "readme.md", 5):
+        with pytest.raises(pages.Unfit):
+            draft.write(name, "x")
+    assert [path.name for path in tmp_path.rglob("*")] == ["key"]  # nothing but what the addresses are made with
+    draft.write("scene.js", "draw()")
+    with pytest.raises(pages.Unfit, match="no such file"):
+        draft.read("other.js")
+    with pytest.raises(pages.Unfit, match="at most"):
+        draft.write("big.js", "x" * (pages.SIZE + 1))
+    with pytest.raises(pages.Unfit):
+        draft.write("n.js", b"x")
+    # Not shown until all it needs is there, and as it is asked for.
+    for said, then in (
+        ("definition.json has not been written", lambda: draft.write("definition.json", "{")),
+        ("index.html has not been written", lambda: draft.write("index.html", "<!doctype html>")),
+        ("definition.json: ", lambda: draft.write("definition.json", "{}")),
+        ("ops: 1 to 8", lambda: draft.write("definition.json", json.dumps(TANK))),
+        ("does not load ../stage.js", lambda: draft.write("index.html", INDEX.replace("../stage.js", "../../stage.js"))),
+        ("does not load ../stage.js", lambda: draft.write("index.html", INDEX)),
+    ):
+        with pytest.raises(pages.Unfit, match=said):
+            draft.show()
+        then()
+    first = draft.show()
+    assert first.url == f"http://pages.test:1/{draft.home.name}/1/index.html" and first.definition.name == "タコの水槽"
+    draft.write("scene.js", "draw(2)")
+    second = draft.show()
+    assert second.url.endswith("/2/index.html")
+    assert (draft.home / "1" / "scene.js").read_text() == "draw()" and (draft.home / "2" / "scene.js").read_text() == "draw(2)"
+    assert draft.names() == ["definition.json", "index.html", "scene.js"] and other.names() == []
+    for n in range(pages.FILES - 3):
+        draft.write(f"f{n}.js", "")
+    with pytest.raises(pages.Unfit, match="at most"):
+        draft.write("more.js", "")
+    draft.write("scene.js", "draw(3)")  # one there is can still be written again
+
+
+def test_the_pages_written_are_given_out_with_what_they_may_reach_and_nothing_else_is(tmp_path):
+    async def go():
+        shelf = pages.Shelf(tmp_path, "http://pages.test:1")
+        draft = pages.Draft(shelf, "room1")
+        for name, text in (("definition.json", json.dumps(TANK)), ("index.html", INDEX), ("scene.js", "draw()")):
+            draft.write(name, text)
+        page = draft.show()
+        (tmp_path / "secret.js").write_text("no")
+        (draft.home / "1" / "link.js").symlink_to(tmp_path / "secret.js")
+        (draft.dir / "link.js").symlink_to(tmp_path / "secret.js")
+        with pytest.raises(pages.Unfit):
+            draft.read("link.js")
+        with pytest.raises(pages.Unfit):
+            draft.write("link.js", "x")
+        assert (tmp_path / "secret.js").read_text() == "no" and "link.js" not in draft.names()
+        assert not (pages.Draft(shelf, "room1").show() and (draft.home / "2" / "link.js").exists())
+        async with TestClient(TestServer(shelf.app())) as client:
+            path = page.url.removeprefix("http://pages.test:1")
+            got = await client.get(path)
+            assert got.status == 200 and await got.text() == INDEX and got.headers["Content-Type"] == "text/html; charset=utf-8"
+            policy = got.headers["Content-Security-Policy"]
+            assert (
+                "default-src 'none'" in policy
+                and "connect-src 'self'" in policy
+                and "worker-src 'none'" in policy
+                and "webrtc 'block'" in policy
+                and "http" not in policy
+            )
+            assert got.headers["X-Content-Type-Options"] == "nosniff"
+            script = await client.get(path.replace("index.html", "scene.js"))
+            assert await script.text() == "draw()" and script.headers["Content-Type"] == "text/javascript; charset=utf-8"
+            home = draft.home.name
+            assert "window.stage" in await (await client.get(f"/{home}/stage.js")).text()
+            for other in (
+                f"/{home}/draft/scene.js",
+                f"/{home}/3/scene.js",
+                f"/{home}/01/scene.js",
+                f"/{home}/1/link.js",
+                f"/{home}/1/",
+                URL(f"/{home}/1/%2e%2e/%2e%2e/secret.js", encoded=True),
+                URL(f"/{home}/1/..%2fdraft%2fscene.js", encoded=True),
+                "/secret.js",
+                "/stage.js",
+                f"/{home}/lib/missing.js",
+                f"/{home}/secret.js",
+                "/room1/1/scene.js",
+                "/definition.json",
+            ):
+                assert (await client.get(other)).status == 404, other
+            assert (await client.post(path)).status == 405
+
+    asyncio.run(go())
+
+
+def test_another_page_is_shown_from_then_on_with_what_it_has_and_the_record_tells_of_both(tmp_path, monkeypatch):
+    async def go():
+        sent: list[dict] = []
+
+        async def send(message):
+            sent.append(message)
+
+        clock, pause = [1000.0], asyncio.sleep
+        monkeypatch.setattr(character.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(character.asyncio, "sleep", lambda seconds: pause(0))
+        monkeypatch.setattr(character.random, "random", lambda: 0.0)
+        body = character.Body(send, [])
+        clock[0] += 5
+        await body.move({"do": {"what": "tea"}, "expression": {"as": "happy"}})
+        await body.asking(True)  # the expert is asked, and writes a page
+        clock[0] += 60
+        tank = pages.Page("http://pages.test:1/x/1/index.html", pages.definition(TANK))
+        sent.clear()
+        await body.show(tank)
+        assert body.page is tank and body.definition.name == "タコの水槽"
+        state, asked = sent
+        # Every page is told all there is of the new one: that it began, and that the expert is being asked still.
+        assert state["type"] == "stage.events" and state["page"] == {"url": tank.url, "name": "タコの水槽"} and state["now"] == 65.0
+        assert state["events"] == [
+            {"at": 65.0, "kind": "app", "name": "asking", "on": True},
+            {"at": 65.0, "kind": "op", "name": "go", "args": {"to": "swim"}, "why": "begin"},
+        ]
+        assert asked["event"] == {"at": 65.0, "kind": "op", "name": "go", "args": {"to": "hide"}, "why": "asked"}  # what the new page has for it
+        assert body.now() == "the octopus went behind the rock"
+        # What the old page had is not the new one's: neither done, nor counted as how things are.
+        await body.move({"do": {"what": "read"}, "go": {"to": "swim"}})
+        assert [did.op for did in body.done()] == ["go", "go", "go"] and body.now() == "the octopus went swim"
+        assert body.state()["events"][-1]["args"] == {"to": "swim"} and len(body.state()["events"]) == 4
+        # The record tells of all of it, each in the words of the page it was done in.
+        assert [line for _, line in body.taken()] == [
+            "to begin with, the creature went to the sofa to read a book",
+            "the creature went to the kitchen to make tea",
+            "the creature went to the desk to look something up, while the expert is asked",
+            "the page the user sees was changed: the creature and its place are now タコの水槽",
+            "to begin with, the octopus went swim",
+            "the octopus went behind the rock, while the expert is asked",
+            "the octopus went swim",
+        ]
+        # Its own life goes on with what the new page lets it do.
+        await body.asking(False)
+        life = asyncio.ensure_future(body.live())
+        clock[0] += 60
+        for _ in range(3):
+            await pause(0)
+        life.cancel()
+        await asyncio.gather(life, return_exceptions=True)
+        assert sent[-1]["event"] == {"at": 125.0, "kind": "op", "name": "go", "args": {"to": "hide"}, "why": "whim"}
+
+    asyncio.run(go())
+
+
+def test_whoever_writes_the_page_is_asked_from_the_talk_takes_in_what_is_asked_meanwhile_and_says_what_it_made(tmp_path, monkeypatch):
+    async def go():
+        talk, sent = talk_with(tmp_path)
+        reshaped: list[str] = []
+        reported: list[str] = []
+        talk.reshaped = lambda: reshaped.append(talk.body.definition.name)
+        talk.reported = reported.append
+        talk.named = {"do": 3}
+        assert talk.writer and talk.draft
+        gate, reached = asyncio.Event(), asyncio.Event()
+
+        class Slow(Opus):
+            async def stream(self, *args: Any, **kwargs: Any):
+                if len(self.asked) == 1:
+                    reached.set()
+                    await gate.wait()  # at work on its second step, while more is asked
+                async for event in super().stream(*args, **kwargs):
+                    yield event
+
+        fake = Slow(
+            Reply(
+                [],
+                stop="tool_use",
+                content=[
+                    call("write_page_file", name="definition.json", content=json.dumps({**TANK, "ops": {}})),
+                    call("write_page_file", name="index.html", content=INDEX),
+                    call("write_page_file", name="scene.js", content="draw(1)"),
+                    call("write_page_file", name="../scene.js", content="x"),
+                    call("write_page_file", name="notes.md", content="# タコの水槽\nscene.js が描く"),
+                ],
+            ),
+            Reply([], stop="tool_use", content=[call("show_page")]),
+            Reply(
+                [],
+                stop="tool_use",
+                content=[
+                    call("read_page_file", name="scene.js"),
+                    call("read_page_file", name="nothing.js"),
+                    call("edit_page_file", name="scene.js", old="draw", new="paint"),
+                    call("edit_page_file", name="scene.js", old="x", new="y"),
+                    call("write_page_file", name="definition.json", content=json.dumps(TANK)),
+                ],
+            ),
+            Reply([], stop="tool_use", content=[call("show_page")]),
+            Reply(["水槽のタコにした。貝も置いた。"]),
+            Reply(["岩を大きくした。"]),
+        )
+        monkeypatch.setattr(expert, "_model", lambda most=0, patience=None: fake)
+        talk.heard("タコにしてほしいな")
+        # Asked by the voice, through its tool: begun, and the voice goes on.
+        answer = await talk.used(voice.ASK_BUILDER, json.dumps({"request": "水槽に住むタコにして"}))
+        assert answer and "数分かかる" in answer["result"] and talk.writer.busy
+        assert (await talk.used(voice.ASK_BUILDER, {"request": " "}))["result"] == "何を頼むのかが書かれていない。"  # type: ignore[index]
+        await asyncio.wait_for(reached.wait(), 5)
+        # Asked for more while it works (by the expert, as it happens): the same work takes it in at its next step.
+        assert "追加で伝えた" in talk.writer.ask("貝も置いて")
+        gate.set()
+        assert talk.writer.work
+        await asyncio.wait_for(talk.writer.work, 5)
+        first = fake.asked[0]
+        assert first["tools"] == ["read_page_file", "write_page_file", "edit_page_file", "reset_page", "show_page"]
+        assert "## definition.json" in first["system"] and "notes.md" in first["system"] and "{three}" not in first["system"]
+        begun = first["messages"][0]["content"][0]["text"]
+        assert "The conversation, its last turns:\nperson: タコにしてほしいな" in begun
+        assert "- 水槽に住むタコにして" in begun and "Shown now: 小さな部屋" in begun
+        # The draft began as the page the app comes with, its notes with it.
+        assert "The draft's files: creature.js, definition.json, index.html, notes.md, plan.js, room.js" in begun
+        assert "notes.md:\n# The small room" in begun
+        wrote = [result["content"][0]["text"] for result in results(fake.asked[1])]
+        assert wrote[2] == "Written. The files there are: creature.js, definition.json, index.html, notes.md, plan.js, room.js, scene.js" and wrote[
+            3
+        ].startswith("Not written: ../scene.js")
+        meanwhile = fake.asked[2]["messages"][-1]["content"][-1]["text"]
+        assert meanwhile.startswith("<asked-meanwhile>\n- 貝も置いて\n\nThe conversation, its last turns:\nperson: タコにしてほしいな") and meanwhile.endswith(
+            "</asked-meanwhile>"
+        )
+        (refused,) = [block["toolResult"] for block in fake.asked[2]["messages"][-1]["content"] if "toolResult" in block]
+        assert refused["content"][0]["text"].startswith("Not shown: definition.json: ops: 1 to 8")
+        read, missing, edited, unedited, _ = (result["content"][0]["text"] for result in results(fake.asked[3]))
+        assert read == "draw(1)" and missing.startswith("Not read: nothing.js") and edited == "Changed." and "0 times" in unedited
+        (shown,) = results(fake.asked[4])
+        assert shown["content"][0]["text"].startswith("Shown")
+        states = [message for message in sent if message["type"] == "stage.events"]
+        assert len(states) == 1 and states[0]["page"] == {"url": f"http://127.0.0.1:9/{talk.draft.home.name}/1/index.html", "name": "タコの水槽"}
+        assert (talk.draft.home / "1" / "scene.js").read_text() == "paint(1)"
+        assert not (talk.draft.home / "1" / "notes.md").exists() and talk.draft.read("notes.md").startswith("# タコの水槽")  # the draft's alone
+        assert reshaped == ["タコの水槽"] and talk.named == {}  # whoever has the voice is told, and what it named of the old page is over
+        assert reported == ["水槽のタコにした。貝も置いた。"] and not talk.writer.busy
+        # Asked again later, it goes on as the one that wrote it: told what is asked, and nothing it knows already.
+        assert "数分かかる" in talk.writer.ask("岩を大きくして")
+        await asyncio.wait_for(talk.writer.work, 5)
+        assert (
+            fake.asked[5]["messages"][-1]["content"][0]["text"].startswith("Asked:\n- 岩を大きくして\n\nThe conversation")
+            and "Shown now" not in fake.asked[5]["messages"][-1]["content"][0]["text"]
+            and len(fake.asked[5]["messages"]) > 9
+        )
+        assert reported[-1] == "岩を大きくした。"
+        await talk.close()
+
+    asyncio.run(go())
+
+
+def test_the_expert_hands_a_page_to_whoever_writes_it_and_has_no_way_without(tmp_path, monkeypatch):
+    talk, _ = talk_with(tmp_path)
+    asked: list[object] = []
+    assert talk.writer
+
+    def ask(text: object) -> str:
+        asked.append(text)
+        return "頼んだ。"
+
+    monkeypatch.setattr(talk.writer, "ask", ask)
+    said, fake = answered(talk, monkeypatch, Reply([], stop="tool_use", content=[call("ask_builder", request="温泉のペンギンにして")]), Reply(["頼んだよ。"]))
+    assert said == ["頼んだよ。"] and asked == ["温泉のペンギンにして"]
+    assert fake.asked[0]["tools"] == ["write_chat", "ask_builder"] and "ask_builder" in fake.asked[0]["system"]
+    (result,) = results(fake.asked[1])
+    assert result["content"][0]["text"] == "頼んだ。"
+    # Without somewhere to keep pages, there is nobody to write one: neither the expert nor the voice is given the way.
+    plain = Talk(talk.send, room="room1")
+    _, fake = answered(plain, monkeypatch, Reply(["はい。"]))
+    assert fake.asked[0]["tools"] == ["write_chat"] and "見えている場所" not in fake.asked[0]["system"]
+    assert plain.writer is None and asyncio.run(plain.used(voice.ASK_BUILDER, {"request": "x"})) is None
+
+
+def test_the_voice_begins_again_for_a_new_page_once_nothing_is_going_on_or_is_told_where_it_cannot():
+    from duplex_voice.nova.session import Session
+
+    async def go(can: bool) -> list[str]:
+        did: list[str] = []
+        tank = pages.Page("http://pages.test:1/x/1/index.html", pages.definition(TANK))
+
+        class Engine:
+            busy = hearing = False
+
+            async def renew(self) -> None:
+                if not can:
+                    raise Unsupported("no")
+                did.append("renewed")
+
+            async def tell(self, text: str) -> None:
+                did.append(text)
+
+        class Stub:
+            engine = Engine()
+            talk = type("T", (), {"waiting": 1, "body": type("B", (), {"page": tank})()})()
+
+            def playing(self, margin: float = 0.0) -> bool:
+                return False
+
+        stub = Stub()
+        work = asyncio.ensure_future(Session.reshape(stub))  # type: ignore[arg-type]
+        await asyncio.sleep(0.25)
+        assert not did  # the expert is being asked something: its answer is given first
+        stub.talk.waiting = 0
+        await asyncio.wait_for(work, 2)
+        return did
+
+    assert asyncio.run(go(True)) == ["renewed"]
+    assert asyncio.run(go(False)) == ["あなたの体と、いる場所が変わった。あなたは水槽に住むタコ。泳ぐ、岩かげに隠れることができる。"]
+
+
+def test_a_request_the_voice_passes_on_is_marked_on_the_turn_it_was_asked_in_and_one_with_nothing_in_it_is_not(tmp_path):
+    from duplex_voice.nova.sonic import Sonic
+
+    async def go() -> None:
+        talk, _ = talk_with(tmp_path)
+        assert talk.writer
+        talk.writer._work = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+        turns = [
+            {"role": "user", "id": 1, "text": "こんにちは"},
+            {"role": "assistant", "id": 2, "text": "やあ"},
+            {"role": "user", "id": 3, "text": "壁を水色にして"},
+        ]
+        given: list[dict] = []
+
+        class Stub:
+            def __init__(self) -> None:
+                self.watching = {"turn": 0}
+
+            log = type("Log", (), {"last_user": lambda self: turns[2]})()
+            on = type("On", (), {"called": staticmethod(talk.used)})()
+
+            async def give(self, link: Any, use: str, found: dict) -> None:
+                given.append(found)
+
+        stub = Stub()
+        await Sonic.tool_used(stub, None, {"toolName": voice.ASK_BUILDER, "toolUseId": "t1", "content": json.dumps({"request": " "})})  # type: ignore[arg-type]
+        assert given[-1] == {"result": "何を頼むのかが書かれていない。"} and stub.watching["turn"] == 0 and "built" not in turns[2]
+        await Sonic.tool_used(stub, None, {"toolName": voice.ASK_BUILDER, "toolUseId": "t2", "content": json.dumps({"request": "壁を水色に"})})  # type: ignore[arg-type]
+        assert "数分かかる" in given[-1]["result"] and stub.watching["turn"] == 3
+        assert [turn.get("built") for turn in turns] == [None, None, True]
+        await talk.close()
+
+    asyncio.run(go())
+
+
+def test_the_watcher_takes_up_a_request_for_the_page_the_voice_said_it_passed_on_and_did_not(monkeypatch):
+    from duplex_voice import llm
+    from duplex_voice.nova import prompts, watcher
+
+    given: list[dict] = []
+    reports: list[dict] = []
+
+    class Messages:
+        async def create(self, **asked: Any) -> Any:
+            given.append(asked)
+            report = type("Block", (), {"type": "tool_use", "input": reports.pop(0)})()
+            return type("Response", (), {"content": [report]})()
+
+    monkeypatch.setattr(llm, "client", lambda: type("Client", (), {"messages": Messages()})())
+    turns = [{"role": "user", "text": "床にクッションを置いて"}, {"role": "assistant", "text": "あわせてお願いしておくね"}]
+    reports += [{"kind": "C", "question": "床にクッションを置いて"}] * 2
+    # Where no pages are written, the fast model is not told of it, and such a report is not taken up.
+    assert asyncio.run(watcher.unasked(turns, pages=False)) == ("", "")
+    assert (
+        given[0]["system"] == prompts.WATCH
+        and given[0]["tools"] == [prompts.REPORT]
+        and "C" not in given[0]["tools"][0]["input_schema"]["properties"]["kind"]["enum"]
+    )
+    assert "作る係" not in given[0]["messages"][0]["content"]
+    # Where they are: taken up, the voice having said in so many words that it passed the request on.
+    assert asyncio.run(watcher.unasked(turns, pages=True)) == ("C", "床にクッションを置いて")
+    told = given[1]["system"]
+    assert prompts.WATCH_PAGES in told and prompts.WATCH_PAGES_WORDING in told and "次の A、B、C のどれかに" in told
+    assert told.index("B. 取りこぼし") < told.index("C. 作る係に頼んでいない") < told.index("A のときは")
+    assert given[1]["tools"][0]["input_schema"]["properties"]["kind"]["enum"] == ["none", "A", "B", "C"]
+    assert given[1]["messages"][0]["content"].endswith("user の最後の発言を、体と場所を作る係に頼んだか: いいえ")
+    assert prompts.REPORT["input_schema"]["properties"]["kind"]["enum"] == ["none", "A", "B"]  # type: ignore[index]
+    assert "作る係に頼むべきなのに" in given[1]["tools"][0]["description"]
+    # Not where the voice did not say so, nor where the last words are the user's; a request of a word or two is one.
+    reports += [{"kind": "C", "question": "床にクッションを置いて"}] * 2 + [{"kind": "C", "question": "猫に"}, {"kind": "A", "question": "猫に"}]
+    said = [{"role": "user", "text": "床にクッションを置いて"}, {"role": "assistant", "text": "クッションいいね"}]
+    assert asyncio.run(watcher.unasked(said, pages=True)) == ("", "")
+    assert asyncio.run(watcher.unasked([*turns, {"role": "user", "text": "お願いね"}], pages=True)) == ("", "")
+    short = [{"role": "user", "text": "猫にして"}, {"role": "assistant", "text": "頼んでおくね 待ってて"}]
+    assert asyncio.run(watcher.unasked(short, pages=True)) == ("C", "猫に")
+    assert asyncio.run(watcher.unasked(short, pages=True)) == ("", "")  # (a question for the expert is longer)

@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from .. import character, transcript, voice
+from .. import character, transcript, voice, writer
 from ..speaker import Listener, Unsupported
 from . import prompts, wire
 from .watcher import joined, unasked
@@ -242,6 +242,10 @@ class Sonic:
                 said = f"<system-reminder>What happened in the room before this: {'; '.join(turn['before'])}.</system-reminder>\n{said}"
             if turn["role"] == "user" and answered(index):
                 said += "\n<system-reminder>ask_expert was called for this, and the answer it brought was said.</system-reminder>"
+            if turn["role"] == "user" and turn.get("built"):
+                # The same of what was asked of whoever writes the page: told the words alone, a new stream takes
+                # saying that it has asked to be the asking.
+                said += f"\n<system-reminder>{voice.ASK_BUILDER} was called for this.</system-reminder>"
             if turn["role"] == "user" and (events := transcript.after(history, index)):
                 # Put with the user's words, as the note above is: a note in its own would be its to say again.
                 said += f"\n<system-reminder>What happened in the room after this: {'; '.join(events)}.</system-reminder>"
@@ -262,8 +266,13 @@ class Sonic:
                 )
             )
         # Its body moves by itself too, whoever else moves it: it can find out where it is and what it has been doing.
-        tools.append(wire.tool(character.NAME, character.OWN, character.SCHEMA))
+        definition = self.talk.body.definition
+        tools.append(wire.tool(character.NAME, character.description("自分の"), definition.schema()))
         tools.append(wire.tool(character.LOOK, character.LOOKING, {"type": "object", "properties": {}}))
+        if self.talk.writer:
+            tools.append(
+                wire.tool(voice.ASK_BUILDER, voice.ASKING_BUILDER, {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]})
+            )
         await self._begin(
             link,
             {
@@ -286,7 +295,8 @@ class Sonic:
                 "SYSTEM",
                 prompts.INSTRUCTIONS.format(persona=brief.persona, pace=voice.PACES[self.args.pace])
                 + voice.chat(bool(self.on.talk.files))
-                + character.BODY_TOOL
+                + (voice.PAGES_TOOL if self.on.talk.writer else "")
+                + character.body_tool(definition)
                 + character.LOOKS
                 + (prompts.MEETING.format(name=brief.meeting) if brief.meeting else "")
                 + (prompts.ROOM if brief.many else "")
@@ -380,7 +390,7 @@ class Sonic:
                         ]
                     )[-6:]
                     try:
-                        kind, question = await unasked(recent)
+                        kind, question = await unasked(recent, pages=bool(self.talk.writer))
                     except Exception as error:  # noqa: BLE001 - the conversation goes on unwatched
                         print(f"  (not watched: {error})", flush=True)
                         kind, question = "", ""
@@ -405,12 +415,14 @@ class Sonic:
                         and asks == self.asks
                         and not self.talk.waiting
                         and still is last
+                        and self.watching["turn"] != last["id"]  # (not asked for a page meanwhile: tool_used)
                         and not self.hearing
                         and self.on.attending
                     ):
                         self.watching["turn"], self.watching["wrote"] = last["id"], question
-                        print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of the expert, so put to the voice again: {question}", flush=True)
-                        self.on.tell(f"Haiku: the expert was not asked; putting the question to the voice again: {question}")
+                        whom = "the page's writer" if kind == "C" else "the expert"
+                        print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of {whom}, so put to the voice again: {question}", flush=True)
+                        self.on.tell(f"Haiku: {whom} was not asked; putting it to the voice again: {question}")
                         self.on.unasked(False)  # a question is put to it: what it says next is an answer
                         await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", question, interactive=True))
                     elif question:
@@ -506,6 +518,10 @@ class Sonic:
         the expert, which takes its time beside the stream."""
         name = body.get("toolName")
         found = await self.on.called(name, body.get("content"))
+        if name == voice.ASK_BUILDER and found and found.get("result") != writer.NOTHING and (last := self.log.last_user()):
+            # Asked of whoever writes the page, and taken (the turn is the last there is, as for the expert: expert).
+            self.watching["turn"] = last["id"]  # it says it has asked, and has: nothing for the watcher to take up
+            last["built"] = True  # a stream opened after this is told so: see begin
         if found is not None:
             await self.give(link, body["toolUseId"], found)
         elif name != prompts.LEAVE:

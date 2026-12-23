@@ -9,7 +9,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc ./
 RUN npm ci
 COPY web ./
-COPY duplex_voice/room.json /src/duplex_voice/room.json
+COPY duplex_voice/pages /src/duplex_voice/pages
 RUN npm run build
 
 FROM ghcr.io/astral-sh/uv:python3.14-bookworm-slim@sha256:7cf77f594be8042dab6daa9fe326f90962252268b4f120a7f5dccce4d947e6c1

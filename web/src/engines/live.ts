@@ -247,7 +247,8 @@ export class Live implements Engine {
       const file = this.done(event.ref);
       c.error(`${file ? `「${file.name}」を` : ""}添付できませんでした: ${event.message}`);
     }
-    else if (event.type === "character.state") void c.scene.state(event); // where the creature is, the same for everyone
+    else if (event.type === "stage.events") c.scene.shown(event); // the page in the frame, the same for everyone
+    else if (event.type === "stage.event") c.scene.done(event);
     else if (event.type === "session.input_transcript.delta") this.said("user", event);
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
     else if (event.type === "opus") this.opus = true;
