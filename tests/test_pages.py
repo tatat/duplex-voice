@@ -3,6 +3,8 @@ given out at an origin of their own."""
 
 import asyncio
 import json
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -576,21 +578,42 @@ def test_a_bucket_of_pages_is_given_out_at_an_origin_that_is_named_whole():
 def test_the_page_is_given_out_saying_what_it_may_reach_besides_where_it_came_from():
     from duplex_voice import server
 
-    page = "<meta content=\"img-src 'self'; connect-src 'self'; frame-src 'none'; base-uri 'none'\">"
-    more = {"frame-src": ["https://pages.test"], "connect-src": ["https://b.s3.test"], "img-src": ["https://b.s3.test"]}
-    # Its frame holds what is added and nothing else: not what is at the page's own origin.
-    assert server.allowed(page, more) == (
-        "<meta content=\"img-src 'self' https://b.s3.test; connect-src 'self' https://b.s3.test; frame-src https://pages.test; base-uri 'none'\">"
+    # Its frame holds what it is told and nothing else: not what is at the page's own origin.
+    assert server.policy(["https://pages.test"], ["https://b.s3.test"], ["https://b.s3.test"]) == (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://b.s3.test; "
+        "connect-src 'self' https://b.s3.test; frame-src https://pages.test; worker-src 'none'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'"
     )
-    assert server.allowed(page, {"frame-src": [], "connect-src": []}) == page
-    with pytest.raises(ValueError, match="connect-src"):
-        server.allowed("<meta content=\"frame-src 'none'\">", more)
-    with pytest.raises(ValueError, match="frame-src"):
-        server.allowed("<meta content=\"frame-src 'self'\">", {"frame-src": ["https://pages.test"]})
-    # The page as it is built says each of them, once.
-    built = server.WEB / "index.html"
-    if built.is_file():
-        assert "frame-src https://pages.test;" in server.allowed(built.read_text(), more)
+    assert "; img-src 'self'; connect-src 'self'; frame-src 'none'; " in server.policy([], [], [])
+    # What gives the page out at the site says the same, with what Terraform knows in the places of the origins.
+    site = (Path(__file__).parent.parent / "deploy" / "terraform" / "site.tf").read_text()
+    said = re.search(r'content_security_policy = join\("; ", \[\n(.*?)\n\s*\]\)', site, re.S)
+    assert said
+    bucket, sign_in = "${local.files_origin}", "https://${local.auth_host}"
+    agentcore = "bedrock-agentcore.${var.region}.amazonaws.com"
+    reach = ["https://cognito-idp.${var.region}.amazonaws.com", f"https://{agentcore}", f"wss://{agentcore}", bucket, sign_in]
+    assert [line.strip().strip(",").strip('"') for line in said.group(1).splitlines()] == (
+        server.policy(["https://${local.sites.inner.host}", sign_in], reach, [bucket]).split("; ")
+    )
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_all_the_server_answers_is_sent_with_the_policy_by_whatever_address_the_page_is_asked_for(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from duplex_voice import server
+
+    async def go() -> None:
+        app = server.application(server.arguments(["--pages", str(tmp_path), "--pages-origin", "http://127.0.0.1:9"]))
+        app.on_startup.clear()
+        app.on_cleanup.clear()
+        async with TestClient(TestServer(app)) as client:
+            for path in ("/", "/index.html", "/index.html/", "/worklets.js", "/nothing"):
+                response = await client.get(path)
+                assert response.headers["Content-Security-Policy"] == server.policy(["http://127.0.0.1:9"], [], []), path
+
+    if (server.WEB / "index.html").is_file():
+        asyncio.run(go())
 
 
 def test_a_conversation_begins_with_a_copy_of_the_apps_page_at_the_shelf_or_with_what_it_last_showed(tmp_path):

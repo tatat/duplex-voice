@@ -37,8 +37,9 @@ locals {
     outer = { host = "app.${var.site_domain}", path = "outer" }
     inner = { host = "pages.${var.site_domain}", path = "${local.site_pages}shown" } # what duplex_voice/pages.py shows (S3Shelf)
   }
-  auth_host  = "auth.${var.site_domain}"
-  site_pages = "pages/" # where the conversations' pages are kept in the bucket: drafts/ and shown/ under it
+  auth_host    = "auth.${var.site_domain}"
+  files_origin = "https://${aws_s3_bucket.files.bucket}.s3.${var.region}.amazonaws.com"
+  site_pages   = "pages/" # where the conversations' pages are kept in the bucket: drafts/ and shown/ under it
 
   # What the Runtime's container may do there, and what it is started with (main.tf): it keeps the conversations'
   # pages there.
@@ -245,10 +246,24 @@ resource "aws_cloudfront_response_headers_policy" "pages" {
 resource "aws_cloudfront_response_headers_policy" "app" {
   name = "duplex-voice-app"
   security_headers_config {
-    # And it is not shown in a frame, anyone's.
+    # What the page may load and reach, as the app's own server says it (duplex_voice/server.py, policy): its own
+    # files; Cognito, the Runtime and the bucket of the conversations' files; in its frame the conversations'
+    # pages, which pass through the sign-in page on their way in, and nothing at its own origin; and the page
+    # itself in nobody's frame.
     content_security_policy {
-      content_security_policy = "frame-ancestors 'none'"
-      override                = true
+      content_security_policy = join("; ", [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' ${local.files_origin}",
+        "connect-src 'self' https://cognito-idp.${var.region}.amazonaws.com https://bedrock-agentcore.${var.region}.amazonaws.com wss://bedrock-agentcore.${var.region}.amazonaws.com ${local.files_origin} https://${local.auth_host}",
+        "frame-src https://${local.sites.inner.host} https://${local.auth_host}",
+        "worker-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+      ])
+      override = true
     }
     content_type_options {
       override = true

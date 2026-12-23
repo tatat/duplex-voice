@@ -212,36 +212,30 @@ async def _clips(app: web.Application, speaker: int):
         raise
 
 
-def allowed(page: str, more: dict[str, list[str]]) -> str:
-    """The page, saying what it may reach besides where it came from (its Content-Security-Policy:
-    web/vite.config.ts): for each directive, the origins added. Its frame holds what is added and nothing else (not
-    what is at the page's own origin, which the page itself is). ValueError where the page does not say a directive."""
-    for directive, origins in more.items():
-        said = FRAMES if directive == "frame-src" else f"{directive} 'self'"
-        if page.count(said) != 1:
-            raise ValueError(f"the page does not say {directive}")
-        if origins:
-            page = page.replace(said, " ".join([said.removesuffix(" 'none'"), *origins]))
-    return page
+def policy(frames: list[str], reach: list[str], pictures: list[str]) -> str:
+    """What the app's page may load and reach (its Content-Security-Policy, which whoever gives the page out sends
+    with it: here, and deploy/terraform/site.tf): its own files, and nothing sent anywhere but where it came from
+    and ``reach``; pictures from ``pictures`` too; in its frame, what is at ``frames`` and nothing else (not what is
+    at the page's own origin, which the page itself is); and the page itself in nobody's frame. (What a script that
+    got into the page could still do is take the whole page somewhere else, with what it read in the address: no
+    policy holds a page where it is.)"""
+    said = {"img-src 'self'": pictures, "connect-src 'self'": reach, "frame-src": frames or ["'none'"]}
+    return "; ".join([*POLICY[:3], *(" ".join([directive, *more]) for directive, more in said.items()), *POLICY[3:]])
 
 
-FRAMES = "frame-src 'none'"  # as the page is built: no frame at all, until whoever gives it out says where the pages are
-# The page is not shown in a frame, anyone's (a meta tag cannot say so).
-UNFRAMED = {"Content-Security-Policy": "frame-ancestors 'none'"}
+POLICY = [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "worker-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+]
 
 
 async def _index(request: web.Request) -> web.StreamResponse:
-    # The page reaches nothing but where it came from, and its frame holds the conversations' pages, at the origin
-    # they are given out at, and nothing else. With files in a bucket, the bucket too, which the page posts to and
-    # reads from by itself.
-    kept = request.app.get("files")
-    bucket = [kept.origin] if isinstance(kept, files.S3) else []
-    more = {"frame-src": [request.app["shelf"].origin], "connect-src": bucket, "img-src": bucket}
-    try:
-        page = allowed((WEB / "index.html").read_text(), more)
-    except ValueError as error:
-        raise web.HTTPInternalServerError(text=f"{error}: the page is not as this server gives it out (web: npm run build)") from None
-    return web.Response(text=page, content_type="text/html", headers=UNFRAMED)
+    return web.FileResponse(WEB / "index.html")
 
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
@@ -580,6 +574,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--claude-federation needs --claude anthropic")
     if not (WEB / "index.html").exists():
         parser.error(f"the page has not been built ({WEB} is empty): npm --prefix web ci && npm --prefix web run build")
+    if "Content-Security-Policy" in (WEB / "index.html").read_text():
+        # (A policy in the page would hold beside the one sent with it, and keep its frame empty.)
+        parser.error(f"the page in {WEB} was built to say its own policy, which is sent with it now: npm --prefix web run build")
     return args
 
 
@@ -624,6 +621,12 @@ def application(args: argparse.Namespace) -> web.Application:
     async def fresh(request: web.Request, response: web.StreamResponse) -> None:
         # The page and its scripts change between runs: a browser must ask each time whether its copy still holds.
         response.headers.setdefault("Cache-Control", "no-cache")
+        # All that is answered here says what the page may load and reach, by whatever address the page is asked for.
+        # Its frame holds the conversations' pages, at the origin they are given out at; with files in a bucket, the
+        # page posts to the bucket and reads from it by itself.
+        kept = app.get("files")
+        bucket = [kept.origin] if isinstance(kept, files.S3) else []
+        response.headers["Content-Security-Policy"] = policy([app["shelf"].origin], bucket, bucket)
 
     app.on_response_prepare.append(fresh)
     app.on_startup.append(_start)
