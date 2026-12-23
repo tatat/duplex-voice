@@ -9,12 +9,14 @@ and draws what it likes from them.
 
 The app comes with one (``ROOM``). Others are written in a conversation (writer.py, with the tools at the end): a
 file at a time into the conversation's draft (Draft), which is shown when asked, as a copy that stays as it was. Those
-are kept in a directory and given out at an origin of their own (Shelf), which is not the app's page's: what is
-written in a conversation is run in a browser, and is kept from all that the app's own origin may reach.
+are kept in a directory and given out at an origin of their own (Shelf), or kept in a bucket which something
+else gives out (S3Shelf); either way not at the app's page's origin: what is written in a conversation is run in a
+browser, and is kept from all that the app's own origin may reach.
 """
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
+from botocore.exceptions import BotoCoreError, ClientError
 from strands import tool
 from strands.types.tools import ToolContext
 
@@ -320,6 +323,9 @@ class Shelf:
         here may ask for any other's files, by their address."""
         return self.root / hashlib.sha256(f"{self.key}/{room}".encode()).hexdigest()[:24]
 
+    def draft(self, room: str) -> Draft:
+        return Draft(self, room)
+
     async def _give(self, request: web.Request) -> web.StreamResponse:
         room, shown, name = (request.match_info[key] for key in ("room", "shown", "name"))
         if not re.fullmatch(r"[0-9a-f]{24}", room) or not SHOWN.fullmatch(shown) or not FILE.fullmatch(name):
@@ -359,6 +365,11 @@ class Shelf:
         return app
 
 
+def _start() -> dict[str, str]:
+    """The files of the page a draft begins as, its notes with them."""
+    return {path.name: path.read_text() for path in sorted(START.iterdir()) if path.is_file() and (FILE.fullmatch(path.name) or path.name == NOTES)}
+
+
 class Draft:
     """A conversation's page as it is being written: files, put or changed one at a time, and shown when asked
     (``show``), each time as a copy with an address of its own, which stays as it was whatever is written after.
@@ -368,6 +379,7 @@ class Draft:
     def __init__(self, shelf: Shelf, room: str) -> None:
         self.shelf, self.home = shelf, shelf.of(room)
         self.dir = self.home / "draft"
+        self.busy = asyncio.Lock()  # one thing is done to it at a time: its tools are run beside the event loop
 
     def names(self, notes: bool = True) -> list[str]:
         """The files there are (``notes`` false: the page's alone)."""
@@ -403,9 +415,10 @@ class Draft:
         """Nothing written yet: the draft is the page the app comes with, its notes with it, to be changed from there."""
         if self.names(notes=False):
             return
-        for path in sorted(START.iterdir()):
-            if path.is_file() and (FILE.fullmatch(path.name) or (path.name == NOTES and NOTES not in self.names())):
-                self.write(path.name, path.read_text())
+        mine = self.names()
+        for name, text in _start().items():
+            if name != NOTES or NOTES not in mine:
+                self.write(name, text)
 
     def reset(self) -> None:
         """The draft is the page the app comes with again: whatever was written is gone from it, its notes too. What
@@ -418,9 +431,8 @@ class Draft:
                 left.unlink()
             shutil.rmtree(left, ignore_errors=True)
         fresh.mkdir(parents=True)
-        for path in sorted(START.iterdir()):
-            if path.is_file() and (FILE.fullmatch(path.name) or path.name == NOTES):
-                (fresh / path.name).write_text(path.read_text())
+        for name, text in _start().items():
+            (fresh / name).write_text(text)
         if self.dir.is_symlink() or self.dir.exists():
             self.dir.rename(old)
         fresh.rename(self.dir)
@@ -440,13 +452,151 @@ class Draft:
             raise Unfit(f"definition.json: {error}") from None
         if not re.search(r'<script\s+src=(["\']?)\.\./stage\.js\1\s*>', self.read("index.html")):
             raise Unfit('index.html does not load ../stage.js (<script src="../stage.js"></script>, before the page\'s own scripts)')
+        return Page(f"{self.shelf.origin}/{self._copy(names)}/index.html", made)
+
+    def _copy(self, names: list[str]) -> str:
+        """The files named, as a copy of their own; where it is, from the origin."""
         shown = 1 + max((int(path.name) for path in self.home.iterdir() if SHOWN.fullmatch(path.name)), default=0)
         if not SHOWN.fullmatch(str(shown)):
             raise Unfit("this conversation's page has been shown as many times as it can be")
         (self.home / str(shown)).mkdir()
         for name in names:  # the page's files, and nothing else that may lie there
             (self.home / str(shown) / name).write_text(self.read(name))
-        return Page(f"{self.shelf.origin}/{self.home.name}/{shown}/index.html", made)
+        return f"{self.home.name}/{shown}"
+
+
+class S3Shelf:
+    """The pages written in conversations, kept in a bucket (``s3://bucket[/prefix]``) and given out at ``origin`` by
+    something else, which reads ``<prefix>shown/`` there and answers with the headers a page is to have (POLICY;
+    deploy/terraform/site.tf). The drafts lie beside it (``<prefix>drafts/``), where nothing is given out from."""
+
+    def __init__(self, where: str, origin: str, region: str | None = None, profile: str | None = None, client: Any = None) -> None:
+        bucket, _, prefix = where.removeprefix("s3://").partition("/")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+            raise ValueError(f"not a bucket's name: {bucket!r}")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", part) for part in prefix.strip("/").split("/") if prefix.strip("/")):
+            raise ValueError(f"not a prefix for the pages: {prefix!r}")
+        self.bucket, self.prefix = bucket, prefix.strip("/") + "/" if prefix.strip("/") else ""
+        self.root, self.origin = f"s3://{bucket}/{self.prefix}", origin.rstrip("/")
+        self._where, self._client, self._key = (region, profile), client, ""
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            from .aws import session
+
+            region, profile = self._where
+            self._client = session(profile).client("s3", region_name=region)
+        return self._client
+
+    @property
+    def key(self) -> str:
+        """What the conversations' directories are named with: made once, and kept in the bucket."""
+        if not self._key:
+            name = f"{self.prefix}drafts/key"
+            try:  # (written only where there is none: of two that begin at once, both go by the one that was first)
+                self.client.put_object(Bucket=self.bucket, Key=name, Body=secrets.token_hex(32).encode(), IfNoneMatch="*")
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") not in ("PreconditionFailed", "ConditionalRequestConflict"):
+                    raise
+            self._key = self.client.get_object(Bucket=self.bucket, Key=name)["Body"].read().decode().strip()
+        return self._key
+
+    def of(self, room: str) -> str:
+        """A conversation's own name in the bucket: as Shelf.of."""
+        return hashlib.sha256(f"{self.key}/{room}".encode()).hexdigest()[:24]
+
+    def draft(self, room: str) -> S3Draft:
+        return S3Draft(self, room)
+
+
+class S3Draft(Draft):
+    """A draft in a bucket: ``<prefix>drafts/<room>/`` holds it, and each showing is ``<prefix>shown/<room>/<n>/``,
+    with what any page may load beside them (``stage.js``, ``lib/``)."""
+
+    def __init__(self, shelf: S3Shelf, room: str) -> None:
+        self.shelf: Any = shelf
+        self._room = room
+        self.busy = asyncio.Lock()
+
+    @property
+    def _home(self) -> str:
+        return self.shelf.of(self._room)  # (asked of the bucket once, and not before a page is written)
+
+    @property
+    def _mine(self) -> str:
+        return f"{self.shelf.prefix}drafts/{self._home}/"
+
+    def _listed(self, prefix: str, delimiter: str = "") -> list[str]:
+        """What lies under ``prefix``, each without it (with ``delimiter``: the directories there)."""
+        client, found = self.shelf.client, []
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=self.shelf.bucket, Prefix=prefix, Delimiter=delimiter):
+            found += [one["Prefix"] for one in page.get("CommonPrefixes", [])] if delimiter else [one["Key"] for one in page.get("Contents", [])]
+        return [name.removeprefix(prefix).rstrip("/") for name in found]
+
+    def _put(self, key: str, text: str, name: str) -> None:
+        type = "text/markdown" if name == NOTES else TYPES[name.rpartition(".")[2]]
+        self.shelf.client.put_object(Bucket=self.shelf.bucket, Key=key, Body=text.encode(), ContentType=f"{type}; charset=utf-8", CacheControl="no-cache")
+
+    def _named(self, name: object) -> str:
+        if not isinstance(name, str) or not (FILE.fullmatch(name) or name == NOTES):
+            raise Unfit(f"{name}: a file's name is a-z, 0-9, _ and -, ending in .{', .'.join(TYPES)} (no directories), or {NOTES}")
+        return name
+
+    def names(self, notes: bool = True) -> list[str]:
+        return sorted(name for name in self._listed(self._mine) if FILE.fullmatch(name) or (notes and name == NOTES))
+
+    def read(self, name: object) -> str:
+        try:
+            return self.shelf.client.get_object(Bucket=self.shelf.bucket, Key=self._mine + self._named(name))["Body"].read().decode()
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
+                raise
+            raise Unfit(f"{name}: there is no such file ({', '.join(self.names()) or 'nothing has been written yet'})") from None
+
+    def write(self, name: object, text: object) -> None:
+        name = self._named(name)
+        if not isinstance(text, str) or len(text) > SIZE:
+            raise Unfit(f"{name}: a file is text, of at most {SIZE} characters")
+        mine = self.names(notes=False)
+        if name not in mine and len(mine) >= FILES and name != NOTES:
+            raise Unfit(f"a page has at most {FILES} files")
+        self._put(self._mine + name, text, name)
+
+    def reset(self) -> None:
+        # The app's files first, then whatever else lies there is removed: where this stops on its way, the draft
+        # has the app's page in it, and files of the old one beside.
+        start = _start()
+        for name, text in start.items():
+            self._put(self._mine + name, text, name)
+        for name in self._listed(self._mine):
+            if name not in start:
+                self.shelf.client.delete_object(Bucket=self.shelf.bucket, Key=self._mine + name)
+
+    def _copy(self, names: list[str]) -> str:
+        client, bucket = self.shelf.client, self.shelf.bucket
+        home = f"{self.shelf.prefix}shown/{self._home}/"
+        shown = 1 + max((int(name) for name in self._listed(home, "/") if SHOWN.fullmatch(name)), default=0)
+        if not SHOWN.fullmatch(str(shown)):
+            raise Unfit("this conversation's page has been shown as many times as it can be")
+        # What any page may load, beside the showings as it is beside the app's own pages: as this app has it now.
+        common = {"stage.js": HERE / "stage.js"} | {f"lib/{path.name}": path for path in (sorted(LIB.glob("*.js")) if LIB.is_dir() else [])}
+        for name, path in common.items():
+            data = path.read_bytes()
+            if not self._same(home + name, data):
+                client.put_object(Bucket=bucket, Key=home + name, Body=data, ContentType="text/javascript; charset=utf-8", CacheControl="no-cache")
+        for name in names:  # the page's files, and nothing else that may lie there
+            client.copy_object(Bucket=bucket, Key=f"{home}{shown}/{name}", CopySource={"Bucket": bucket, "Key": self._mine + name})
+        return f"{self._home}/{shown}"
+
+    def _same(self, key: str, data: bytes) -> bool:
+        try:
+            found = self.shelf.client.head_object(Bucket=self.shelf.bucket, Key=key)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") not in ("404", "NoSuchKey", "NotFound"):
+                raise
+            return False
+        return found["ETag"].strip('"') == hashlib.md5(data, usedforsecurity=False).hexdigest()
 
 
 GUIDE = """# The page in the frame
@@ -567,7 +717,9 @@ async def read_page_file(name: str, tool_context: ToolContext) -> str:
         name: The file's name (index.html, notes.md, ...).
     """
     try:
-        return _draft(tool_context).read(name)
+        draft = _draft(tool_context)
+        async with draft.busy:
+            return await asyncio.to_thread(draft.read, name)
     except Unfit as error:
         return f"Not read: {error}"
 
@@ -582,11 +734,13 @@ async def write_page_file(name: str, content: str, tool_context: ToolContext) ->
     """
     draft = _draft(tool_context)
     try:
-        draft.write(name, content)
+        async with draft.busy:
+            await asyncio.to_thread(draft.write, name, content)
+            names = await asyncio.to_thread(draft.names)
     except Unfit as error:
         return f"Not written: {error}"
     tool_context.invocation_state["note"](f"ページを書く（{name}）")
-    return f"Written. The files there are: {', '.join(draft.names())}"
+    return f"Written. The files there are: {', '.join(names)}"
 
 
 @tool(context=True)
@@ -600,10 +754,11 @@ async def edit_page_file(name: str, old: str, new: str, tool_context: ToolContex
     """
     draft = _draft(tool_context)
     try:
-        text = draft.read(name)
-        if not old or text.count(old) != 1:
-            return f"Not changed: old is in the file {text.count(old) if old else 0} times (give more of what is around it, so that it is there once)"
-        draft.write(name, text.replace(old, new))
+        async with draft.busy:
+            text = await asyncio.to_thread(draft.read, name)
+            if not old or text.count(old) != 1:
+                return f"Not changed: old is in the file {text.count(old) if old else 0} times (give more of what is around it, so that it is there once)"
+            await asyncio.to_thread(draft.write, name, text.replace(old, new))
     except Unfit as error:
         return f"Not changed: {error}"
     tool_context.invocation_state["note"](f"ページを直す（{name}）")
@@ -616,11 +771,15 @@ async def reset_page(tool_context: ToolContext) -> str:
     draft is replaced by that page's, notes.md too. Nobody sees it until show_page."""
     draft = _draft(tool_context)
     try:
-        draft.reset()
+        async with draft.busy:
+            await asyncio.to_thread(draft.reset)
+            names = await asyncio.to_thread(draft.names)
     except OSError as error:
         return f"Not put back, and the draft is as it was: {error}"
+    except (BotoCoreError, ClientError) as error:  # (in a bucket it is not put back all at once)
+        return f"Not put back as a whole: {error}. List and read the draft's files before going on: some may be the app's and some as they were."
     tool_context.invocation_state["note"]("ページを初期の部屋に戻す")
-    return f"Put back. What you remember of the files no longer holds: the files there are {', '.join(draft.names())}, as the app comes with them."
+    return f"Put back. What you remember of the files no longer holds: the files there are {', '.join(names)}, as the app comes with them."
 
 
 @tool(context=True)
@@ -628,7 +787,9 @@ async def show_page(tool_context: ToolContext) -> str:
     """Show the page as it is written: the frame of everyone in the conversation changes to it."""
     talk = tool_context.invocation_state["talk"]
     try:
-        page = _draft(tool_context).show()
+        draft = _draft(tool_context)
+        async with draft.busy:
+            page = await asyncio.to_thread(draft.show)
     except Unfit as error:
         return f"Not shown: {error}"
     await talk.show(page)

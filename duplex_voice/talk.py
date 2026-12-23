@@ -64,7 +64,7 @@ class Talk:
         store: files.Store | None = None,
         room: str = "",
         sandbox: object = None,
-        shelf: pages.Shelf | None = None,
+        shelf: pages.Shelf | pages.S3Shelf | None = None,
     ) -> None:
         self.send = send
         self.many = many or (lambda: False)
@@ -75,7 +75,7 @@ class Talk:
         self.files = files.Files(store, room, self.attached) if store else None
         self.sandbox = sandbox
         # The page written for this conversation, and whoever writes it (asked by the voice or the expert: used, expert.py).
-        self.draft = pages.Draft(shelf, room) if shelf else None
+        self.draft = shelf.draft(room) if shelf else None
         self.say = tell or (lambda *said, **how: None)  # what is going on behind the voice, for the pages to show
         self.writer = writer.Writer(self, lambda text: self.say(text, "page"), self.written) if shelf else None
         self.reshaped: Callable[[], object] = lambda: None  # for whoever has the voice told what its body now is

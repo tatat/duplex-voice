@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -75,7 +76,7 @@ async def _warm(args) -> None:
 async def _start(app: web.Application) -> None:
     args = app["args"]
     app["watchdog"] = asyncio.ensure_future(_watchdog())
-    if "shelf" in app:
+    if isinstance(app.get("shelf"), pages.Shelf):
         # The pages written in conversations, at an origin of their own: another port of this server's.
         app["shelf_runner"] = web.AppRunner(app["shelf"].app())
         await app["shelf_runner"].setup()
@@ -479,14 +480,16 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
     chat.add_argument(
         "--pages",
-        metavar="DIR",
+        metavar="WHERE",
         help="opus may write the page shown in the conversation's frame (the creature and its place). Where those are kept: "
-        "a directory. They are given out at --pages-origin, apart from the app's own page",
+        "a directory, given out by this server at --pages-origin, apart from the app's own page; or s3://BUCKET[/PREFIX], "
+        "given out by whatever answers at --pages-origin (deploy/terraform/site.tf)",
     )
     chat.add_argument(
         "--pages-origin",
         metavar="URL",
-        help="with --pages: where a browser finds those pages, which this server answers at, on --host and the port named (default: http://HOST:PORT+1)",
+        help="with --pages: where a browser finds those pages. For a directory, this server answers there, on --host and the port named "
+        "(default: http://HOST:PORT+1); for s3://, the origin of what gives the bucket out (https://HOST)",
     )
 
     aws = parser.add_argument_group("AWS")
@@ -535,17 +538,28 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     if args.pages:
         if not (args.live or args.sonic):
             parser.error("--pages needs --live or --sonic: opus writes them, and the first pipeline does not ask it")
-        if args.runtime:
-            parser.error("--pages is not for --runtime: the pages are given out by this server, at an origin of their own")
-        args.pages_origin = (args.pages_origin or f"http://{args.host}:{args.port + 1}").rstrip("/")
-        try:
-            where = urlsplit(args.pages_origin)
-            placed = where.scheme in ("http", "https") and bool(where.hostname and where.port) and where.port != args.port
-            placed = placed and args.pages_origin == f"{where.scheme}://{where.hostname}:{where.port}"  # and nothing more
-        except ValueError:
-            placed = False
-        if not placed:
-            parser.error("--pages-origin is an origin with a port of its own: http://HOST:PORT")
+        if args.pages.startswith("s3://"):
+            # Given out by something else: nothing is answered here, and the origin is whatever that is at.
+            placed = bool(re.fullmatch(r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?/?", args.pages_origin or ""))
+            try:
+                pages.S3Shelf(args.pages, args.pages_origin or "")
+            except ValueError as error:
+                parser.error(f"--pages: {error}")
+            if not placed:
+                parser.error("--pages s3://BUCKET needs --pages-origin https://HOST: where the bucket's pages are given out")
+            args.pages_origin = args.pages_origin.rstrip("/")
+        else:
+            if args.runtime:
+                parser.error("--pages with --runtime needs s3://BUCKET: a browser cannot reach another port of a Runtime")
+            args.pages_origin = (args.pages_origin or f"http://{args.host}:{args.port + 1}").rstrip("/")
+            try:
+                where = urlsplit(args.pages_origin)
+                placed = where.scheme in ("http", "https") and bool(where.hostname and where.port) and where.port != args.port
+                placed = placed and args.pages_origin == f"{where.scheme}://{where.hostname}:{where.port}"  # and nothing more
+            except ValueError:
+                placed = False
+            if not placed:
+                parser.error("--pages-origin is an origin with a port of its own: http://HOST:PORT")
     elif args.pages_origin:
         parser.error("--pages-origin needs --pages")
     if args.claude_federation and args.claude != "anthropic":
@@ -618,7 +632,11 @@ def application(args: argparse.Namespace) -> web.Application:
             app["files"] = files.Local(args.files)
             app.add_routes(app["files"].routes())
     if args.pages:
-        app["shelf"] = pages.Shelf(args.pages, args.pages_origin)
+        if args.pages.startswith("s3://"):
+            app["shelf"] = pages.S3Shelf(args.pages, args.pages_origin, args.aws_region, args.aws_profile)
+            print(f"pages written in conversations: kept in {app['shelf'].root}, given out at {args.pages_origin}", flush=True)
+        else:
+            app["shelf"] = pages.Shelf(args.pages, args.pages_origin)
     app.add_routes([web.get("/", _index), web.get("/index.html", _index), web.get("/api/speakers", _speakers)])
     app.router.add_static("/", WEB)
     return app

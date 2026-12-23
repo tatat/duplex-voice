@@ -18,6 +18,12 @@ variable "site_domain" {
   default     = ""
 }
 
+variable "site_pages" {
+  description = "With site_domain: the Runtime keeps the pages written in conversations in the site's bucket, given out at pages. of the domain. For an image that takes --pages s3://."
+  type        = bool
+  default     = false
+}
+
 # CloudFront takes its certificates and its functions from us-east-1, wherever the rest is.
 provider "aws" {
   alias   = "global"
@@ -32,10 +38,24 @@ locals {
   site = var.site_domain != ""
   # The two sites: where each is, and what of the bucket it gives out.
   sites = local.site ? {
-    outer = { host = "app.${var.site_domain}" }
-    inner = { host = "pages.${var.site_domain}" }
+    outer = { host = "app.${var.site_domain}", path = "outer" }
+    inner = { host = "pages.${var.site_domain}", path = "${local.site_pages}shown" } # what duplex_voice/pages.py shows (S3Shelf)
   } : {}
-  auth_host = "auth.${var.site_domain}"
+  auth_host  = "auth.${var.site_domain}"
+  site_pages = "pages/" # where the pages written in conversations are kept in the bucket: drafts/ and shown/ under it
+
+  # What the Runtime's container may do there, and what it is started with (main.tf), where it is to write pages.
+  pages_statements = flatten([for arn in(var.site_pages ? aws_s3_bucket.site[*].arn : []) : [
+    {
+      Sid      = "Pages"
+      Effect   = "Allow"
+      Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      Resource = "${arn}/${local.site_pages}*"
+    },
+    # (Without it, a file that is not there is answered as one that may not be seen.)
+    { Sid = "PagesList", Effect = "Allow", Action = "s3:ListBucket", Resource = arn },
+  ]])
+  pages_args = local.site && var.site_pages ? " --pages s3://${aws_s3_bucket.site[0].bucket}/${trimsuffix(local.site_pages, "/")} --pages-origin https://${local.sites.inner.host}" : ""
 }
 
 # ---- the domain
@@ -199,7 +219,7 @@ resource "aws_s3_bucket_policy" "site" {
       Effect    = "Allow"
       Principal = { Service = "cloudfront.amazonaws.com" }
       Action    = "s3:GetObject"
-      Resource  = "${aws_s3_bucket.site[0].arn}/${key}/*"
+      Resource  = "${aws_s3_bucket.site[0].arn}/${local.sites[key].path}/*"
       Condition = { StringEquals = { "AWS:SourceArn" = made.arn } }
     }]
   })
@@ -208,8 +228,8 @@ resource "aws_s3_bucket_policy" "site" {
 # Pages to try the two sites with: the outer shows the inner in a frame, and each says what its scripts can reach.
 resource "aws_s3_object" "site" {
   for_each = local.site ? {
-    "outer/index.html" = { from = "outer.html", type = "text/html; charset=utf-8" }
-    "inner/index.html" = { from = "inner.html", type = "text/html; charset=utf-8" }
+    "${local.sites.outer.path}/index.html" = { from = "outer.html", type = "text/html; charset=utf-8" }
+    "${local.sites.inner.path}/index.html" = { from = "inner.html", type = "text/html; charset=utf-8" }
   } : {}
   bucket = aws_s3_bucket.site[0].id
   key    = each.key
@@ -225,7 +245,7 @@ resource "aws_s3_object" "site" {
 resource "aws_s3_object" "probe" {
   count        = local.site ? 1 : 0
   bucket       = aws_s3_bucket.site[0].id
-  key          = "inner/probe.txt"
+  key          = "${local.sites.inner.path}/probe.txt"
   content      = "ok\n"
   content_type = "text/plain; charset=utf-8"
 }
@@ -236,6 +256,25 @@ resource "aws_cloudfront_origin_access_control" "site" {
   origin_access_control_origin_type = "s3"
   signing_behavior                  = "always"
   signing_protocol                  = "sigv4"
+}
+
+# As duplex_voice/pages.py answers a page it gives out itself (POLICY, which a test holds this to).
+resource "aws_cloudfront_response_headers_policy" "pages" {
+  count = local.site ? 1 : 0
+  name  = "duplex-voice-pages"
+  security_headers_config {
+    content_security_policy {
+      content_security_policy = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'none'; webrtc 'block'; base-uri 'none'; form-action 'none'"
+      override                = true
+    }
+    content_type_options {
+      override = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+  }
 }
 
 data "aws_cloudfront_cache_policy" "none" {
@@ -256,7 +295,7 @@ resource "aws_cloudfront_distribution" "site" {
   origin {
     origin_id                = "bucket"
     domain_name              = aws_s3_bucket.site[0].bucket_regional_domain_name
-    origin_path              = "/${each.key}"
+    origin_path              = "/${each.value.path}"
     origin_access_control_id = aws_cloudfront_origin_access_control.site[0].id
   }
 
@@ -267,6 +306,8 @@ resource "aws_cloudfront_distribution" "site" {
     cached_methods         = ["GET", "HEAD"]
     cache_policy_id        = data.aws_cloudfront_cache_policy.none[0].id # what is given out depends on who asks
     compress               = true
+    # The inner site's pages are written in conversations: answered with what this app's own server gives them.
+    response_headers_policy_id = each.key == "inner" ? aws_cloudfront_response_headers_policy.pages[0].id : null
 
     lambda_function_association {
       event_type = "viewer-request"

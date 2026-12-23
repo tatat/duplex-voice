@@ -50,7 +50,7 @@ class Session:
         tts,
         make: Callable[[Listener], Speaker] | None = None,
         store: files.Store | None = None,
-        shelf: pages.Shelf | None = None,
+        shelf: pages.Shelf | pages.S3Shelf | None = None,
     ) -> None:
         """``tts``: another voice that reads what Nova Sonic writes. ``make``: the engine, where it is neither Nova
         Sonic nor GPT-Live (the first pipeline, which the server puts together). ``store``: where the files attached

@@ -455,3 +455,128 @@ def test_the_watcher_takes_up_a_request_for_the_page_the_voice_said_it_passed_on
     short = [{"role": "user", "text": "猫にして"}, {"role": "assistant", "text": "頼んでおくね 待ってて"}]
     assert asyncio.run(watcher.unasked(short, pages=True)) == ("C", "猫に")
     assert asyncio.run(watcher.unasked(short, pages=True)) == ("", "")  # (a question for the expert is longer)
+
+
+class Bucket:
+    """Stands in for S3's client: the objects it holds, each with the type it was put with."""
+
+    def __init__(self) -> None:
+        self.held: dict[str, tuple[bytes, str]] = {}
+        self.puts = 0
+
+    def _missing(self, code: str = "NoSuchKey"):
+        from botocore.exceptions import ClientError
+
+        return ClientError({"Error": {"Code": code}}, "S3")
+
+    def put_object(self, Bucket, Key, Body, ContentType="", CacheControl="", IfNoneMatch=None):
+        if IfNoneMatch == "*" and Key in self.held:
+            raise self._missing("PreconditionFailed")
+        self.held[Key], self.puts = (Body, ContentType), self.puts + 1
+
+    def get_object(self, Bucket, Key):
+        import io
+
+        if Key not in self.held:
+            raise self._missing()
+        return {"Body": io.BytesIO(self.held[Key][0])}
+
+    def head_object(self, Bucket, Key):
+        import hashlib
+
+        if Key not in self.held:
+            raise self._missing("404")
+        return {"ETag": f'"{hashlib.md5(self.held[Key][0], usedforsecurity=False).hexdigest()}"'}
+
+    def copy_object(self, Bucket, Key, CopySource):
+        self.held[Key] = self.held[CopySource["Key"]]
+
+    def delete_object(self, Bucket, Key):
+        self.held.pop(Key, None)
+
+    def get_paginator(self, name):
+        held = self.held
+
+        class Pages:
+            def paginate(self, Bucket, Prefix, Delimiter=""):
+                under = sorted(key for key in held if key.startswith(Prefix))
+                if not Delimiter:
+                    return [{"Contents": [{"Key": key} for key in under[:2]]}, {"Contents": [{"Key": key} for key in under[2:]]}]
+                return [
+                    {
+                        "CommonPrefixes": [
+                            {"Prefix": one}
+                            for one in sorted({Prefix + key.removeprefix(Prefix).split("/")[0] + "/" for key in under if "/" in key.removeprefix(Prefix)})
+                        ]
+                    }
+                ]
+
+        return Pages()
+
+
+def test_a_draft_in_a_bucket_is_written_shown_and_put_back_as_one_in_a_directory_is():
+    bucket = Bucket()
+    shelf = pages.S3Shelf("s3://a-bucket/pages/", "https://pages.test/", client=bucket)
+    draft = shelf.draft("room1")
+    assert isinstance(draft, pages.S3Draft) and draft.names() == []
+    draft.begin()
+    home = shelf.of("room1")
+    assert home == pages.S3Shelf("s3://a-bucket/pages", "https://pages.test", client=bucket).of("room1")  # (the key is the bucket's)
+    assert home != shelf.of("room2") and "room1" not in home
+    assert draft.names() == ["creature.js", "definition.json", "index.html", "notes.md", "plan.js", "room.js"]
+    assert bucket.held[f"pages/drafts/{home}/index.html"][1] == "text/html; charset=utf-8"
+    assert bucket.held[f"pages/drafts/{home}/notes.md"][1] == "text/markdown; charset=utf-8"
+    with pytest.raises(pages.Unfit, match="no such file"):
+        draft.read("scene.js")
+    with pytest.raises(pages.Unfit, match="a file's name"):
+        draft.write("../key", "x")
+    page = draft.show()
+    assert page.url == f"https://pages.test/{home}/1/index.html" and page.definition == pages.ROOM.definition
+    shown = sorted(key.removeprefix(f"pages/shown/{home}/") for key in bucket.held if key.startswith("pages/shown/"))
+    assert [name for name in shown if name.startswith("1/")] == ["1/creature.js", "1/definition.json", "1/index.html", "1/plan.js", "1/room.js"]
+    assert "stage.js" in shown and bucket.held[f"pages/shown/{home}/stage.js"][0] == (pages.HERE / "stage.js").read_bytes()
+    # What was shown stays as it was; what any page loads is not sent again while it is the same.
+    draft.write("plan.js", "const PLAN = {};")
+    draft.write("extra.js", "x")
+    draft.begin()
+    assert draft.read("plan.js") == "const PLAN = {};"
+    puts = bucket.puts
+    assert draft.show().url.endswith("/2/index.html") and bucket.puts == puts
+    assert bucket.held[f"pages/shown/{home}/1/plan.js"][0] == (pages.START / "plan.js").read_bytes()
+    assert bucket.held[f"pages/shown/{home}/2/plan.js"][0] == b"const PLAN = {};"
+    draft.reset()
+    assert draft.names() == ["creature.js", "definition.json", "index.html", "notes.md", "plan.js", "room.js"]
+    assert draft.read("plan.js") == (pages.START / "plan.js").read_text() and f"pages/shown/{home}/2/extra.js" in bucket.held
+    with pytest.raises(ValueError, match="bucket"):
+        pages.S3Shelf("s3://Not_A_Bucket", "https://pages.test")
+    with pytest.raises(ValueError, match="prefix"):
+        pages.S3Shelf("s3://a-bucket/a/../b", "https://pages.test")
+
+
+def test_what_gives_the_bucket_out_answers_with_the_headers_this_server_gives_a_page():
+    from pathlib import Path
+
+    site = (Path(__file__).parent.parent / "deploy" / "terraform" / "site.tf").read_text()
+    assert f'"{pages.POLICY}"' in site
+
+
+def test_a_bucket_of_pages_is_given_out_at_an_origin_that_is_named_whole():
+    from duplex_voice import server
+
+    def parsed(*more: str):
+        return server.arguments(["--sonic", "--pages", "s3://a-bucket/pages", *more])
+
+    assert parsed("--pages-origin", "https://pages.example.com/", "--runtime").pages_origin == "https://pages.example.com"
+    for wrong in (
+        "http://pages.example.com",
+        "https://user@pages.example.com",
+        "https://pages.example.com:abc",
+        "https://pages.example.com/x",
+        "https://pages example.com",
+    ):
+        with pytest.raises(SystemExit):
+            parsed("--pages-origin", wrong)
+    with pytest.raises(SystemExit):
+        parsed()
+    with pytest.raises(SystemExit):
+        server.arguments(["--sonic", "--runtime", "--pages", "/tmp/pages"])

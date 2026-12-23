@@ -129,11 +129,14 @@ class Writer:
             asked = f"Asked:\n{self._taken()}"
             try:
                 draft, fresh = self.talk.draft, self.agent is None
-                draft.begin()
+                async with draft.busy:
+                    await asyncio.to_thread(draft.begin)
                 self.agent = self.agent or self._made()
                 if fresh:  # it remembers nothing: how things are, and what was kept for whoever goes on
-                    files = ", ".join(draft.names())
-                    notes = draft.read(pages.NOTES) if pages.NOTES in draft.names() else "(there are none)"
+                    async with draft.busy:
+                        names = await asyncio.to_thread(draft.names)
+                        notes = await asyncio.to_thread(draft.read, pages.NOTES) if pages.NOTES in names else "(there are none)"
+                    files = ", ".join(names)
                     asked += f"\n\nShown now: {self.talk.body.definition.name}\nThe draft's files: {files}\n\nnotes.md:\n{notes}"
                 result = await self.agent.invoke_async(asked, invocation_state=state, limits={"turns": TURNS})
                 said = str(result).strip() or "ページの作業を終えた。"
