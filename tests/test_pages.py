@@ -14,7 +14,7 @@ from test_expert import Opus, Reply, results
 from test_files import answered, call
 from yarl import URL
 
-from duplex_voice import character, expert, pages, voice
+from duplex_voice import arguments, character, expert, pages, server, voice
 from duplex_voice.speaker import Unsupported
 from duplex_voice.talk import Talk
 
@@ -550,10 +550,9 @@ def test_what_gives_the_bucket_out_answers_with_the_headers_this_server_gives_a_
 
 
 def test_a_bucket_of_pages_is_given_out_at_an_origin_that_is_named_whole():
-    from duplex_voice import server
 
     def parsed(*more: str):
-        return server.arguments(["--sonic", "--pages", "s3://a-bucket/pages", *more])
+        return arguments.parse(["--sonic", "--pages", "s3://a-bucket/pages", *more])
 
     assert parsed("--pages-origin", "https://pages.example.com/", "--runtime").pages_origin == "https://pages.example.com"
     for wrong in (
@@ -570,14 +569,12 @@ def test_a_bucket_of_pages_is_given_out_at_an_origin_that_is_named_whole():
     # A Runtime's are in a bucket: a browser cannot reach another port of it.
     for directory in ([], ["--pages", "/tmp/pages"]):
         with pytest.raises(SystemExit):
-            server.arguments(["--sonic", "--runtime", *directory])
+            arguments.parse(["--sonic", "--runtime", *directory])
     # Kept in a directory unless said, and given out at the server's next port; whatever the engine.
-    assert (server.arguments([]).pages, server.arguments(["--port", "9000"]).pages_origin) == ("pages", "http://127.0.0.1:9001")
+    assert (arguments.parse([]).pages, arguments.parse(["--port", "9000"]).pages_origin) == ("pages", "http://127.0.0.1:9001")
 
 
 def test_the_page_is_given_out_saying_what_it_may_reach_besides_where_it_came_from():
-    from duplex_voice import server
-
     # Its frame holds what it is told and nothing else: not what is at the page's own origin.
     assert server.policy(["https://pages.test"], ["https://b.s3.test"], ["https://b.s3.test"]) == (
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://b.s3.test; "
@@ -601,10 +598,8 @@ def test_the_page_is_given_out_saying_what_it_may_reach_besides_where_it_came_fr
 def test_all_the_server_answers_is_sent_with_the_policy_by_whatever_address_the_page_is_asked_for(tmp_path):
     from aiohttp.test_utils import TestClient, TestServer
 
-    from duplex_voice import server
-
     async def go() -> None:
-        app = server.application(server.arguments(["--pages", str(tmp_path), "--pages-origin", "http://127.0.0.1:9"]))
+        app = server.application(arguments.parse(["--pages", str(tmp_path), "--pages-origin", "http://127.0.0.1:9"]))
         app.on_startup.clear()
         app.on_cleanup.clear()
         async with TestClient(TestServer(app)) as client:
@@ -612,7 +607,7 @@ def test_all_the_server_answers_is_sent_with_the_policy_by_whatever_address_the_
                 response = await client.get(path)
                 assert response.headers["Content-Security-Policy"] == server.policy(["http://127.0.0.1:9"], [], []), path
 
-    if (server.WEB / "index.html").is_file():
+    if (arguments.WEB / "index.html").is_file():
         asyncio.run(go())
 
 

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from conftest import room, shelf
 
-from duplex_voice import character, engines, expert, pages, server
+from duplex_voice import arguments, character, engines, expert, pages
 from duplex_voice.nova import sonic as sonic_module
 from duplex_voice.nova import wire
 from duplex_voice.room import session as session_module
@@ -67,7 +67,7 @@ class Socket:
 def opened(monkeypatch, tmp_path):
     """Every stream opened, in order; a second or so each, as in life, shortened."""
     (tmp_path / "index.html").write_text("")
-    monkeypatch.setattr(server, "WEB", tmp_path)
+    monkeypatch.setattr(arguments, "WEB", tmp_path)
     links: list[Link] = []
 
     async def open_(region, profile, told=None):
@@ -80,7 +80,7 @@ def opened(monkeypatch, tmp_path):
 
 
 def made(room: Room, *flags: str, tts: Any = None) -> Session:
-    args = server.arguments(["--sonic", *flags])
+    args = arguments.parse(["--sonic", *flags])
     return Session(room, {}, args, engines.nova_sonic(args, tts), shelf())
 
 
