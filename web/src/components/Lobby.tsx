@@ -34,7 +34,7 @@ export function Lobby({ c, view }: { c: Conversation; view: View }) {
               {mics.map((mic) => <option key={mic.id} value={mic.id}>{mic.label}</option>)}
             </select>
           </label>
-          <label className="field" id="transport-row" hidden={setup?.engine !== "gpt-live"}>接続
+          <label className="field" id="transport-row" hidden={!setup?.webrtc}>接続
             <select id="transport" value={settings.transport} onChange={(event) => c.choose({ transport: event.target.value === "webrtc" ? "webrtc" : "ws" })}>
               <option value="ws">WebSocket（音が欠けない）</option>
               <option value="webrtc">WebRTC（遅れが小さい）</option>

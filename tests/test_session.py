@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from conftest import room, shelf
 
-from duplex_voice import character, expert, pages, server
+from duplex_voice import character, engines, expert, pages, server
 from duplex_voice.nova import sonic as sonic_module
 from duplex_voice.nova import wire
 from duplex_voice.room import session as session_module
@@ -79,11 +79,16 @@ def opened(monkeypatch, tmp_path):
     return links
 
 
+def made(room: Room, *flags: str, tts: Any = None) -> Session:
+    args = server.arguments(["--sonic", *flags])
+    return Session(room, {}, args, engines.nova_sonic(args, tts), shelf())
+
+
 async def begun(*flags: str, tts: Any = None) -> tuple[Session, Socket]:
     """A conversation on its first stream, with one page in the room (``tts``: the voice that reads what the model writes)."""
     room, socket = Room("r"), Socket()
     room.members.append(Participant(cast(Any, socket), "A"))
-    session = Session(room, {}, server.arguments(["--sonic", *flags]), tts, shelf())
+    session = made(room, *flags, tts=tts)
     session.sonic.current = await session.sonic.connect([], "")
     session.sonic.pumps[id(session.sonic.current)] = asyncio.ensure_future(session.sonic.pump(session.sonic.current))
     return session, socket
@@ -445,7 +450,7 @@ def test_ones_voice_is_passed_on_from_just_before_it_is_loud_until_it_has_been_q
         for one in (a, b):
             room.number(one)
             room.members.append(one)
-        session = Session(room, {}, server.arguments(["--sonic"]), None, shelf())
+        session = made(room)
 
         async def written() -> None:
             async with asyncio.timeout(2):
@@ -495,7 +500,7 @@ def test_a_frame_that_is_no_samples_is_neither_heard_nor_passed_on(opened):
 
 def test_one_who_comes_into_a_full_room_is_told_so_and_is_heard_once_somebody_goes(opened):
     async def run():
-        session = Session(Room("r"), {}, server.arguments(["--sonic"]), None, shelf())
+        session = made(Room("r"))
         sockets = [Socket() for _ in range(257)]
         pages = [Participant(cast(Any, socket), f"P{n}") for n, socket in enumerate(sockets)]
         for page in pages:
@@ -1153,7 +1158,7 @@ def test_a_model_whose_stream_ends_is_given_another_once_and_then_cannot_go_on(o
     async def run():
         room, socket = Room("r"), Socket()
         room.members.append(Participant(cast(Any, socket), "A"))
-        session = Session(room, {}, server.arguments(["--sonic"]), None, shelf())
+        session = made(room)
         await session.sonic.open()
         failing = asyncio.ensure_future(session.sonic.failed())
         session.sonic.over_for(session.sonic.current, RuntimeError("broken"))

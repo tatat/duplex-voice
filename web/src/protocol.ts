@@ -5,17 +5,27 @@
 export interface Speakers {
   speakers: { id: string | number; name: string }[];
   default: string | number;
-  /** "voicevox", "polly", "gpt-live", "nova-sonic" or "nova-sonic-voicevox". */
+  /** Which engine it is (engines.py): what the page keeps of one's choices is kept under it. */
   engine: string;
+  /** Its name, for people. */
+  label: string;
+  /** The model that says its answers, for the line under each. */
+  says: string;
+  /** It makes short sounds of listening, which one can do without. */
+  nods: boolean;
+  /** The page can exchange its voice with it directly. */
+  webrtc: boolean;
+  /** Its voice comes as it is to be heard, silence and all. */
+  continuous: boolean;
   persona: string;
   /** Whether the conversation can be a meeting: the name the model is then called by, and how it begins. */
-  gate?: { name: string; on: boolean } | null;
+  gate: { name: string; on: boolean } | null;
   /** Who is in the page's room already. */
-  room?: Present;
+  room: Present;
   /** Who signed in, where the page went straight to the Runtime (direct.ts adds it). */
   signed?: string;
   /** Whether files can be attached to the conversation. */
-  files?: boolean;
+  files: boolean;
 }
 
 /** A file attached to the conversation (files.py). `by`: whose page sent it ("": the expert made it). `url`: where

@@ -471,7 +471,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
     class Session:
         """Stands in for the conversation: goes on until it is cancelled."""
 
-        def __init__(self, room, asked, args, tts, shelf, make, store) -> None:
+        def __init__(self, room, asked, args, kind, shelf, store) -> None:
             self.room = room
 
         async def run(self) -> None:
@@ -482,7 +482,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
         monkeypatch.setattr(handler, "ROOMS", {})
         app = web.Application()
         app["args"] = SimpleNamespace(runtime=False)
-        app["shelf"] = None
+        app["shelf"] = app["engine"] = None
         app.add_routes([web.get("/ws", handler.socket)])
         async with TestClient(TestServer(app)) as client:
 

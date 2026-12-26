@@ -15,9 +15,9 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from . import files, live, llm, nova, pages, probe, sandbox, voice, websearch
+from . import engines, files, live, llm, nova, pages, probe, sandbox, voice, websearch
 from .asr import DEFAULT_MODEL, Transcriber
-from .conversation import Conversation, Options, make_clips
+from .conversation import make_clips
 from .recognizers import TranscribeSession, WhisperSession
 from .room import room_key, room_now, socket
 from .tts import Polly, Voicevox
@@ -92,7 +92,7 @@ async def _start(app: web.Application) -> None:
                     try:
                         print(f"VOICEVOX {await app['tts'].version()} reads what Nova Sonic writes", flush=True)
                         # The first reading of a voice loads it, which takes seconds: now, not in a conversation.
-                        await app["tts"].synthesize("あ", 3 if args.speaker is None else args.speaker)
+                        await app["tts"].synthesize("あ", app["engine"].voice)
                         app["ready"].set()
                         return
                     except Exception as error:  # noqa: BLE001 - not yet
@@ -241,59 +241,13 @@ async def _index(request: web.Request) -> web.StreamResponse:
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
     """What a page needs before it starts: the voices, the person, and who is in its room already (``room``, or ``?room=``)."""
-    now = room_now(room_key(room if room is not None else request.query.get("room")))
-    if request.app["args"].sonic and "tts" in request.app:
-        speaker = request.app["args"].speaker
-        return web.json_response(
-            {
-                "speakers": await request.app["tts"].speakers(),
-                "default": 3 if speaker is None else speaker,
-                "engine": "nova-sonic-voicevox",
-                "files": "files" in request.app,
-                "persona": request.app["args"].persona or llm.DEFAULT_PERSONA,
-                "gate": _gate(request.app["args"]),
-                "room": now,
-            }
-        )
-    if request.app["args"].sonic:
-        return web.json_response(
-            {
-                "speakers": [{"id": voice, "name": name} for voice, name in nova.VOICES],
-                "default": nova.VOICES[0][0],
-                "engine": "nova-sonic",
-                "files": "files" in request.app,
-                "persona": request.app["args"].persona or voice.PERSONA,
-                "gate": _gate(request.app["args"]),
-                "room": now,
-            }
-        )
-    if request.app["args"].live:
-        return web.json_response(
-            {
-                "speakers": [{"id": voice, "name": name} for voice, name in live.VOICES],
-                "default": live.VOICES[0][0],
-                "engine": "gpt-live",
-                "files": "files" in request.app,
-                "persona": request.app["args"].persona or voice.PERSONA,
-                "room": now,
-            }
-        )
     return web.json_response(
         {
-            "speakers": await request.app["tts"].speakers(),
-            "default": request.app["options"].speaker,
-            "engine": request.app["args"].tts,
-            "persona": request.app["options"].persona,
-            "room": now,
+            **await request.app["engine"].offer(),
+            "files": "files" in request.app,
+            "room": room_now(room_key(room if room is not None else request.query.get("room"))),
         }
     )
-
-
-def _gate(args) -> dict | None:
-    """Whether a page may make the conversation a meeting, by what name the model is then called, and how it begins."""
-    if not (args.sonic_gate and args.sonic_transcribe):
-        return None
-    return {"name": args.sonic_gate.split(",")[0], "on": args.sonic_gate_start == "on"}
 
 
 async def _ping(request: web.Request) -> web.Response:
@@ -594,27 +548,17 @@ def application(args: argparse.Namespace) -> web.Application:
     # A Runtime is reached through AgentCore's door, which lets in who it should; its page lives elsewhere.
     app = web.Application(middlewares=[] if args.runtime else [_same_origin])
     app["args"] = args
-    if args.sonic and args.sonic_voice == "voicevox":
-        app["tts"] = Voicevox(args.tts_url, speed=args.speed or 1.25, profile=args.aws_profile, segment=args.tts_segment)
-    elif args.live or args.sonic:
-        pass
-    elif args.tts == "polly":
+    if not (args.live or args.sonic) and args.tts == "polly":
         app["tts"] = Polly(args.aws_region, args.aws_profile, speed=args.speed or 1.1)
-        speaker, persona = args.speaker or 0, args.persona or llm.PLAIN_PERSONA
-    else:
+    elif not args.live and (not args.sonic or args.sonic_voice == "voicevox"):
         app["tts"] = Voicevox(args.tts_url, speed=args.speed or 1.25, profile=args.aws_profile, segment=args.tts_segment)
-        speaker, persona = 3 if args.speaker is None else args.speaker, args.persona or llm.DEFAULT_PERSONA
-    if not (args.live or args.sonic):
-        app["options"] = Options(
-            speaker=speaker,
-            persona=persona,
-            filler_ms=args.filler_ms,
-            record_dir=args.record_dir,
-            opener=args.opener,
-            body=args.body,
-            stream=args.stream,
-            verbose=args.verbose,
-        )
+    if args.sonic:
+        app["engine"] = engines.nova_sonic(args, app.get("tts"))
+    elif args.live:
+        app["engine"] = engines.gpt_live(args)
+    else:
+        # (What recognizes is there once the server has started.)
+        app["engine"] = engines.pipeline(args, app["tts"], lambda: app["recognizer"](), lambda speaker: _clips(app, speaker))
     app["clips"] = {}
     app["talking"] = 0
     app["ready"] = asyncio.Event()  # with --runtime: VOICEVOX answers
@@ -636,9 +580,6 @@ def application(args: argparse.Namespace) -> web.Application:
     app.add_routes([web.get("/ws", _runtime_socket if args.runtime else socket)])
     if args.runtime:
         app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations)])
-    if not (args.live or args.sonic):
-        # The first pipeline, as a room's engine: a recognizer, Claude and a voice, put together here.
-        app["engine"] = lambda on: Conversation(on, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
     if args.files:
         if args.files.startswith("s3://"):
             app["files"] = files.S3.at(args.files, args.aws_region, args.aws_profile)

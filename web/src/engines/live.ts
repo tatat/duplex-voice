@@ -79,13 +79,7 @@ export class Live implements Engine {
 
   // GPT-Live reached by the page itself (WebRTC). Through the server it is a room's engine, as Nova Sonic is.
   private get steady(): boolean {
-    return this.setup.engine === "gpt-live" && !this.setup.inRoom;
-  }
-
-  // Who said it, under each answer.
-  private get voice(): string {
-    const { engine } = this.setup;
-    return engine.startsWith("nova-sonic") ? "sonic" : engine === "gpt-live" ? engine : "haiku"; // (the first pipeline's fast model)
+    return this.setup.webrtc && !this.setup.inRoom;
   }
 
   private said(role: Said["role"], event: Transcript): void {
@@ -100,7 +94,7 @@ export class Live implements Engine {
       this.broken = false;
       turn = { role, text: "", key: c.addTurn(role), id: event.turn };
       if (role === "assistant") {
-        turn.models = this.voice;
+        turn.models = this.setup.says;
         // How long after the user's last word the voice began, as the server measured it.
         if (event.wait_ms != null) turn.wait = Math.max(event.wait_ms, 0) / 1000;
         c.patchTurn(turn.key, { models: turn.models, wait: turn.wait });
@@ -109,7 +103,7 @@ export class Live implements Engine {
     }
     if (role === "assistant" && this.opus) {
       this.opus = false;
-      turn.models = `${this.voice} → opus`;
+      turn.models = `${this.setup.says} → opus`;
     }
     if (role === "user" && event.name) turn.name = event.name;
     let other: string | undefined;
@@ -301,7 +295,7 @@ export class Live implements Engine {
   private async startSocket(): Promise<void> {
     const { c } = this;
     const { settings } = c.view;
-    const continuous = this.setup.engine === "gpt-live"; // its voice comes as it is to be heard, silence and all
+    const { continuous } = this.setup; // its voice comes as it is to be heard, silence and all
     const device = c.mic;
     const microphone = await openMicrophone(device, () => !this.dropped && c.mic === device && c.micGone());
     if (this.dropped) return microphone.getTracks().forEach((track) => track.stop());

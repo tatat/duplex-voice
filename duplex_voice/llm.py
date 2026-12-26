@@ -27,7 +27,6 @@ BEDROCK_DEEP = "global.anthropic.claude-opus-4-6-v1"
 FALLBACK: dict = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
 HANDOFF = "[[OPUS]]"
 DEFAULT_PERSONA = "あなたはずんだもんです。語尾に「のだ」を付けて話します。"
-PLAIN_PERSONA = "あなたは気さくな話し相手です。くだけた口調で話します。"
 
 _BASE = """あなたは音声で会話しています。あなたの言葉はそのまま音声合成で読み上げられます。
 
