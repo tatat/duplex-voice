@@ -9,6 +9,7 @@ import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
 import type { Attachment, LiveEvent, LiveStart, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
+import { Units } from "../units";
 import type { Engine } from "./engine";
 
 /** A turn as the transcripts tell it, and its line in the log. */
@@ -351,45 +352,15 @@ export class Live implements Engine {
     // and when more than BEHIND has piled up, silence is skipped until it is caught up.
     const AHEAD = 0.25, BEHIND = 0.8;
     let id = 0, pushed = 0, since = 0, running = false, started = false;
-    // (Said of an earlier unit, after more was given: the player is not idle, and no quiet is put before the next.)
-    // The voice in units, as the room marks them: what is pushed to the player after a mark is that unit's, and the
-    // room is told when the first of it begins to be played and when the last of it has been.
-    let unit = 0, opening = false, played = -1;
-    const firsts = new Map<number, number>(); // the push a unit begins with -> the unit
-    const lasts = new Map<number, number>(); // a unit -> the last push of it so far
-    const ends = new Map<number, number>(); // the push a unit ends with -> the unit, once it has all been given
-    let begun = 0; // the unit last said to have begun
-    let cut = 0; // the unit that was coming when the page dropped what it had, until more of it comes or it ends
-    const say = (of: number, done: boolean) => {
-      if (!done) begun = of;
-      if (socket.readyState === 1) socket.send(JSON.stringify({ type: "played", id: of, done }));
-    };
-    // What was given to the player is thrown away: of that, nothing more is said. `keep`: the room does not know
-    // (the page's own doing), and goes on sending the unit it was on: what comes of it from here on is still its.
-    const forget = (keep = false) => {
-      if (keep) {
-        // Those it will not play after all are said to be done with (the one still coming is not: more of it comes).
-        for (const of of new Set([...lasts.keys(), ...ends.values()])) if (of !== unit) say(of, true);
-        opening = unit !== 0 && begun !== unit;
-        cut = lasts.has(unit) ? unit : cut;
-      } else unit = cut = 0;
-      firsts.clear(); lasts.clear(); ends.clear();
-    };
+    // The room is told what is played of the voice, a unit at a time.
+    const units = new Units((unit, done) => {
+      if (socket.readyState === 1) socket.send(JSON.stringify({ type: "played", id: unit, done }));
+    });
     sound.onPlayer((event) => {
       if (event.type === "idle") {
-        if (event.last === id - 1) running = false;
-        return;
-      }
-      if (event.type === "started") {
-        const of = firsts.get(event.id);
-        if (of != null) say(of, false);
-        firsts.delete(event.id);
-        return;
-      }
-      played = event.id;
-      const of = ends.get(event.id);
-      if (of != null) say(of, true);
-      ends.delete(event.id);
+        if (event.last === id - 1) running = false; // (else it was said before more was given: the player has that to play)
+      } else if (event.type === "started") units.started(event.id);
+      else units.done(event.id);
     });
     session.deadline = setTimeout(() => {
       if (this.live !== session || started) return;
@@ -417,29 +388,13 @@ export class Live implements Engine {
           c.setState("idle");
         } else if (event.type === "clear") {
           running = false;
-          forget(); // of what is thrown away, nothing more is said
+          units.forget();
           c.scene.hush();
           return sound.play({ type: "clear" });
         } else if (event.type === "pause" || event.type === "resume") {
           return sound.play({ type: event.type });
         } else if (event.type === "voice.unit") {
-          if (!event.end) {
-            unit = event.id;
-            opening = unit !== 0;
-          } else {
-            const last = lasts.get(event.id);
-            lasts.delete(event.id);
-            if (last == null) {
-              // None of it came, or it was thrown away; or the page dropped all it had of it, and is done with it.
-              if (cut === event.id) say(event.id, true);
-              cut = 0;
-              return;
-            }
-            if (last <= played) say(event.id, true);
-            else ends.set(last, event.id);
-            if (unit === event.id) unit = 0;
-          }
-          return;
+          return event.end ? units.ended(event.id) : units.begins(event.id);
         }
         return this.event(event);
       }
@@ -466,17 +421,12 @@ export class Live implements Engine {
       if (continuous && waiting > BEHIND && peak < 0.003) return;
       if (waiting > MOST) {
         running = false;
-        forget(true);
+        units.drop();
         sound.play({ type: "clear" });
         return; // this piece with the rest: the next begins afresh
       }
       pushed += samples.length;
-      if (unit) {
-        if (opening) firsts.set(id, unit);
-        opening = false;
-        lasts.set(unit, id);
-        if (cut === unit) cut = 0;
-      }
+      units.given(id);
       sound.play({ type: "push", id: id++, samples });
     });
     socket.onclose = () => {
