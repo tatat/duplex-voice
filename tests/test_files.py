@@ -506,14 +506,14 @@ def test_in_a_bucket_a_page_sends_and_reads_at_addresses_signed_for_it():
 
 
 def test_files_go_through_a_runtime_only_in_a_bucket(capsys):
-    from duplex_voice.server import arguments
+    from duplex_voice import arguments
 
-    assert arguments([*RUNTIME, "--files", "s3://a-bucket", "--code-interpreter"]).files == "s3://a-bucket"
+    assert arguments.parse([*RUNTIME, "--files", "s3://a-bucket", "--code-interpreter"]).files == "s3://a-bucket"
     with pytest.raises(SystemExit):
-        arguments([*RUNTIME, "--files", "/tmp/files"])
+        arguments.parse([*RUNTIME, "--files", "/tmp/files"])
     assert "needs s3://BUCKET" in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        arguments(["--sonic", "--files", "s3://a-bucket/a/../b"])
+        arguments.parse(["--sonic", "--files", "s3://a-bucket/a/../b"])
     assert "not a prefix" in capsys.readouterr().err
 
 

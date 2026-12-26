@@ -9,7 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from conftest import RUNTIME, room, shelf
 
-from duplex_voice import character, live, probe, remote, server
+from duplex_voice import arguments, character, live, probe, remote, server, startup
 
 
 def test_only_moves_the_page_knows_are_passed_on():
@@ -300,7 +300,7 @@ def test_the_probe_is_open_only_where_it_was_asked_for():
         can_read_body = True
 
         def __init__(self, probe: bool) -> None:
-            self.app = {"args": server.arguments([*RUNTIME, *(["--probe"] if probe else [])])}
+            self.app = {"args": arguments.parse([*RUNTIME, *(["--probe"] if probe else [])])}
 
         async def json(self) -> Any:
             return {"op": "probe", "speaker": "x"}
@@ -335,7 +335,7 @@ def test_what_the_server_began_is_ended_with_it(monkeypatch):
 
             def wait(self, within=None):
                 if within is not None and not self.killed:
-                    raise server.subprocess.TimeoutExpired("voicevox", within)
+                    raise startup.subprocess.TimeoutExpired("voicevox", within)
                 return 0
 
             def kill(self) -> None:
@@ -346,7 +346,7 @@ def test_what_the_server_began_is_ended_with_it(monkeypatch):
         for name in ("watchdog", "engine_wait", "warm"):
             app[name] = asyncio.ensure_future(going(name))
         await asyncio.sleep(0)
-        await server._stop(cast(Any, app))
+        await startup.stop(cast(Any, app))
         assert sorted(ended) == ["clips", "engine_wait", "warm", "watchdog"]
         assert engine.asked == 1 and engine.killed  # asked to end, and made to when it did not
 
@@ -377,15 +377,15 @@ def test_a_voicevox_started_here_leaves_the_pipeline_to_begin_conversations_and_
         return "0.25"
 
     async def scenario(*argv: str) -> None:
-        app = server.application(server.arguments(["--asr", "transcribe", "--pages", str(tmp_path), *argv]))
+        app = server.application(arguments.parse(["--asr", "transcribe", "--pages", str(tmp_path), *argv]))
         make = app["engine"]
         monkeypatch.setattr(app["tts"], "version", version)
         app["shelf"] = None  # (its pages are not given out here)
-        await server._start(app)
+        await startup.start(app)
         assert app["engine"] is make  # what a room makes its engine with (room/handler.py)
-        await server._stop(app)
+        await startup.stop(app)
 
-    monkeypatch.setattr(server.subprocess, "Popen", Process)
+    monkeypatch.setattr(startup.subprocess, "Popen", Process)
     asyncio.run(scenario("--engine", "/voicevox/run"))
     assert [(one.command[0], one.ended) for one in began] == [("/voicevox/run", True)]
     asyncio.run(scenario())  # answering already: none is started, and there is none to end
@@ -451,10 +451,10 @@ def test_only_this_servers_own_page_may_open_its_sockets_and_post_to_it():
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
 def test_a_runtime_leaves_who_may_come_to_its_door(tmp_path, monkeypatch):
     (tmp_path / "index.html").write_text("")
-    monkeypatch.setattr(server, "WEB", tmp_path)
+    monkeypatch.setattr(arguments, "WEB", tmp_path)
 
     async def middlewares(*argv: str) -> int:
-        return len(server.application(server.arguments(["--pages", str(tmp_path / "pages"), *argv])).middlewares)
+        return len(server.application(arguments.parse(["--pages", str(tmp_path / "pages"), *argv])).middlewares)
 
     assert asyncio.run(middlewares("--sonic")) == asyncio.run(middlewares(*RUNTIME)) + 1
 

@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from conftest import RUNTIME
 
-from duplex_voice import server
+from duplex_voice import arguments, server
 from duplex_voice.room import handler
 
 
@@ -13,24 +13,24 @@ from duplex_voice.room import handler
 def page(tmp_path, monkeypatch):
     """A page that has been built, wherever the tests are run."""
     (tmp_path / "index.html").write_text("")
-    monkeypatch.setattr(server, "WEB", tmp_path)
+    monkeypatch.setattr(arguments, "WEB", tmp_path)
 
 
 def refused(capsys, *argv: str) -> str:
     with pytest.raises(SystemExit):
-        server.arguments(list(argv))
+        arguments.parse(list(argv))
     return capsys.readouterr().err
 
 
 def test_with_nothing_asked_it_is_the_first_pipeline_on_this_machine():
-    args = server.arguments([])
+    args = arguments.parse([])
     assert (args.host, args.port) == ("127.0.0.1", 8787)
     assert not args.live and not args.sonic
     assert (args.asr, args.tts, args.claude) == ("whisper", "voicevox", "anthropic")
 
 
 def test_a_runtime_listens_where_agentcore_asks():
-    args = server.arguments([*RUNTIME, "--port", "9000"])
+    args = arguments.parse([*RUNTIME, "--port", "9000"])
     assert (args.host, args.port) == ("0.0.0.0", 8080)
 
 
@@ -40,7 +40,7 @@ def test_a_runtime_is_nova_sonic(capsys):
 
 def test_names_are_heard_by_transcribe(capsys):
     assert "--sonic-gate needs --sonic-transcribe" in refused(capsys, "--sonic", "--sonic-gate", "ずんだもん")
-    assert server.arguments(["--sonic", "--sonic-transcribe", "--sonic-gate", "ずんだもん"]).sonic_gate == "ずんだもん"
+    assert arguments.parse(["--sonic", "--sonic-transcribe", "--sonic-gate", "ずんだもん"]).sonic_gate == "ずんだもん"
 
 
 def test_federation_is_anthropics(capsys):
@@ -63,7 +63,7 @@ def test_what_is_nova_sonics_needs_it(capsys):
 
 def test_models_are_named_for_bedrock(capsys):
     assert "need --claude bedrock" in refused(capsys, "--claude-deep", "some-model")
-    assert server.arguments(["--claude", "bedrock", "--claude-fast", "some-model"]).claude_fast == "some-model"
+    assert arguments.parse(["--claude", "bedrock", "--claude-fast", "some-model"]).claude_fast == "some-model"
 
 
 @pytest.mark.parametrize("speed", ["0", "nan", "-1", "5"])
@@ -75,7 +75,7 @@ def test_an_engine_is_started_where_the_address_says(capsys):
     assert "a host and a port" in refused(capsys, "--engine", "/opt/run", "--tts-url", "http://localhost")
     assert "first pipeline" in refused(capsys, "--engine", "/opt/run", "--sonic")
     assert "first pipeline" in refused(capsys, "--engine", "/opt/run", "--tts", "polly")
-    assert server.arguments(["--engine", "/opt/run", "--tts-url", "http://[::1]:50021"]).engine == "/opt/run"
+    assert arguments.parse(["--engine", "/opt/run", "--tts-url", "http://[::1]:50021"]).engine == "/opt/run"
 
 
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
@@ -90,7 +90,7 @@ def test_an_engine_is_started_where_the_address_says(capsys):
 )
 def test_the_socket_is_at_one_address_and_only_a_runtime_has_a_runtimes_doors(argv, socket, there, not_there, tmp_path):
     async def routes() -> list[tuple[str, str, object]]:
-        app = server.application(server.arguments(["--pages", str(tmp_path), *argv]))
+        app = server.application(arguments.parse(["--pages", str(tmp_path), *argv]))
         return [(route.method, route.resource.canonical, route.handler) for route in app.router.routes() if route.resource is not None]
 
     given = asyncio.run(routes())

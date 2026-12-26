@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from duplex_voice import live, llm, nova, server, voice
+from duplex_voice import arguments, live, llm, nova, server, voice
 from duplex_voice.engines import Engine
 
 GATE = ("--sonic-transcribe", "--sonic-gate", "ずんだもん,ずんだ")
@@ -13,10 +13,10 @@ GATE = ("--sonic-transcribe", "--sonic-gate", "ずんだもん,ずんだ")
 
 def engine(monkeypatch, tmp_path, *argv: str) -> Engine:
     (tmp_path / "index.html").write_text("")
-    monkeypatch.setattr(server, "WEB", tmp_path)
+    monkeypatch.setattr(arguments, "WEB", tmp_path)
 
     async def made() -> Engine:
-        app = server.application(server.arguments(["--pages", str(tmp_path / "pages"), *argv]))
+        app = server.application(arguments.parse(["--pages", str(tmp_path / "pages"), *argv]))
 
         async def speakers() -> list[dict]:
             return [{"id": 3, "name": "ずんだもん"}]
