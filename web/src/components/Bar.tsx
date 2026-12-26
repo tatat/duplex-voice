@@ -41,7 +41,9 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
       </span>
       <span id="state" className="state incall" data-state={view.state}>
         <Meter c={c} />
-        <span id="state-text">{view.muted && (view.state === "idle" || view.state === "hearing") ? "ミュート中" : STATES[view.state]}</span>
+        {/* That it is muted is always shown; speaking, thinking and connecting are shown beside it. */}
+        {view.muted && <span className="muted">ミュート中</span>}
+        {!(view.muted && (view.state === "idle" || view.state === "hearing")) && <span id="state-text">{STATES[view.state]}</span>}
       </span>
       <span id="timing" className="timing incall">{view.timing}</span>
       <span className="spacer" />

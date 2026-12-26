@@ -7,8 +7,9 @@
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup } from "../conversation";
 import { directReady, directSocket } from "../direct";
-import type { Attachment, LiveEvent, LiveStart, Transcript } from "../protocol";
+import type { Attachment, LiveEvent, LiveStart, StageEvent, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
+import { Status } from "../status";
 import { Units } from "../units";
 import type { Engine } from "./engine";
 
@@ -57,13 +58,17 @@ const RECONNECT = 8000;
 // More of the voice than this waiting to be played is not a reply but a player that stood still (the page put away):
 // it is dropped, not played minutes late.
 const MOST = 90;
+// The loudest of a piece of sound that is still silence.
+const SILENT = 0.003;
+
+/** Whether what has happened is a question given to the expert, or answered. */
+const asking = (event: StageEvent): event is Extract<StageEvent, { name: "asking"; on: boolean }> => event.kind === "app" && event.name === "asking";
 
 export class Live implements Engine {
   private live: Session | null = null;
   private dropped = false;
   private told = false; // the server has said what went wrong
   private turns: Said[] = [];
-  private quiet: ReturnType<typeof setTimeout> | undefined;
   private closing: ReturnType<typeof setTimeout> | undefined;
   private opus = false; // the next words come from what opus found
   private me: string | null = null; // what the room calls this page
@@ -76,7 +81,11 @@ export class Live implements Engine {
   // an engine is one conversation, and nothing of it is to reach the page once it is over, or the next one.
   private over = new AbortController();
 
-  constructor(private c: Conversation, private setup: Setup) {}
+  private status: Status;
+
+  constructor(private c: Conversation, private setup: Setup) {
+    this.status = new Status((state) => c.setState(state));
+  }
 
   // GPT-Live reached by the page itself (WebRTC). Through the server it is a room's engine, as Nova Sonic is.
   private get steady(): boolean {
@@ -117,9 +126,7 @@ export class Live implements Engine {
     c.patchTurn(turn.key, { text: turn.text, models: turn.models, name: turn.name, ...(other == null ? {} : { other }) });
     if (role === "assistant") c.scene.said(turn.key, turn.text, (turn.models ?? "").includes("opus"));
     else c.scene.heard(turn.key, turn.text, turn.name);
-    c.setState(role === "user" ? "hearing" : "speaking");
-    clearTimeout(this.quiet);
-    this.quiet = setTimeout(() => c.setState("idle"), 1200);
+    if (role === "user") this.status.hears();
   }
 
   // What came in is read; what cannot be read leaves the conversation in no state to go on from.
@@ -250,8 +257,13 @@ export class Live implements Engine {
       const file = this.done(event.ref);
       c.error(`${file ? `「${file.name}」を` : ""}添付できませんでした: ${event.message}`);
     }
-    else if (event.type === "stage.events") c.scene.shown(event); // the page in the frame, the same for everyone
-    else if (event.type === "stage.event") c.scene.done(event);
+    else if (event.type === "stage.events") { // the page in the frame, the same for everyone
+      c.scene.shown(event);
+      this.status.asks(event.events.findLast(asking)?.on ?? false);
+    } else if (event.type === "stage.event") {
+      c.scene.done(event);
+      if (asking(event.event)) this.status.asks(event.event.on);
+    }
     else if (event.type === "session.input_transcript.delta") this.said("user", event);
     else if (event.type === "session.output_transcript.delta") this.said("assistant", event);
     else if (event.type === "opus") this.opus = true;
@@ -358,7 +370,9 @@ export class Live implements Engine {
     });
     sound.onPlayer((event) => {
       if (event.type === "idle") {
-        if (event.last === id - 1) running = false; // (else it was said before more was given: the player has that to play)
+        if (event.last !== id - 1) return; // it was said before more was given: the player has that to play
+        running = false;
+        this.status.plays(false);
       } else if (event.type === "started") units.started(event.id);
       else units.done(event.id);
     });
@@ -385,13 +399,15 @@ export class Live implements Engine {
           started = true;
           clearTimeout(session.deadline);
           if (c.view.muted) this.setMuted(true); // muted while the session was being begun: it is told now
-          c.setState("idle");
+          this.status.begin();
         } else if (event.type === "clear") {
           running = false;
+          this.status.cut();
           units.forget();
           c.scene.hush();
           return sound.play({ type: "clear" });
         } else if (event.type === "pause" || event.type === "resume") {
+          this.status.holds(event.type === "pause");
           return sound.play({ type: event.type });
         } else if (event.type === "voice.unit") {
           return event.end ? units.ended(event.id) : units.begins(event.id);
@@ -418,9 +434,10 @@ export class Live implements Engine {
         sound.play({ type: "push", id: id++, samples: new Float32Array(pushed) });
       }
       const waiting = pushed / 24000 - (sound.context.currentTime - since);
-      if (continuous && waiting > BEHIND && peak < 0.003) return;
+      if (continuous && waiting > BEHIND && peak < SILENT) return;
       if (waiting > MOST) {
         running = false;
+        this.status.cut();
         units.drop();
         sound.play({ type: "clear" });
         return; // this piece with the rest: the next begins afresh
@@ -428,11 +445,11 @@ export class Live implements Engine {
       pushed += samples.length;
       units.given(id);
       sound.play({ type: "push", id: id++, samples });
+      if (!continuous) this.status.plays(true);
+      else if (peak >= SILENT) this.status.sounds(waiting * 1000);
     });
     socket.onclose = () => {
-      if (this.live !== session) return;
-      if (!started && !this.told) c.error("会話を始められませんでした（接続が閉じました）。"); // (unless the server said why)
-      this.drop();
+      if (this.live === session) this.closed(started);
     };
     sound.onFrame(({ pcm, peak }) => {
       c.onLevel(peak);
@@ -461,9 +478,12 @@ export class Live implements Engine {
     audio.autoplay = true;
     this.turns = [];
     c.setState("connecting"); // until the session answers
+    let voice: AnalyserNode | null = null; // how loud the model's voice is, which the browser plays by itself
     peer.ontrack = (event) => {
       audio.srcObject = new MediaStream([event.track]);
       audio.play().catch(() => c.error("音声を再生できません。ページをクリックしてからもう一度始めてください。"));
+      voice = meter.createAnalyser();
+      meter.createMediaStreamSource(audio.srcObject).connect(voice);
     };
     const senders = microphone.getAudioTracks().map((track) => peer.addTrack(track, microphone));
     // The connection itself says when nothing gets through any more (the network changed, or went).
@@ -492,9 +512,13 @@ export class Live implements Engine {
     };
     if (c.mic !== device) this.setMic(c.mic); // another was chosen while the first was being asked for
     const samples = new Float32Array(analyser.fftSize);
+    const loudest = (of: AnalyserNode) => {
+      of.getFloatTimeDomainData(samples);
+      return samples.reduce((max, s) => Math.max(max, Math.abs(s)), 0);
+    };
     session.frame = setInterval(() => {
-      analyser.getFloatTimeDomainData(samples);
-      c.onLevel(samples.reduce((max, s) => Math.max(max, Math.abs(s)), 0));
+      c.onLevel(loudest(analyser));
+      if (voice && loudest(voice) >= SILENT) this.status.sounds();
     }, 60);
     session.stats = setInterval(() => this.stats(peer).catch(() => {}), 15000);
 
@@ -533,7 +557,7 @@ export class Live implements Engine {
       if (!event.sdp) throw new Error("この部屋には WebRTC では入れません");
       if (c.view.muted) this.setMuted(true); // muted while the session was being begun: it is told now
       peer.setRemoteDescription({ type: "answer", sdp: event.sdp }).then(
-        () => this.live === session && c.setState("idle"),
+        () => this.live === session && this.status.begin(),
         (error) => {
           if (this.live !== session) return;
           c.error(`GPT-Live に接続できません: ${error}`);
@@ -542,10 +566,17 @@ export class Live implements Engine {
       );
     });
     socket.onclose = () => {
-      if (this.live !== session) return;
-      if (!started && !this.told) c.error("会話を始められませんでした（接続が閉じました）。"); // (unless the server said why)
-      this.drop();
+      if (this.live === session) this.closed(started);
     };
+  }
+
+  // The way to the room has closed: told, unless the person is ending the conversation. Once it has begun, that is
+  // told whatever else the server has complained of before.
+  private closed(started: boolean): void {
+    if (this.closing) return this.drop();
+    if (started) this.c.error("サーバーとの接続が切れました。もう一度入り直してください。");
+    else if (!this.told) this.c.error("会話を始められませんでした（接続が閉じました）。"); // (unless the server said why)
+    this.drop();
   }
 
   // Another microphone, the conversation going on: opened beside the one there is, put in its place, and that one
@@ -639,7 +670,7 @@ export class Live implements Engine {
     this.dropped = true;
     this.over.abort();
     clearTimeout(this.closing);
-    clearTimeout(this.quiet);
+    this.status.end();
     for (const answer of [...this.links.values()]) answer(null, "会話が終わりました。");
     this.release();
     this.c.left(this);
