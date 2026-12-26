@@ -1,6 +1,6 @@
 """Several pages in one Nova Sonic room, saying what they are told to, and what each of them got back.
 
-    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws/sonic] [--room ID] [--gate] [--voices | --opus] SCRIPT
+    python scripts/room_client.py [--url ws://127.0.0.1:8787/ws] [--room ID] [--gate] [--voices | --opus] SCRIPT
     python scripts/room_client.py --runtime ARN --aws-profile PROFILE SCRIPT      # the app on AgentCore Runtime
 
 With --runtime the pages go straight to the Runtime that takes SigV4 (``terraform output -raw runtime_arn``),
@@ -71,7 +71,7 @@ async def synthesize(http: aiohttp.ClientSession, engine: str, text: str, speake
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("script")
-    parser.add_argument("--url", default="ws://127.0.0.1:8787/ws/sonic")
+    parser.add_argument("--url", default="ws://127.0.0.1:8787/ws")
     parser.add_argument("--engine", default="http://127.0.0.1:50021")
     parser.add_argument("--room", default=f"test{int(time.time()) % 100000}")
     parser.add_argument("--gate", action="store_true", help="begin as a meeting")

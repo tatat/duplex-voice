@@ -346,7 +346,7 @@ export class Live implements Engine {
     const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
     const socket = direct
       ? await directSocket(direct, c.room)
-      : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sonic?room=${c.room}`);
+      : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?room=${c.room}`);
     if (gone()) return socket.close(); // let go of while the socket's token was being got
     socket.binaryType = "arraybuffer";
     session.socket = socket;
@@ -568,7 +568,7 @@ export class Live implements Engine {
     }
     signal.throwIfAborted(); // ended while it was being got ready: no session is asked for
 
-    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sonic?room=${c.room}`);
+    const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?room=${c.room}`);
     session.socket = socket;
     let started = false;
     session.deadline = setTimeout(() => {

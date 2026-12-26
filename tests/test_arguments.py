@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from conftest import RUNTIME
 
-from duplex_voice import server
+from duplex_voice import nova, server
 
 
 @pytest.fixture(autouse=True)
@@ -79,19 +79,21 @@ def test_an_engine_is_started_where_the_address_says(capsys):
 
 @pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
 @pytest.mark.parametrize(
-    ("argv", "there", "not_there"),
+    ("argv", "socket", "there", "not_there"),
     [
-        ([], {"/ws/sonic"}, {"/ws", "/invocations", "/ping"}),
-        (["--live"], {"/ws/sonic"}, {"/ws", "/invocations", "/ping"}),
-        (["--sonic"], {"/ws/sonic"}, {"/ws", "/invocations", "/ping"}),
-        (RUNTIME, {"/ws/sonic", "/ws", "/ping", "/invocations"}, set()),
+        ([], nova.socket, set(), {"/invocations", "/ping"}),
+        (["--live"], nova.socket, set(), {"/invocations", "/ping"}),
+        (["--sonic"], nova.socket, set(), {"/invocations", "/ping"}),
+        (RUNTIME, server._runtime_socket, {"/ping", "/invocations"}, set()),
     ],
 )
-def test_only_the_engine_chosen_has_its_doors(argv, there, not_there, tmp_path):
-    async def paths() -> set[str]:
+def test_the_socket_is_at_one_address_and_only_a_runtime_has_a_runtimes_doors(argv, socket, there, not_there, tmp_path):
+    async def routes() -> list[tuple[str, str, object]]:
         app = server.application(server.arguments(["--pages", str(tmp_path), *argv]))
-        return {route.resource.canonical for route in app.router.routes() if route.resource is not None}
+        return [(route.method, route.resource.canonical, route.handler) for route in app.router.routes() if route.resource is not None]
 
-    found = asyncio.run(paths())
+    given = asyncio.run(routes())
+    found = {path for _, path, _ in given}
+    assert [handler for method, path, handler in given if method == "GET" and path.startswith("/ws")] == [socket]
     assert there <= found and not (not_there & found)
     assert {"/", "/api/speakers"} <= found

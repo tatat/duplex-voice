@@ -631,17 +631,13 @@ def application(args: argparse.Namespace) -> web.Application:
     app.on_response_prepare.append(fresh)
     app.on_startup.append(_start)
     app.on_cleanup.append(_stop)
-    # Only the engine chosen has its doors: the others' would ask Claude, or open a session, for whoever knocked.
-    if args.sonic:
-        app.add_routes(nova.routes())
-        if args.runtime:
-            app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations), web.get("/ws", _runtime_socket)])
-    elif args.live:
-        app.add_routes(nova.routes())
-    else:
+    # The pages' socket is at /ws whichever engine talks: the address AgentCore Runtime asks for.
+    app.add_routes([web.get("/ws", _runtime_socket if args.runtime else nova.socket)])
+    if args.runtime:
+        app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations)])
+    if not (args.live or args.sonic):
         # The first pipeline, as a room's engine: a recognizer, Claude and a voice, put together here.
         app["engine"] = lambda on: Conversation(on, app["recognizer"], app["tts"], lambda speaker: _clips(app, speaker), app["options"])
-        app.add_routes(nova.routes())
     if args.files:
         if args.files.startswith("s3://"):
             app["files"] = files.S3.at(args.files, args.aws_region, args.aws_profile)
