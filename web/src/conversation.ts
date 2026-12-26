@@ -20,6 +20,8 @@ export interface Turn {
   file?: Attachment;
   /** Who said it, with several in the room; or what a summary is of. */
   name?: string;
+  /** Somebody else's in the room, and not this page's own. */
+  theirs?: boolean;
   /** Which models wrote it ("haiku → opus"), over an answer. */
   models?: string;
   /** Seconds between the last word heard and the first said. */

@@ -125,6 +125,7 @@ body:not([data-screen="call"]) .incall { display: none; }
 .side .turn { max-width: 90%; }
 .turn { max-width: 82%; padding: 8px 12px; border-radius: 12px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .turn.user { align-self: flex-end; background: var(--soft); }
+.turn.user.theirs { align-self: flex-start; border-left: 3px solid var(--accent); }
 .turn.user[data-name]::before { content: attr(data-name); display: block; font-size: 11px; color: var(--muted); }
 .turn.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
 .turn.summary { align-self: stretch; max-width: none; font-size: 13px; color: var(--muted); background: none; border: 1px dashed var(--line); }
@@ -178,6 +179,12 @@ details.behind .row { padding-left: 13px; }
 .logbar { flex: none; display: flex; justify-content: flex-end; padding: 6px 16px 0; }
 .logbar button { background: none; border: 0; padding: 0; font: inherit; font-size: 11px; color: var(--muted); cursor: pointer; }
 .logbar button:hover { color: var(--text); }
+
+/* over the end of the log, scrolled back: to the latest */
+.latest { flex: none; position: relative; height: 0; }
+.past .latest { margin-top: -8px; } /* (not a part of the column, which leaves a gap for each) */
+.latest button { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); padding: 6px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--text); font: inherit; font-size: 13px; white-space: nowrap; box-shadow: 0 2px 8px rgb(0 0 0 / .15); cursor: pointer; }
+.latest button.fresh { border-color: var(--accent); background: var(--accent); color: var(--panel); font-weight: 600; }
 
 /* the edge of what is said, to be dragged */
 .edge { position: absolute; z-index: 2; top: 0; bottom: 0; left: -5px; width: 9px; cursor: col-resize; touch-action: none; }
