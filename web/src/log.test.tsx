@@ -22,7 +22,7 @@ test("what is written in the chat is drawn as Markdown, and none of its HTML is 
 test("a picture attached is shown, and any other file is a name to take it by", () => {
   const turns: Turn[] = [
     { key: 1, kind: "file", text: "plot.png", file: file("plot.png", "image/png", "") },
-    { key: 2, kind: "file", text: "page.svg", name: "たろう", file: file("page.svg", "image/svg+xml", "たろう") },
+    { key: 2, kind: "file", text: "page.svg", name: "たろう", theirs: true, file: file("page.svg", "image/svg+xml", "たろう") },
   ];
   const drawn = renderToStaticMarkup(<Log turns={turns} doings={[]} />);
   expect(drawn).toContain('<img src="files/room/plot.png" alt="plot.png"');
@@ -35,5 +35,16 @@ test("a picture attached is shown, and any other file is a name to take it by", 
   const there = renderToStaticMarkup(<Log turns={apart} doings={[]} link={async () => "https://bucket.example/new"} />);
   expect(there).toContain('<img src="https://bucket.example/kept/room/plot.png?signed" alt="plot.png"');
   expect(drawn).toContain("2.0 KB");
-  expect(drawn).toContain('class="turn file user" data-name="たろう"');
+  expect(drawn).toContain('class="turn file user theirs" data-name="たろう"');
+});
+
+test("somebody else's words are set apart from one's own, and have their name over them", () => {
+  const drawn = renderToStaticMarkup(<Log doings={[]} turns={[
+    { key: 1, kind: "user", text: "mine", name: "はなこ", theirs: false },
+    { key: 2, kind: "user", text: "not mine", name: "たろう", theirs: true },
+    { key: 3, kind: "summary", text: "before", name: "ここまでの話" },
+  ]} />);
+  expect(drawn).toContain('<div class="turn user"><span>mine');
+  expect(drawn).toContain('<div class="turn user theirs" data-name="たろう"><span>not mine');
+  expect(drawn).toContain('<div class="turn summary" data-name="ここまでの話">');
 });
