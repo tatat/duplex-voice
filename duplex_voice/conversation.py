@@ -122,8 +122,11 @@ class Draft:
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)  # (text, pcm, model), then None
     messages: list[dict[str, str]] | None = None  # the conversation its answer is written to, once that is begun
     spoken: str = ""  # what of the reply before it had been heard by then
+    known: int | None = None  # and how much of the history there was
     told: list[str] = field(default_factory=list)  # what the model was to know (tell) that it was given with this turn
     who: Any = None  # whose microphone it was heard from
+    typed: bool = False  # written, not heard: in the conversation's record already
+    taken: asyncio.Event = field(default_factory=asyncio.Event)  # it is in the history its reply, and what follows, is written to
 
     def cancel(self) -> None:
         if self.task is not None:
@@ -279,6 +282,21 @@ class Conversation:
     async def tell(self, text: str) -> None:
         self.notes.append(text)
         del self.notes[:-NOTES]
+
+    async def typed(self, text: str, who: Any) -> None:
+        """A turn whose words are known from the first: it cuts in on a reply as one heard does."""
+        self._drop_draft()  # a guess at what is being said was made without this: made again at its end
+        draft = Draft(np.zeros(0, dtype=np.float32), text=text, kind="speech", who=who, typed=True)
+        draft.spoken, draft.messages, draft.told = "".join(self.units[unit] for unit in self.heard), self._messages(text), list(self.notes)
+        draft.known = len(self.history)
+        draft.recognized.set()
+        draft.committed.set()
+        draft.task = self._spawn(self._write(draft))
+        taken = asyncio.ensure_future(draft.taken.wait())
+        try:
+            await asyncio.wait([taken, self._spawn(self._deliver(draft))], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            taken.cancel()
 
     async def renew(self) -> None:
         raise Unsupported("この構成は会話の途中で人物設定を変えられない")
@@ -457,6 +475,7 @@ class Conversation:
                     # by now (see _deliver). Taken before anyone is told the words are made out: the turn's own words
                     # are put into the history then, and would be in it twice.
                     draft.spoken, draft.messages, draft.told = "".join(self.units[unit] for unit in self.heard), self._messages(draft.text), list(self.notes)
+                    draft.known = len(self.history)
                 draft.recognized.set()
                 if draft.kind != "speech":
                     return
@@ -485,7 +504,7 @@ class Conversation:
                     self.last_opener = begun
                     await draft.queue.put((begun, pcm, ""))
             elif options.opener == "model":
-                opener = self._opener_for(draft.text)
+                opener = None if draft.typed else self._opener_for(draft.text)  # (made from what the microphone heard)
                 if opener:
                     begun = opener.text
                     await draft.queue.put((begun, opener.pcm, "haiku"))
@@ -589,11 +608,11 @@ class Conversation:
 
     async def _again(self, stale: Draft) -> Draft:
         """A draft in the place of ``stale``, with the same words, its answer written to the conversation as it stands now."""
-        print(f"  (more of the last reply was heard than its answer knew of: written again) {stale.text}", flush=True)
+        print(f"  (its answer did not know of all that was said and heard before it: written again) {stale.text}", flush=True)
         stale.cancel()
         if stale.task is not None:
             await asyncio.wait([stale.task])
-        draft = Draft(stale.audio, text=stale.text, kind=stale.kind, who=stale.who)
+        draft = Draft(stale.audio, text=stale.text, kind=stale.kind, who=stale.who, typed=stale.typed)
         draft.recognized.set()
         draft.committed.set()
         draft.messages, draft.told = self._messages(draft.text), list(self.notes)
@@ -629,20 +648,26 @@ class Conversation:
                 await asyncio.wait([previous])  # its end is waited for; this one's own is not taken for it
             interrupted = bool(self.pending) or self.paused
             spoken = "".join(self.units[unit] for unit in self.heard)
+            missed = draft.known is not None and draft.known != len(self.history)  # a turn taken since its answer was begun
             if spoken:
                 self.history.append({"role": "assistant", "content": spoken})
-            self.units, self.models, self.heard, self.pending, self.paused = {}, {}, [], set(), False
-            if draft.messages is not None and draft.spoken != spoken:
-                # The answer was begun while the reply before it was still being played, and more of that was heard
-                # in the end than the model was told: the person may be speaking of just that. Written again.
-                draft = await self._again(draft)
+            self.units, self.models, self.heard = {}, {}, []
             if interrupted:
                 await self.on.interrupted(ended=True)  # what the pages still hold of the reply is dropped
+            # (Not before: cut short itself till then, this leaves it to the turn that takes its place.)
+            self.pending, self.paused = set(), False
+            if draft.messages is not None and (draft.spoken != spoken or missed):
+                # The answer was begun while the reply before it was still being played, and more of that was heard
+                # in the end than the model was told: the person may be speaking of just that. Written again.
+                first_made, draft = draft, await self._again(draft)
+                draft.taken = first_made.taken
             self.history.append({"role": "user", "content": draft.text})
-            if self.options.record_dir:
+            draft.taken.set()
+            if self.options.record_dir and not draft.typed:
                 self._spawn(self._keep(self.options.record_dir, draft))
             self.notes = [note for note in self.notes if note not in draft.told]  # given with this turn: known from here on
-            await self.on.heard(draft.text, draft.who)
+            if not draft.typed:
+                await self.on.heard(draft.text, draft.who)
             first, filler = True, 0 if self.options.opener in ("clip", "any") else self.options.filler_ms / 1000
             more, again = 0, 0.0  # "any": sounds like the opener go on until the reply's words are on their way
             while True:
@@ -682,6 +707,9 @@ class Conversation:
                     more = 0
         finally:
             draft.cancel()
+            if draft.typed and not draft.taken.is_set():  # another turn took its place before it was: it was written all the same
+                self.history.append({"role": "user", "content": draft.text})
+                draft.taken.set()
 
     async def _keep(self, directory: str, draft: Draft) -> None:
         try:

@@ -61,9 +61,9 @@ flowchart LR
 - **Nova Sonic**：マイクの音声を受け取り、応答をテキストで出力する。雑談や相づちには、Claude Opus を介さずに応答する。
 - **Claude Opus（エキスパート）**：知識や調査が必要な質問は、Sonic がツール `ask_expert` で問い合わせる。回答を待つ間は、事前に合成した待機メッセージ（「ちょっと待つのだ」など）を再生する。[Strands Agents](https://strandsagents.com/) のエージェントとして実装していて、必要に応じて Web 検索（Bedrock AgentCore）を使う。ツールを追加するには、関数（`strands.tool`）を書いて [expert.py](duplex_voice/expert.py) の `tools()` に加える。Sonic は Strands に移していない（[docs/strands-sonic.md](docs/strands-sonic.md)）。
 - **VOICEVOX**：Sonic が出力したテキストを読み上げる。0.26 以降のエンジンでは、合成できた分から順に受け取って再生する（`--tts-segment`）。
-- **チャットと添付**：通話画面の発言の欄は文字のチャットを兼ねる。Opus は読み上げる回答とは別に、Markdown（表、コード、手順）をチャットに書く。`--files` を付けると、利用者と Opus がファイルを添付でき、`--code-interpreter` を付けると、Opus が Python のスクリプトを実行する（[docs/chat.md](docs/chat.md)）。
+- **チャットと添付**：通話画面の発言の欄は文字のチャットを兼ねる。利用者は文字でも発言でき、応答は音声で返る。Opus は読み上げる回答とは別に、Markdown（表、コード、手順）をチャットに書く。`--files` を付けると、利用者と Opus がファイルを添付でき、`--code-interpreter` を付けると、Opus が Python のスクリプトを実行する（[docs/chat.md](docs/chat.md)）。
 - **Amazon Transcribe**：同じ音声を並行して書き起こす（`--sonic-transcribe`）。Sonic の認識結果と異なる場合は、両方を Opus に渡す。
-- **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を検出したときだけ、その発言を先頭から Sonic に入力する。やりとりが終わると、Sonic は待機に戻る。ページのスイッチで会話中に切り替えられる。
+- **会議モード**（`--sonic-gate 名前,別名,...`）：Transcribe が名前を検出したときだけ、その発言を先頭から Sonic に入力する。文字での発言は、名前を含むときに入力する。やりとりが終わると、Sonic は待機に戻る。ページのスイッチで会話中に切り替えられる。
 - **部屋**：同じ URL（`?room=…`）を開いた利用者は同じ会話に参加する。Sonic に入力するのは一度に 1 人の音声で、参加者どうしの音声はサーバー経由で互いのページに転送する。`--sonic-gate` の名前を設定している場合、2 人目が初めて参加したときに会議モードに切り替わる。ミュートにも対応している。詳細は [docs/rooms.md](docs/rooms.md)。
 - **キャラクター**：会話の画面に枠（iframe）を置き、その中に、話者のキャラクターとその居場所（小さな部屋）を描くページを表示する。キャラクターは会話中も自分の活動を続け、発話の内容に応じて Claude Haiku が動作と表情を決める（[docs/character.md](docs/character.md)）。
 - **枠のページ**：枠のページは会話ごとに持ち、アプリに含まれる部屋のページの複製から始まる。`--live` か `--sonic` の構成では、会話の中でページ担当のエージェント（Opus）がページを書き換える。アプリのページとは別のオリジンから配信する（[docs/pages.md](docs/pages.md)）。

@@ -1311,3 +1311,96 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         assert not session.state["unasked"]  # and so is what follows a question put to it in writing
 
     asyncio.run(scenario())
+
+
+def put(link: Link) -> list[str]:
+    """What people typed that a stream was given."""
+    return [e["textInput"]["content"] for e in link.sent if "textInput" in e and e["textInput"]["contentName"].startswith("typed-")]
+
+
+def test_what_is_typed_is_a_turn_of_its_own_and_is_put_to_the_model_as_said_now(opened):
+    async def run():
+        session, socket = await begun()
+        link, p = cast(Any, session.sonic.current), session.members[0]
+        session.give(p)
+        link.role, link.fresh = "USER", True
+        await session.sonic.written(link, {"content": "ねえ"})
+        session.state["until"] = time.monotonic() + 5  # it is speaking: cut in on
+        await session.typed(p, "  A0042 を調べて\n")
+        await asyncio.sleep(0.01)  # the page's own writer
+        assert put(link) == ["A0042 を調べて"] and not link.fresh and {"type": "clear"} in socket.got
+        await session.sonic.written(link, {"content": "あのね"})  # said, not typed: another turn
+        assert [(t["text"], t.get("typed")) for t in session.turns] == [("ねえ", None), ("A0042 を調べて", True), ("あのね", None)]
+        assert [row["text"] for row in session.talk.script()][1] == "A0042 を調べて（文字で入力）"
+        await asyncio.sleep(0.01)
+        shown = [m for m in socket.got if isinstance(m, dict) and m["type"] == "session.input_transcript.delta"]
+        assert [(m["delta"], m["turn"]) for m in shown] == [("ねえ", 1), ("A0042 を調べて", 2), ("あのね", 3)]
+        for nothing in ("  ", None, 3):
+            await session.typed(p, nothing)
+        assert len(session.turns) == 3 and len(put(link)) == 1
+
+    asyncio.run(run())
+
+
+def test_what_is_typed_waits_for_whoever_is_speaking_and_goes_to_the_stream_there_is_then(opened, monkeypatch):
+    async def run():
+        session, socket = await begun()
+        first, p = cast(Link, session.sonic.current), session.members[0]
+        session.sonic.hearing = True
+        typing = [asyncio.ensure_future(session.typed(p, text)) for text in ("いち", "に")]
+        await asyncio.sleep(0.08)
+        assert not put(first) and [t["text"] for t in session.turns] == ["いち", "に"]  # kept and shown at once
+        await session.sonic.switch()
+        await asyncio.gather(*typing)
+        assert not put(first) and put(opened[-1]) == ["いち", "に"]
+        monkeypatch.setattr(sonic_module, "PATIENCE", 0.1)
+        opened[-1].fail = True  # and no other is begun
+        await session.typed(p, "さん")
+        await asyncio.sleep(0.01)
+        assert "書いた文を渡せませんでした" in socket.got[-1]["error"]["message"]
+
+    asyncio.run(run())
+
+
+def test_what_is_typed_in_a_meeting_is_for_the_model_when_it_names_it_and_until_that_exchange_is_over(opened):
+    async def run():
+        session, _ = await begun("--sonic-transcribe", "--sonic-gate", "ずんだもん")
+        a, b = session.members[0], Participant(cast(Any, Socket()), "B")
+        session.members.append(b)
+        session.people.update({a.id: a, b.id: b})
+        session.room.many = True
+        await session.typed(a, "資料を直しました")
+        assert not any(put(link) for link in opened) and not session.gate["open"] and session.turns[0]["text"] == "資料を直しました"
+        await session.typed(a, "ずんだもん、要約して")
+        link = cast(Link, session.sonic.current)
+        assert session.gate["open"] and session.floor["p"] is a and put(link) == ["A：ずんだもん、要約して"]
+        await session.typed(b, "私はあとで見ます")  # not part of A's exchange with it
+        await session.typed(a, "もっと短く")
+        assert put(link) == ["A：ずんだもん、要約して", "A：もっと短く"]
+        assert (session.log.last_user() or {})["text"] == "もっと短く"
+        session.gate["answered"] = session.sonic.hearing = True
+        waiting = asyncio.ensure_future(session.typed(a, "あと一つ"))
+        await asyncio.sleep(0.01)
+        await session.step_back("{}")
+        assert session.gate["open"]  # not while something typed is still to be given
+        session.sonic.hearing = False
+        await waiting
+        assert put(link).pop() == "A：あと一つ"
+        assert [t.get("apart", False) for t in session.turns] == [True, False, True, False, False]
+        await session.typed(b, "ずんだもん、私にも")  # and now it is B's too
+        await session.typed(b, "くわしく")
+        assert put(link)[3:] == ["B：ずんだもん、私にも", "B：くわしく"]
+        session.gate["open"] = False
+        session.shut()
+        await session.typed(a, "ありがとう")
+        assert not any("ありがとう" in text for one in opened for text in put(one))
+        b.muted = True
+        await asyncio.gather(session.typed(b, "ずんだもん"), session.typed(b, "続きを"))  # the second while the gate is opening
+        assert session.gate["open"] and session.floor["p"] is None  # a muted microphone is nobody's to be given
+        assert put(cast(Link, session.sonic.current))[-2:] == ["B：ずんだもん", "B：続きを"]
+        session.gate["open"] = False
+        session.shut()
+        await asyncio.gather(session.typed(a, "ずんだもん"), session.typed(b, "ずんだもん"), session.typed(b, "私も"))  # B's, while A's is opening it
+        assert "B：私も" in put(cast(Link, session.sonic.current)) and session.floor["p"] is a
+
+    asyncio.run(run())

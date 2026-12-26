@@ -2,7 +2,7 @@
 // The room takes most of the screen, with who is in it over its corner; what is said runs down the side, as wide as
 // the person makes it.
 
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Conversation, View } from "../conversation";
 import { Log } from "./Log";
 import { People } from "./People";
@@ -55,6 +55,64 @@ function Edge({ set }: { set: (width: number | null) => void }) {
   );
 }
 
+const LONGEST = 4000; // characters at a time: the server takes no more (nova/session.py)
+
+// Where the person writes to the voice, and attaches files. Enter sends (not the one that settles a conversion of the
+// input method's), Shift+Enter begins a new line. What could not be sent stays written.
+export function Compose({ c, view }: { c: Conversation; view: View }) {
+  const [text, setText] = useState("");
+  const field = useRef<HTMLTextAreaElement>(null);
+  const fit = () => { // as tall as what is written, up to what the style sheet allows
+    const { style } = field.current!;
+    style.height = "auto";
+    style.height = `${field.current!.scrollHeight + field.current!.offsetHeight - field.current!.clientHeight}px`;
+  };
+  useLayoutEffect(fit, [text]);
+  useEffect(() => { // and the lines are broken elsewhere when it is made wider or narrower
+    let width = 0;
+    const resized = new ResizeObserver(([one]) => {
+      if (one!.contentRect.width === width) return; // (its height is this one's own doing)
+      width = one!.contentRect.width;
+      fit();
+    });
+    resized.observe(field.current!);
+    return () => resized.disconnect();
+  }, []);
+  const send = () => {
+    if (text.trim() && c.write(text.trim())) setText("");
+  };
+  const key = (event: KeyboardEvent) => {
+    // (Safari ends the conversion before it tells of the key: the key's code, 229, still says it was the input method's.)
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    send();
+  };
+  return (
+    <form className="compose" onSubmit={(event) => { event.preventDefault(); send(); }}>
+      <textarea
+        id="write" ref={field} rows={1} maxLength={LONGEST} aria-label="メッセージ" placeholder="メッセージを書く"
+        value={text} onChange={(event) => setText(event.target.value)} onKeyDown={key}
+      />
+      <div className="row">
+        {view.setup?.files && (
+          <label className="pick">
+            ファイルを添付
+            <input
+              type="file" multiple
+              onChange={(event) => {
+                c.attach(event.target.files ?? []);
+                event.target.value = ""; // the same file may be attached again
+              }}
+            />
+          </label>
+        )}
+        {view.sending > 0 && <span className="sending">{view.sending} 件を送信中…</span>}
+        <button type="submit" disabled={!text.trim()}>送信</button>
+      </div>
+    </form>
+  );
+}
+
 export function Call({ c, view }: { c: Conversation; view: View }) {
   const [width, setWidth] = useState<number | null>(() => Number(localStorage.side) || null);
   const set = (to: number | null) => {
@@ -76,22 +134,8 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
       </div>
       <div className="side" style={width ? ({ "--side": `${width}px` } as CSSProperties) : undefined}>
         <Edge set={set} />
-        <Log turns={view.turns} doings={view.doings} link={c.link} empty="話しかけてください。イヤホンの利用をおすすめします。" />
-        {view.setup?.files && (
-          <div className="attach">
-            <label className="pick">
-              ファイルを添付
-              <input
-                type="file" multiple
-                onChange={(event) => {
-                  c.attach(event.target.files ?? []);
-                  event.target.value = ""; // the same file may be attached again
-                }}
-              />
-            </label>
-            {view.sending > 0 && <span className="sending">{view.sending} 件を送信中…</span>}
-          </div>
-        )}
+        <Log turns={view.turns} doings={view.doings} link={c.link} empty="話しかけるか、下の欄に書いてください。イヤホンの利用をおすすめします。" />
+        <Compose c={c} view={view} />
       </div>
     </div>
   );

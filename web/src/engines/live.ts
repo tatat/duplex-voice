@@ -178,6 +178,14 @@ export class Live implements Engine {
     this.broken = true;
   }
 
+  // (The line appears when the room says it, to this page as to the others.)
+  write(text: string): boolean {
+    const socket = this.live?.socket;
+    if (socket?.readyState !== 1) return false;
+    socket.send(JSON.stringify({ type: "chat.text", text }));
+    return true;
+  }
+
   attach(file: File): void {
     const socket = this.live?.socket;
     if (socket?.readyState !== 1) return this.c.error(`「${file.name}」を添付できませんでした: 会話にまだつながっていません。`);

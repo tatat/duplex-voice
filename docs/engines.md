@@ -8,6 +8,14 @@
 - エンジンごとの処理は [speaker.py](../duplex_voice/speaker.py) のインターフェースの実装に置く（Nova Sonic は [nova/sonic.py](../duplex_voice/nova/sonic.py)、GPT-Live は [live.py](../duplex_voice/live.py) の `Live`、音声モデルを使わない構成は [conversation.py](../duplex_voice/conversation.py)）。
 - エンジンにない機能は、実装の内部で別の方法に置き換えるか、開始時に断る。
 
+## 文字での発言
+
+利用者が書いた文（[chat.md](chat.md)）は、エンジンの `typed` に渡す。
+
+- **Nova Sonic**：利用者の発言として、テキストをストリームに書き込む。誰かが話している間は、話し終わるまで最長 10 秒待つ。ストリームの切り替え中は、切り替え後のストリームに書き込む。
+- **GPT-Live**：`session.thinking.append` で、書かれた文と、声で答える指示を送る。
+- **音声モデルを使わない構成**：認識済みの発言として扱い、応答を作る。
+
 ## 再生の通知
 
 - サーバーは音声を単位（発言ごと）に区切って送り、ページは各単位について、再生を始めた時点と再生し終えた時点をサーバーに通知する。

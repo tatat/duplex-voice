@@ -205,6 +205,16 @@ class Live:
     async def tell(self, text: str) -> None:
         await self._append("session.thinking.append", None, text)
 
+    async def typed(self, text: str, who: Any) -> None:
+        """Told as what it is to know, with the word to answer it: that is how the model takes what is written."""
+        if self.ended.done():
+            raise ConnectionError("GPT-Live との接続が閉じている")
+        writer = f"{who.name} (one of the people in the room)" if self.on.brief().many else "The user"
+        self.on.unasked(False)
+        await self._append("session.thinking.append", None, f"{writer} typed in the chat: {json.dumps(text, ensure_ascii=False)}. Reply aloud now.")
+        if self.ended.done():  # as it was being sent
+            raise ConnectionError("GPT-Live との接続が切れた")
+
     async def happened(self, text: str) -> None:
         """It speaks when the user has, and of what it is told to say: let go by."""
 
