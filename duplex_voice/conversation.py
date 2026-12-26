@@ -82,7 +82,6 @@ _GOOD = re.compile(
 @dataclass
 class Options:
     speaker: int = 3  # ずんだもん
-    persona: str = ""  # who the voice is when the page leaves it empty
     closed_ms: int = 350  # quiet that ends a turn when the utterance reads as finished
     open_ms: int = 1100  # ... when it reads as unfinished
     commit_ms: int = 600  # ... when it cannot be told
@@ -230,9 +229,7 @@ class Conversation:
         self.backchannel = brief.backchannel
         history, summary = self.on.told()
         self.base = (
-            llm.base_prompt(brief.persona or self.options.persona)
-            + character.body(self.talk.body.definition)
-            + (f"\n\nこの会話の、前のほうの覚え書き:\n{summary}" if summary else "")
+            llm.base_prompt(brief.persona) + character.body(self.talk.body.definition) + (f"\n\nこの会話の、前のほうの覚え書き:\n{summary}" if summary else "")
         )
         self.history = [{"role": turn["role"], "content": turn["text"]} for turn in history]
         self.started = True

@@ -48,19 +48,13 @@ export interface Settings {
 }
 
 /** What the server is, as it answered when the page opened. */
-export interface Setup {
-  engine: string;
-  label: string;
+export interface Setup extends Pick<Speakers, "engine" | "label" | "says" | "nods" | "webrtc" | "continuous" | "files"> {
   speakers: { id: string; name: string }[];
   /** The name the model answers to in a meeting, where there can be one. */
   gate: string | null;
   signed: string;
-  /** Through the server (every engine but GPT-Live over WebRTC): a room, which others may come into. */
+  /** Through the server (every engine but one reached over WebRTC): a room, which others may come into. */
   inRoom: boolean;
-  /** The first pipeline: short sounds of listening are its own to make, and the page may ask for none. */
-  nods: boolean;
-  /** Files can be attached to the conversation. */
-  files: boolean;
 }
 
 export interface View {
@@ -100,10 +94,6 @@ export interface View {
   sending: number;
   settings: Settings;
 }
-
-const LABELS: Record<string, string> = {
-  "gpt-live": "GPT-Live", "nova-sonic": "Nova Sonic", "nova-sonic-voicevox": "Nova Sonic × VOICEVOX", polly: "Polly", voicevox: "VOICEVOX",
-};
 
 export class Conversation {
   // The room, which others join by the same address (?room=...). A new one if the address names none.
@@ -170,15 +160,14 @@ export class Conversation {
   }
 
   private async load(): Promise<void> {
-    const { speakers, default: fallback, engine, persona, gate, room: present, signed, files } = await this.ask();
-    // Every engine is a room's, through the server; but GPT-Live over WebRTC, which the page reaches by itself.
-    const inRoom = !(engine === "gpt-live" && this.view.settings.transport === "webrtc");
+    const { speakers, default: fallback, engine, label, says, nods, webrtc, continuous, persona, gate, room: present, signed, files } = await this.ask();
+    // Every engine is a room's, through the server; but one the page reaches by itself, over WebRTC.
+    const inRoom = !(webrtc && this.view.settings.transport === "webrtc");
     // Which engine this page talks to, where it cannot be missed: several may be open side by side.
-    const label = LABELS[engine] ?? engine;
     document.title = `${label} · Duplex Voice`;
     const setup: Setup = {
-      engine, label, speakers: speakers.map((s) => ({ id: String(s.id), name: s.name })), gate: gate?.name ?? null,
-      signed: signed ?? "", inRoom, nods: engine === "voicevox" || engine === "polly", files: files === true,
+      engine, label, says, nods, webrtc, continuous, speakers: speakers.map((s) => ({ id: String(s.id), name: s.name })), gate: gate?.name ?? null,
+      signed: signed ?? "", inRoom, files,
     };
     this.store.set({ setup });
     const chosen = localStorage[this.key("speaker")] ?? String(fallback);
@@ -192,8 +181,8 @@ export class Conversation {
     });
     // A meeting or a talk with one person: the server says whether it can be either, and how it would begin.
     // A conversation already going on in the room is what it is: the choice is the first one's who came in.
-    if (gate) this.gateNow(present?.gate ?? (localStorage.gate == null ? gate.on : localStorage.gate === "1"));
-    this.store.set({ held: present?.gate != null });
+    if (gate) this.gateNow(present.gate ?? (localStorage.gate == null ? gate.on : localStorage.gate === "1"));
+    this.store.set({ held: present.gate != null });
     if (inRoom) {
       // The address says the room from now on: a reload, or the link passed on, comes back to it.
       const params = new URLSearchParams(location.search);
@@ -201,7 +190,7 @@ export class Conversation {
         params.set("room", this.room);
         history.replaceState(null, "", `${location.pathname}?${params}`);
       }
-      this.members(present ?? { members: [], floor: null });
+      this.members(present);
       // Looked at again after a while: who is in the room, and whether it is a meeting, may have changed meanwhile.
       const again = () => void (!document.hidden && !this.view.inCall && this.look());
       document.addEventListener("visibilitychange", again);
@@ -214,9 +203,9 @@ export class Conversation {
     try {
       const { room: present } = await this.ask();
       if (this.view.inCall) return;
-      this.members(present ?? { members: [], floor: null });
-      this.store.set({ held: present?.gate != null });
-      if (present?.gate != null) this.gateNow(present.gate);
+      this.members(present);
+      this.store.set({ held: present.gate != null });
+      if (present.gate != null) this.gateNow(present.gate);
       else if (this.view.setup?.gate && localStorage.gate != null) this.gateNow(localStorage.gate === "1"); // nobody's now: one's own choice again
     } catch {} // what was shown stays
   }
@@ -238,7 +227,7 @@ export class Conversation {
     if (patch.backchannel != null) localStorage.backchannel = patch.backchannel ? "1" : "0";
     if (patch.transport != null) localStorage.transport = patch.transport;
     // Whether the page is in a room goes with the transport (GPT-Live): it is set up again, as it is when it is opened.
-    if (transport && this.view.setup?.engine === "gpt-live") location.reload();
+    if (transport && this.view.setup?.webrtc) location.reload();
     if (patch.name != null) localStorage.name = patch.name.trim();
     if (patch.gate != null) {
       localStorage.gate = patch.gate ? "1" : "0";

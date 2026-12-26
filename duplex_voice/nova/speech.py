@@ -17,6 +17,18 @@ HOLD: dict = {}  # a voice -> the holding words, said by it: [(words, PCM)]
 MAKING: list = []  # the tasks that make them
 
 
+def holding(args, tts, persona: str, voice: str, speaker: int) -> object:
+    """Has the holding words made in the voice of a conversation, once: ``tts``'s ``speaker``, or without one the
+    model's own ``voice``. Returns what they are kept under in ``HOLD``: the voice, and with ``tts`` the words too."""
+    phrases = HOLDS_NODA if "のだ" in persona else HOLDS
+    key = ("voicevox", speaker, phrases) if tts else voice
+    if key not in HOLD:
+        HOLD[key] = []
+        # Kept: a task nobody holds may be thrown away before it is done.
+        MAKING.append(asyncio.ensure_future(synthesize(tts, speaker, phrases, HOLD[key]) if tts else record(args, voice)))
+    return key
+
+
 async def synthesize(tts, speaker: int, phrases: tuple[str, ...], into: list) -> None:
     """The holding words in the other voice."""
     for phrase in phrases:
