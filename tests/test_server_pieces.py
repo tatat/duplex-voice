@@ -436,11 +436,11 @@ def test_only_this_servers_own_page_may_open_its_sockets_and_post_to_it():
                 return False
 
         socket = {"Upgrade": "websocket", "Connection": "Upgrade"}
-        assert await let_in(asked("GET", "/ws/sonic", Origin="http://127.0.0.1:8787", **socket))  # its own page
-        assert await let_in(asked("GET", "/ws/sonic", **socket))  # a script: no browser, no Origin
-        assert not await let_in(asked("GET", "/ws/sonic", Origin="https://elsewhere.example", **socket))
-        assert not await let_in(asked("GET", "/ws/sonic", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
-        assert not await let_in(asked("GET", "/ws/sonic", Origin="null", **socket))  # a page from a file, or boxed in
+        assert await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:8787", **socket))  # its own page
+        assert await let_in(asked("GET", "/ws", **socket))  # a script: no browser, no Origin
+        assert not await let_in(asked("GET", "/ws", Origin="https://elsewhere.example", **socket))
+        assert not await let_in(asked("GET", "/ws", Origin="http://127.0.0.1:9999", **socket))  # another server on this machine
+        assert not await let_in(asked("GET", "/ws", Origin="null", **socket))  # a page from a file, or boxed in
         assert not await let_in(asked("POST", "/api/probe", Origin="https://elsewhere.example"))
         assert await let_in(asked("POST", "/api/probe", Origin="http://127.0.0.1:8787"))
         assert await let_in(asked("GET", "/assets/index.js", Origin="https://elsewhere.example"))  # reading the page is nothing
@@ -483,11 +483,11 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
         app = web.Application()
         app["args"] = SimpleNamespace(runtime=False)
         app["shelf"] = None
-        app.add_routes(handler.routes())
+        app.add_routes([web.get("/ws", handler.socket)])
         async with TestClient(TestServer(app)) as client:
 
             async def comes(room: str, **asked) -> tuple[Any, Any]:
-                ws = await client.ws_connect(f"/ws/sonic?room={room}")
+                ws = await client.ws_connect(f"/ws?room={room}")
                 await ws.send_json({"type": "start", **asked})
                 await asyncio.sleep(0.05)
                 return ws, handler.ROOMS.get(room)

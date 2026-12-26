@@ -9,8 +9,8 @@ as a tool call, which Opus answers from the transcript.
 Japanese is not on the model's list of languages; it speaks it all the same.
 """
 
-from .handler import routes, socket
+from .handler import socket
 from .rooms import room_key, room_now
 from .wire import MODEL, VOICES, client
 
-__all__ = ["MODEL", "VOICES", "client", "room_key", "room_now", "routes", "socket"]
+__all__ = ["MODEL", "VOICES", "client", "room_key", "room_now", "socket"]

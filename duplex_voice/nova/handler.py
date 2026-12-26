@@ -74,7 +74,3 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
         room.inbox.put_nowait((me, None))
         await me.written(0)  # nothing more can be written to it
     return ws
-
-
-def routes() -> list[web.RouteDef]:
-    return [web.get("/ws/sonic", socket)]

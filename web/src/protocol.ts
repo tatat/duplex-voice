@@ -48,7 +48,7 @@ export interface Present {
   gate?: boolean;
 }
 
-// --- A conversation in a room (nova/session.py, whichever engine talks in it), over /ws/sonic; and GPT-Live over
+// --- A conversation in a room (nova/session.py, whichever engine talks in it), over /ws; and GPT-Live over
 // WebRTC's data channel.
 
 export interface Transcript {
