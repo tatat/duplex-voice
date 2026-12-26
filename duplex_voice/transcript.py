@@ -80,8 +80,9 @@ def history(turns: list[dict], events: dict[int | None, list[str]], before: list
 
 
 def spoken(turn: dict, many: bool) -> str:
-    """A turn for a reader of the transcript: both hearings, and with several in the room, who said it."""
-    text = both(turn)
+    """A turn for a reader of the transcript: both hearings (or that it was written, not heard), and with several in
+    the room, who said it."""
+    text = both(turn) + (TYPED if turn.get("typed") else "")
     return f"{turn['name']}：{text}" if many and turn["role"] == "user" and turn.get("name") else text
 
 
@@ -96,6 +97,7 @@ def after(history: list[dict], index: int) -> list[str]:
     return events
 
 
+TYPED = "（文字で入力）"  # after a turn that its speaker wrote, for a reader of the transcript
 OPEN = float("inf")  # where a user's turn closes, while what is heard may still belong to it
 
 
@@ -189,6 +191,13 @@ class Transcript:
         self.history.append(turn)
         return turn, True
 
+    def typed(self, text: str, who: Speaker) -> dict:
+        """A turn ``who`` wrote: whole as it is, and closed from the first, so that nothing heard is put with it."""
+        self.close_open(of=who.id)
+        turn, _ = self.note("user", text, who)
+        turn["typed"], turn["close"] = True, 0.0
+        return turn
+
     def heard(self, who: Speaker, at: float, text: str) -> tuple[dict, bool]:
         """What the other ears made of something ``who`` said (``at``: its middle, on who's clock): it goes with the
         turn of who's it falls in. A turn is begun for it where the model made nothing of it: a
@@ -202,7 +211,8 @@ class Transcript:
         return turn, begun
 
     def last_user(self) -> dict | None:
-        return next((turn for turn in reversed(self.turns) if turn["role"] == "user"), None)
+        """The last thing a user said, but for what was written in a meeting and not to the voice (``apart``)."""
+        return next((turn for turn in reversed(self.turns) if turn["role"] == "user" and not turn.get("apart")), None)
 
     def with_partials(self, partials: dict[str, tuple[float, str]]) -> list[dict]:
         """A copy of the turns, with what the other ears have heard so far of words not yet final (by speaker: where,

@@ -425,3 +425,49 @@ def test_what_is_heard_is_whose_microphone_it_came_from_and_anothers_voice_is_no
         await room.talk.close()
 
     asyncio.run(scenario())
+
+
+def test_what_is_typed_is_not_lost_when_a_turn_said_takes_its_place(written):
+    async def scenario():
+        made, room = await begun(Recognizer())
+        written["gate"], written["slow"] = asyncio.Event(), asyncio.Event()
+        turn(made)
+        await asyncio.sleep(0.01)
+        typing = asyncio.ensure_future(made.typed("番号は 123", None))  # waits for the end of the reply being written
+        await asyncio.sleep(0)
+        said = turn(made)
+        await asyncio.sleep(0.01)
+        written["slow"].set()
+        written["gate"].set()
+        await asyncio.gather(typing, said)
+        assert [one["content"] for one in made.history if one["role"] == "user"] == ["今日はいい天気だね", "番号は 123", "今日はいい天気だね"]
+        assert "番号は 123" in written["told"][-1]["content"]  # and the answer to what was said knows of it
+        await room.talk.close()
+        await made.close()
+
+    asyncio.run(scenario())
+
+
+def test_what_is_typed_cuts_in_on_the_reply_and_is_answered_without_being_heard(written):
+    async def scenario():
+        made, room = await begun(Recognizer())
+        await turn(made)
+        made.played(room.units()[0], False)
+        guess = made.draft = made._draft(AUDIO)  # of what is being said just now
+        await made.typed("A0042 って何？", None)
+        assert made.draft is None
+        for _ in range(100):
+            await asyncio.sleep(0)
+        assert guess.task and guess.task.cancelled()
+        assert written["told"][-1]["content"].startswith("A0042 って何？") and written["told"][-2] == {"role": "assistant", "content": "そうだね。"}
+        assert room.kinds().count("heard") == 1 and ("interrupted", True) in room.got and len(room.units()) == 4
+        assert [said["content"] for said in made.history] == ["今日はいい天気だね", "そうだね。", "A0042 って何？"]
+        await made.typed("番号は 123", None)
+        await made.typed("どこにある？", None)
+        for _ in range(100):
+            await asyncio.sleep(0)
+        assert "番号は 123\nどこにある？" in written["told"][-1]["content"]  # one after the other, and knowing it
+        await room.talk.close()
+        await made.close()
+
+    asyncio.run(scenario())

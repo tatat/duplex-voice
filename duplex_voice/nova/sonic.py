@@ -35,6 +35,8 @@ NOTES = 20  # things for the model to know that are kept until it asks for somet
 CARRIED = 20.0  # seconds an answer brought to a new stream waits for that stream to ask for it
 QUIET = 4.0  # seconds nobody has said anything, before it is told of something that happens (happened)
 APART = float(os.environ.get("DUPLEX_SONIC_NOTICE_APART", "60"))  # seconds between two things it is so told of
+PATIENCE = 10.0  # seconds what is written to it waits for whoever is speaking to finish, or for a stream to write it to
+ECHO = 5.0  # seconds after something is written to it in which its own report of it, if it makes one, would come
 LATE = 1.0  # seconds after an utterance is taken to be over in which what the model heard of it may still be written
 
 
@@ -63,7 +65,8 @@ class Sonic:
         self.recent: deque[bytes] = deque(maxlen=150)  # the microphone's last 3 s, as the model heard them
         self.facing_whom: Any = None
         self.carried: dict | None = None  # an answer of the expert's whose stream is gone, for the next to ask (bring)
-        self.watching: dict[str, Any] = {"busy": False, "again": False, "turn": 0, "wrote": "", "told": (0, 0)}
+        self.watching: dict[str, Any] = {"busy": False, "again": False, "turn": 0, "told": (0, 0)}
+        self.wrote: list[tuple[float, str]] = []  # what was put to it again as if said, and until when its echo may come
         # One stream is put in another's place at a time: two at once would each let go of the same old one, and
         # the first of the new ones would be left open with nobody hearing it.
         self.replacing = asyncio.Lock()
@@ -148,6 +151,48 @@ class Sonic:
         if len(self.notes) > NOTES:
             print(f"  (never told, more having come since: {self.notes[0][1]})", flush=True)
             del self.notes[0]
+
+    async def write(self, link: wire.Link, name: str, words: str) -> None:
+        """Words put to it in writing, as if said now, which it answers."""
+        link.fresh = False
+        self.on.unasked(False)  # it is put something: what it says next is an answer
+        await link.send(*wire.text(f"{name}-{uuid.uuid4().hex[:8]}", "USER", words, interactive=True))
+
+    async def again(self, link: wire.Link, words: str) -> None:
+        """What a user has said already, put to it once more: should it report that as heard, nobody said it (``echoed``)."""
+        now = time.monotonic()
+        self.wrote = [*(one for one in self.wrote if one[0] > now), (now + ECHO, transcript.plain(words))]
+        await self.write(link, "again", words)
+
+    def echoed(self, text: str) -> bool:
+        """Whether what it says it heard is what was put to it again (``again``), and not what anyone said."""
+        now, plain = time.monotonic(), transcript.plain(text)
+        self.wrote = [one for one in self.wrote if one[0] > now]
+        found = next((one for one in self.wrote if one[1] == plain), None)
+        if found:
+            self.wrote.remove(found)
+        return found is not None
+
+    async def typed(self, text: str, who: Any) -> None:
+        """Written to it as if said now. Not while someone is speaking (the two would be mixed), nor while one stream
+        is being put in another's place: the one there is then is written to, whether or not it was told this with
+        the conversation so far."""
+        words = f"{who.name}：{text}" if self.on.brief().many else text
+        patience = time.monotonic() + PATIENCE
+        while True:
+            while time.monotonic() < patience and (self.hearing or self.current.gone):
+                await asyncio.sleep(0.05)
+            async with self.replacing:
+                link = self.current
+                # (Someone may have begun to speak while the lock was waited for.)
+                if not link.gone and (not self.hearing or time.monotonic() > patience):
+                    try:
+                        return await self.write(link, "typed", words)
+                    except Exception as error:  # noqa: BLE001 - that stream is over: the next is written to
+                        print(f"  (what was typed could not be given to the stream: {error})", flush=True)
+                        self.over_for(link, error)
+            if time.monotonic() > patience:
+                raise RuntimeError("no stream to write to")
 
     async def happened(self, text: str) -> None:
         """Written to it as if said now, which it answers aloud: marked as a note, it says a word of its own about
@@ -352,11 +397,9 @@ class Sonic:
             print("  (no stream to bring the expert's answer to: not told)", flush=True)
             return
         self.carried = {**given, "until": time.monotonic() + CARRIED}
-        self.watching["wrote"], link.fresh = words, False
-        self.on.unasked(False)  # a question is put to it: what it says next is an answer
         print(f"  (put to the new stream again, to be given the answer there is: {words})", flush=True)
         try:
-            await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", words, interactive=True))
+            await self.again(link, words)
         except Exception as error:  # noqa: BLE001 - that stream is over too
             self.carried = None
             print(f"  (the expert's answer could not be brought to the new stream: {error})", flush=True)
@@ -385,7 +428,7 @@ class Sonic:
                         [
                             {"role": t["role"], "text": transcript.spoken(t, self.on.brief().many), **({"asked": t["asked"]} if t.get("asked") else {})}
                             for t in self.turns[-18:]
-                            if t["text"].strip()
+                            if t["text"].strip() and not t.get("apart")
                         ]
                     )[-6:]
                     try:
@@ -418,12 +461,11 @@ class Sonic:
                         and not self.hearing
                         and self.on.attending
                     ):
-                        self.watching["turn"], self.watching["wrote"] = last["id"], question
+                        self.watching["turn"] = last["id"]
                         whom = "the page's writer" if kind == "C" else "the expert"
                         print(f"  {time.monotonic() - began:5.2f} s  [watch] not asked of {whom}, so put to the voice again: {question}", flush=True)
                         self.on.tell(f"Haiku: {whom} was not asked; putting it to the voice again: {question}")
-                        self.on.unasked(False)  # a question is put to it: what it says next is an answer
-                        await link.send(*wire.text("again-" + uuid.uuid4().hex[:8], "USER", question, interactive=True))
+                        await self.again(link, question)
                     elif question:
                         print(f"  (the watcher's question came too late to be put: {question})", flush=True)
                 if not self.watching["again"]:
@@ -489,8 +531,8 @@ class Sonic:
         text = body.get("content", "")
         if '"interrupted"' in text:
             await self.on.interrupted()
-        elif link.role == "USER" and self.watching["wrote"] and transcript.plain(text) == transcript.plain(self.watching["wrote"]):
-            self.watching["wrote"] = ""  # what was written to it (oversee), not what anyone said
+        elif link.role == "USER" and self.echoed(text):
+            pass
         elif link.role == "USER":
             if link.whose is not link.speaker and not self.hearing and time.monotonic() - link.ended > LATE:
                 # Not the last of an utterance over long ago: the first of one whose beginning went unannounced,

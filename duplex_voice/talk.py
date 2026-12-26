@@ -131,6 +131,15 @@ class Talk:
         self.body.heard()
         return turn
 
+    def typed(self, text: str, who: Speaker) -> dict:
+        """What ``who`` wrote to the voice: a turn like one heard, but for its words, which are as they were written."""
+        turn = self.log.typed(text, who)
+        if self.memory:
+            self.memory.grown()
+        self.turn = turn["id"]
+        self.body.heard()
+        return turn
+
     def saying(self, text: str, end: str = "", aside: bool = False) -> dict:
         """What the voice is about to say: kept (with ``end`` after it), read for something to go and do, and said.
         ``aside``: a word about what its body has just taken up by itself, which is not read for anything to do."""

@@ -159,6 +159,12 @@ class Speaker(Protocol):
         It may come to know it later than now (Nova Sonic: with the result of the next tool it calls). What has not
         been delivered when the conversation closes is dropped."""
 
+    async def typed(self, text: str, who: Any) -> None:
+        """``who`` has written this to the engine in the chat: it is answered aloud, as what is said is. (The
+        conversation has it in its record already: the engine does not report it as heard.) Returns once it has been
+        given, and is
+        not called again before that; raises if it could not be."""
+
     async def happened(self, text: str) -> None:
         """Something has just happened in the room, which the engine may say a word about, as one who notices it.
 

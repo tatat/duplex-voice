@@ -8,6 +8,8 @@ export interface Engine {
   drop(): void;
   /** A meeting from here on, or a talk with one person again. */
   setGate?(on: boolean): void;
+  /** Something the person writes to the voice. Whether it was sent: not before the conversation is reached. */
+  write(text: string): boolean;
   /** A file for the conversation: offered to the room, and sent where it says. */
   attach?(file: File): void;
   /** Where a file of the conversation is read, as of now: the address that came with it may have run out. */

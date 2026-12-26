@@ -35,6 +35,7 @@ OUTSTANDING = 100  # units of the voice, and things said, kept waiting for a pag
 GRACE = 20.0  # seconds a room is kept after its last page went away without saying goodbye, for it to come back
 RELEASE = 1.5  # seconds of quiet after which, with several in a room and no meeting, whoever was speaking lets go of the model
 LINGER = 4.0  # seconds without a word after an exchange in a meeting, after which the gate closes (if the model has not stepped back by itself)
+TYPED = 4000  # characters one may write to the voice at a time (the page takes no more: Call.tsx)
 TRAIL = 0.6  # seconds of quiet after which one's microphone is no longer passed on to the others: its voice, and not its silence
 
 
@@ -137,7 +138,8 @@ class Session:
         self.lines_said: list[dict] = []  # what was about to be said, with the unit that carries it: {turn, text, unit}
         self.acked = False  # a page has said what it plays
         # A meeting: the model is given the microphone only from an utterance that names it; the ears hear everything.
-        self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0}
+        self.typing = asyncio.Lock()  # what people write is given to the engine one at a time, in the order it came
+        self.gate: dict[str, Any] = {"open": not self.names, "opening": False, "touched": 0.0, "by": set()}  # by: who has named it in the exchange
         # Nova Sonic stops at any sound, and what it had begun to say is gone from its side: it is said to the end over
         # one's short sounds (asides), and put down for a sound that lasts. The other engines put their own voice down.
         self.over = bool(self.args.sonic)
@@ -606,8 +608,10 @@ class Session:
         self.mark("Transcribe's first result")
         p.ear["reach"] = max(p.ear["reach"], end)
         called = p in self.members and any(name in transcript.plain(text) for name in self.names)  # not by the last words of one who has gone
-        if called and not self.gate["open"] and not self.gate["opening"]:
-            self.gate["opening"] = True
+        if called and (self.gate["open"] or self.gate["opening"]):
+            self.gate["by"].add(p.id)
+        elif called:
+            self.gate["opening"], self.gate["by"] = True, {p.id}
             self.spawn(self.call(p, start, end))
         if partial:
             p.ear["partial"] = ((start + end) / 2, text)
@@ -687,12 +691,52 @@ class Session:
                     self.mute(p, event.get("on") is True)
                 if event.get("type") == "session.packs" and event.get("on") is False:
                     self.unpacked(p)
+                if event.get("type") == "chat.text":
+                    self.spawn(self.typed(p, event.get("text")))
                 if event.get("type") == "file.offer":
                     self.spawn(self.offered(p, event))
                 if event.get("type") == "file.sent":
                     self.spawn(self.sent(p, event))
                 if event.get("type") == "file.link":
                     self.linked(p, event)
+
+    async def typed(self, p: Participant, text: object) -> None:
+        """``p`` has written something in the chat: kept and shown at once as p's turn, and given to the model, which
+        answers it aloud. In a meeting it is given what it would be given of the same said aloud: words that name it,
+        and those of whoever has named it, until the exchange is over."""
+        words = text.strip()[:TYPED] if isinstance(text, str) else ""
+        if not words:
+            return
+        turn = self.talk.typed(words, p)  # (nothing is waited for before this: turns are kept in the order they came)
+        print(f"typed      <- {f'{p.name}: ' if self.room.many else ''}{words}", flush=True)
+        self.room.put_json({"type": "session.input_transcript.delta", "delta": words, "end_ms": max(self.now(), 1), "turn": turn["id"], **self.named(turn)})
+        named = any(name in transcript.plain(words) for name in self.names)
+        going = self.gate["open"] or self.gate["opening"]
+        if self.names and not named and not (going and p.id in self.gate["by"]):
+            turn["apart"] = True  # not for the model: nor is it to be put to it again (Transcript.last_user)
+            return
+        if named and going:
+            self.gate["by"].add(p.id)  # before anything is waited for: what p writes next is part of it too
+        self.state["heard"] = self.now()  # its answer is timed from here
+        try:
+            async with self.typing:
+                while self.gate["opening"]:  # somebody is just being given the model
+                    await asyncio.sleep(0.05)
+                if self.names and not self.gate["open"]:
+                    if not named:
+                        raise RuntimeError("the exchange it was part of is over")
+                    self.gate["opening"], self.gate["by"] = True, {p.id}
+                    await self.call(p)
+                    if not self.gate["open"]:
+                        raise RuntimeError("the model could not be made to listen")
+                if self.over and time.monotonic() < self.state["until"]:
+                    await self.hush()  # as by words said over it
+                self.state["speaking"] = False
+                await self.engine.typed(words, p)
+                self.gate["touched"] = time.monotonic()
+        except Exception as error:  # noqa: BLE001 - told to whoever wrote it, and the conversation goes on
+            print(f"  (what was typed was not given to the model: {error})", flush=True)
+            await self.room.send_json({"type": "error", "error": {"message": f"書いた文を渡せませんでした: {error}"}}, to=[p])
 
     async def offered(self, p: Participant, event: dict) -> None:
         """``p``'s page has a file to attach: it is told where to send it, or why it is not taken."""
@@ -969,8 +1013,8 @@ class Session:
             reason = json.loads(content if isinstance(content, str) and content else "{}").get("reason", "")
         except ValueError:
             reason = ""
-        if self.talk.waiting or self.engine.busy:
-            print(f"  (the model would step back, but an answer it asked for is still to be given: {reason})", flush=True)
+        if self.talk.waiting or self.engine.busy or self.typing.locked():
+            print(f"  (the model would step back, but an answer it asked for, or something typed, is still to be given: {reason})", flush=True)
         elif self.gate["open"] and not self.gate["answered"]:
             # Named, and it steps back without a word (going by how the talk before had ended): it is told to answer.
             print(f"  (the model would step back just after being named: told to answer instead: {reason})", flush=True)
@@ -1006,13 +1050,20 @@ class Session:
         await self.room.send_json({"type": "session.output_transcript.delta", "delta": phrase + " ", "start_ms": self.now(), "wait_ms": wait})
         await self.play(pcm if self.tts else speech.paced(pcm, self.args.speed))
 
-    async def call(self, p: Participant, start: float, end: float) -> None:
-        """``p`` has named the model: it is given p's microphone from where that utterance began, and from then on."""
-        seen = self.gate["called"] = time.monotonic()
+    async def call(self, p: Participant, start: float | None = None, end: float = 0.0) -> None:
+        """``p`` has named the model: it is given p's microphone from where that utterance began, and from then on.
+        (Muted, it is not given. No ``start``: named in writing, and nothing said before is played to it.)"""
+        seen = time.monotonic()
+        if start is not None:
+            self.gate["called"] = seen
 
         def before() -> None:
-            self.log.close_open(of=p.id, at=start)  # the talk so far ends where this utterance begins
+            if start is not None:
+                self.log.close_open(of=p.id, at=start)  # the talk so far ends where this utterance begins
             self.log.close_open()
+
+        def tape(after: float) -> list[tuple[float, bytes]]:
+            return [] if start is None else [(at, frame) for at, frame in p.tape if at > after]
 
         def there() -> None:  # the one who called may have gone meanwhile, or the meeting ended
             if p not in self.members:
@@ -1021,13 +1072,12 @@ class Session:
                 raise RuntimeError("the meeting mode is off")
 
         try:
-            ready, told, opened, played = await self.sonic.address(
-                p, before, lambda after: [(at, frame) for at, frame in p.tape if at > after], start - 0.3, there
-            )
-            self.give(p)
+            ready, told, opened, played = await self.sonic.address(p, before, tape, (start or 0.0) - 0.3, there)
+            if not p.muted:  # (it may have been, meanwhile)
+                self.give(p)
             self.gate["open"], self.gate["touched"], self.gate["answered"] = True, time.monotonic(), False
             print(
-                f"gate opened{f' by {p.name}' if self.room.many else ''}: the name was heard {end - start:.1f} s into the utterance; "
+                f"gate opened{f' by {p.name}' if self.room.many else ''}: {'the name was typed' if start is None else f'the name was heard {end - start:.1f} s into the utterance'}; "
                 f"{'the spare stream was ready' if ready else f'a stream told {told} turns was opened in {opened - seen:.2f} s'}; "
                 f"{played / 50:.1f} s of the microphone played to it in {time.monotonic() - opened:.2f} s",
                 flush=True,
@@ -1052,7 +1102,7 @@ class Session:
             await asyncio.sleep(0.2)
             if not self.names:
                 continue
-            busy = self.talk.waiting or self.engine.busy or self.engine.hearing
+            busy = self.talk.waiting or self.engine.busy or self.engine.hearing or self.typing.locked()
             if self.gate["open"] and not busy and time.monotonic() - max(self.gate["touched"], self.state["until"]) > LINGER:
                 self.gate["open"] = False
                 self.shut()

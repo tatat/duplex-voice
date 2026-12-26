@@ -102,6 +102,8 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
 
         def tell(self, text, key="", done=False) -> None: ...
 
+        def unasked(self, on=True) -> None: ...
+
         def direct(self, answer) -> None:
             self.said.append(("answer", answer))
 
@@ -163,6 +165,7 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
             engine: Speaker = live.Live(cast(Any, room), args)
             await engine.open()
             await engine.tell("窓が割れた")
+            await engine.typed("A0042", SimpleNamespace(name="花子"))
             await engine.hear(None)  # quiet: nothing is sent
             await engine.hear(bytes(960))
             async with asyncio.timeout(5):
@@ -192,6 +195,7 @@ def test_gpt_live_as_a_rooms_engine_is_told_the_talk_so_far_and_passes_the_exper
         sent = [(event["type"], event.get("delegation_id"), event.get("content")) for event in reached[1:] if event["type"] != "session.input_audio.append"]
         assert sent == [
             ("session.thinking.append", None, "窓が割れた"),  # known, and not said
+            ("session.thinking.append", None, '花子 (one of the people in the room) typed in the chat: "A0042". Reply aloud now.'),
             ("session.commentary.append", "d1", "3776 m"),  # as each part came
             ("session.commentary.append", "d1", "日本一"),
         ]

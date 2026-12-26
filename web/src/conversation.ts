@@ -326,6 +326,13 @@ export class Conversation {
     this.engine?.setMuted(on);
   }
 
+  /** The person writes to the voice, which answers aloud. Whether it was sent. */
+  write(text: string): boolean {
+    if (this.engine?.write(text)) return true;
+    this.error("送れませんでした: 会話にまだつながっていません。");
+    return false;
+  }
+
   /** The person attaches files to the conversation. */
   attach(files: Iterable<File>): void {
     for (const file of files) this.engine?.attach?.(file);

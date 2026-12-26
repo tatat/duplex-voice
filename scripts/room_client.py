@@ -14,6 +14,7 @@ SCRIPT is a JSON list of steps, each one of:
     {"wait": 20}                             until the voice has been quiet for 2 s (or this many seconds have gone)
     {"mute": "名前"} / {"unmute": "名前"}    the page mutes its microphone (tells the room, and sends none), or sends it again
     {"attach": "名前", "file": "PATH"}       the page attaches a file to the conversation (a server started with --files)
+    {"write": "名前", "text": "…"}           the page writes this in the chat, for the voice to answer
     {"leave": "名前"}                        the page says goodbye
 
 Every page sends its microphone in real time, silence between the steps; what each page is told is printed
@@ -267,6 +268,9 @@ async def main() -> None:
                 page.muted = "mute" in step
                 await page.ws.send_json({"type": "session.mute", "on": page.muted})
                 log(page.name, "mutes" if page.muted else "unmutes")
+            elif "write" in step:
+                await pages[step["write"]].ws.send_json({"type": "chat.text", "text": step["text"]})
+                log(step["write"], f"writes {step['text']}")
             elif "attach" in step:
                 page, path = pages[step["attach"]], Path(step["file"])
                 data = path.read_bytes()  # noqa: ASYNC240 - a file of the script's own
