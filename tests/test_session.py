@@ -289,8 +289,8 @@ async def called(session: Session, announced: bool) -> Participant:
     await session.sonic.written(link, {"content": "ずんだもん、明日の天気は"})
     await session.sonic.speech_ended(link, {})
     link.ended -= 5  # a while ago
-    session.gate["open"] = False
-    session.shut()
+    session.meeting.gate.open = False
+    session.meeting.shut()
     link.told = session.to_tell()  # as a spare, opened in the pause, has been
     b.tape.extend((1.0 + index / 50, bytes(960)) for index in range(5))
     send = link.send
@@ -301,8 +301,8 @@ async def called(session: Session, announced: bool) -> Participant:
             await session.sonic.speech_began(link, {})  # while the tape is being played: the floor is not yet B's
 
     link.send = played
-    await session.call(b, 1.0, 1.1)
-    assert session.sonic.current is link and session.floor["p"] is b
+    await session.meeting.call(b, 1.0, 1.1)
+    assert session.sonic.current is link and session.floor.now is b
     await session.sonic.written(link, {"content": "ずんだもん、会議室は空いてる"})
     return b
 
@@ -353,7 +353,7 @@ def test_whoever_comes_in_is_told_whether_the_room_is_a_meeting(opened, monkeypa
         await asyncio.sleep(0.01)  # until the pages have been written what they were told
         started = next(m for m in late.got if isinstance(m, dict) and m.get("type") == "session.started")
         assert started["gate"] is True  # the room's, whatever B's own page had chosen
-        await session.regate(False)  # one page switches it: it is switched for all
+        await session.meeting.switch(False)  # one page switches it: it is switched for all
         assert session.room.gate is False
         await asyncio.sleep(0.01)
         for socket in (first, late):
@@ -375,7 +375,7 @@ def test_a_room_is_made_a_meeting_the_first_time_a_second_page_comes_in_and_not_
         assert session.room.gate is True
         for socket in (first, second):
             assert {"type": "room.gate", "on": True} in socket.got
-        await session.regate(False)  # somebody switches it back: it stays as they left it, whoever comes in
+        await session.meeting.switch(False)  # somebody switches it back: it stays as they left it, whoever comes in
         await asyncio.sleep(0.01)
         before = len(second.got)
         await session.admit(Participant(cast(Any, Socket()), "C"))
@@ -405,7 +405,7 @@ def test_a_room_that_cannot_be_a_meeting_says_so_to_the_page_that_asked(opened):
     async def run():
         session, socket = await begun()  # no names to be called by
         assert session.room.gate is None
-        await session.regate(True)
+        await session.meeting.switch(True)
         await asyncio.sleep(0.01)
         assert {"type": "room.gate", "on": False} in socket.got and session.sonic.current is opened[0]
 
@@ -533,13 +533,13 @@ def test_a_muted_microphone_lets_go_of_the_model_is_waited_for_by_nothing_and_is
         await session.admit(b)
         loud = b"\x00\x20" * 480
         await session.hear(a, loud)
-        assert session.floor["p"] is a and session.pacer() is a
+        assert session.floor.now is a and session.pacer() is a
         session.mute(a, True)
-        assert session.floor["p"] is None and session.pacer() is b and cast(Any, a.ears).paused
+        assert session.floor.now is None and session.pacer() is b and cast(Any, a.ears).paused
         sent = len(opened[-1].sent)
         await session.hear(a, loud)  # sent before its page knew: neither heard nor passed on
         await asyncio.sleep(0.01)
-        assert session.floor["p"] is None and len(opened[-1].sent) == sent
+        assert session.floor.now is None and len(opened[-1].sent) == sent
         assert sum(isinstance(m, bytes) for m in to_b.got) == 1  # A's one frame before it was muted, and no more
         await session.hear(b, bytes(960))  # B's microphone keeps the stream going now
         assert len(opened[-1].sent) == sent + 1
@@ -556,7 +556,7 @@ def test_a_muted_microphone_lets_go_of_the_model_is_waited_for_by_nothing_and_is
         assert [m["id"] for m in to_b.got if isinstance(m, dict) and m.get("type") == "session.started"] == [b.id]
         session.mute(a, False)
         await session.hear(a, loud)
-        assert session.floor["p"] is a and session.pacer() is a
+        assert session.floor.now is a and session.pacer() is a
         await settled(session)
 
     asyncio.run(run())
@@ -1253,7 +1253,7 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         link.fail = True
         session.talk.happened("the creature went to the window to look out, of its own accord", "whim")
         await asyncio.sleep(0.01)
-        assert not session.state["unasked"] and not session.sonic.noticed  # not told: nothing says it was
+        assert not session.state.unasked and not session.sonic.noticed  # not told: nothing says it was
         assert not session.talk.told  # nor that it knows what happened
         link.fail = False
         quiet_since(time.monotonic())
@@ -1272,7 +1272,7 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
             "10 s ago: the creature went to the kitchen to make tea, of its own accord\n"
             "latest: the creature went to the kitchen to make tea</system-reminder>"
         ]
-        assert session.state["unasked"]  # what it says of this is not an answer that was waited for
+        assert session.state.unasked  # what it says of this is not an answer that was waited for
         watched: list[int] = []
 
         async def oversee() -> None:
@@ -1302,13 +1302,13 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         await asyncio.sleep(0.01)
         assert notes(link)[1:] == ["<system-reminder>latest: the creature went to the kitchen to make tea</system-reminder>"]  # only what is new to it
         session.speech(False)
-        assert not session.state["unasked"]  # what follows a person's words is an answer again
+        assert not session.state.unasked  # what follows a person's words is an answer again
         session.sonic.watch_said()
         await asyncio.sleep(0.01)
         assert watched == [1]  # and is looked into
         session.unasked()
         await session.sonic.bring({"question": "q", "answer": "a", "after": 1})
-        assert not session.state["unasked"]  # and so is what follows a question put to it in writing
+        assert not session.state.unasked  # and so is what follows a question put to it in writing
 
     asyncio.run(scenario())
 
@@ -1370,19 +1370,19 @@ def test_what_is_typed_in_a_meeting_is_for_the_model_when_it_names_it_and_until_
         session.people.update({a.id: a, b.id: b})
         session.room.many = True
         await session.typed(a, "資料を直しました")
-        assert not any(put(link) for link in opened) and not session.gate["open"] and session.turns[0]["text"] == "資料を直しました"
+        assert not any(put(link) for link in opened) and not session.meeting.gate.open and session.turns[0]["text"] == "資料を直しました"
         await session.typed(a, "ずんだもん、要約して")
         link = cast(Link, session.sonic.current)
-        assert session.gate["open"] and session.floor["p"] is a and put(link) == ["A：ずんだもん、要約して"]
+        assert session.meeting.gate.open and session.floor.now is a and put(link) == ["A：ずんだもん、要約して"]
         await session.typed(b, "私はあとで見ます")  # not part of A's exchange with it
         await session.typed(a, "もっと短く")
         assert put(link) == ["A：ずんだもん、要約して", "A：もっと短く"]
         assert (session.log.last_user() or {})["text"] == "もっと短く"
-        session.gate["answered"] = session.sonic.hearing = True
+        session.meeting.gate.answered = session.sonic.hearing = True
         waiting = asyncio.ensure_future(session.typed(a, "あと一つ"))
         await asyncio.sleep(0.01)
-        await session.step_back("{}")
-        assert session.gate["open"]  # not while something typed is still to be given
+        await session.meeting.step_back("{}")
+        assert session.meeting.gate.open  # not while something typed is still to be given
         session.sonic.hearing = False
         await waiting
         assert put(link).pop() == "A：あと一つ"
@@ -1390,17 +1390,17 @@ def test_what_is_typed_in_a_meeting_is_for_the_model_when_it_names_it_and_until_
         await session.typed(b, "ずんだもん、私にも")  # and now it is B's too
         await session.typed(b, "くわしく")
         assert put(link)[3:] == ["B：ずんだもん、私にも", "B：くわしく"]
-        session.gate["open"] = False
-        session.shut()
+        session.meeting.gate.open = False
+        session.meeting.shut()
         await session.typed(a, "ありがとう")
         assert not any("ありがとう" in text for one in opened for text in put(one))
         b.muted = True
         await asyncio.gather(session.typed(b, "ずんだもん"), session.typed(b, "続きを"))  # the second while the gate is opening
-        assert session.gate["open"] and session.floor["p"] is None  # a muted microphone is nobody's to be given
+        assert session.meeting.gate.open and session.floor.now is None  # a muted microphone is nobody's to be given
         assert put(cast(Link, session.sonic.current))[-2:] == ["B：ずんだもん", "B：続きを"]
-        session.gate["open"] = False
-        session.shut()
+        session.meeting.gate.open = False
+        session.meeting.shut()
         await asyncio.gather(session.typed(a, "ずんだもん"), session.typed(b, "ずんだもん"), session.typed(b, "私も"))  # B's, while A's is opening it
-        assert "B：私も" in put(cast(Link, session.sonic.current)) and session.floor["p"] is a
+        assert "B：私も" in put(cast(Link, session.sonic.current)) and session.floor.now is a
 
     asyncio.run(run())

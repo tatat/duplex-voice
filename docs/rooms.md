@@ -27,7 +27,7 @@ flowchart LR
 
 ## 部屋と参加者
 
-ページの WebSocket は [handler.py](../duplex_voice/room/handler.py) が部屋に割り当てる。会話は [session.py](../duplex_voice/room/session.py) の `Session`、音声の再生の管理は [playback.py](../duplex_voice/room/playback.py)、部屋と参加者は [rooms.py](../duplex_voice/room/rooms.py) の `Room` と `Participant`。
+ページの WebSocket は [handler.py](../duplex_voice/room/handler.py) が部屋に割り当てる。会話は [session.py](../duplex_voice/room/session.py) の `Session`、音声の再生の管理は [playback.py](../duplex_voice/room/playback.py)、会議モードは [meeting.py](../duplex_voice/room/meeting.py)、部屋と参加者は [rooms.py](../duplex_voice/room/rooms.py) の `Room` と `Participant`。
 
 | 部屋（会話ごとに 1 つ） | 参加者（接続ごとに 1 つ） |
 |---|---|
