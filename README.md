@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph Server["duplex_voice サーバー (aiohttp)"]
         WS["WebSocket"]
-        Nova["nova/<br/>会話の制御・ストリームの更新<br/>会議モード・相づち・履歴"]
+        Nova["room/ と nova/<br/>会話の制御・ストリームの更新<br/>会議モード・相づち・履歴"]
         Asides["待機メッセージ<br/>(合成済み)"]
     end
 

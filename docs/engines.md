@@ -4,7 +4,7 @@
 
 ## 差し替え
 
-- 部屋の会話（記録、キャラクター、Opus への問い合わせ、ページとの通信）は、エンジンに依存しない。
+- 部屋の会話（記録、キャラクター、Opus への問い合わせ、ページとの通信）は、どのエンジンでも共通（[room/](../duplex_voice/room/)、[talk.py](../duplex_voice/talk.py)）。
 - エンジンごとの処理は [speaker.py](../duplex_voice/speaker.py) のインターフェースの実装に置く（Nova Sonic は [nova/sonic.py](../duplex_voice/nova/sonic.py)、GPT-Live は [live.py](../duplex_voice/live.py) の `Live`、音声モデルを使わない構成は [conversation.py](../duplex_voice/conversation.py)）。
 - エンジンにない機能は、実装の内部で別の方法に置き換えるか、開始時に断る。
 

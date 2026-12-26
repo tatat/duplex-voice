@@ -4,8 +4,8 @@ import asyncio
 import json
 from typing import Any, cast
 
-from duplex_voice.nova import rooms
-from duplex_voice.nova.rooms import Participant, Room
+from duplex_voice.room import rooms
+from duplex_voice.room.rooms import Participant, Room
 
 
 class Socket:

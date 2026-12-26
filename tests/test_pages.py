@@ -341,7 +341,7 @@ def test_the_expert_hands_a_page_to_whoever_writes_it_and_has_no_way_without(tmp
 
 
 def test_the_voice_begins_again_for_a_new_page_once_nothing_is_going_on_or_is_told_where_it_cannot():
-    from duplex_voice.nova.session import Session
+    from duplex_voice.room.session import Session
 
     async def go(can: bool) -> list[str]:
         did: list[str] = []

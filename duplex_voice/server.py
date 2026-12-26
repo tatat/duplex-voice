@@ -19,6 +19,7 @@ from . import files, live, llm, nova, pages, probe, sandbox, voice, websearch
 from .asr import DEFAULT_MODEL, Transcriber
 from .conversation import Conversation, Options, make_clips
 from .recognizers import TranscribeSession, WhisperSession
+from .room import room_key, room_now, socket
 from .tts import Polly, Voicevox
 
 WEB = Path(__file__).parent / "web"  # the page as built from web/ (npm run build): not kept in git
@@ -240,7 +241,7 @@ async def _index(request: web.Request) -> web.StreamResponse:
 
 async def _speakers(request: web.Request, room: str | None = None) -> web.Response:
     """What a page needs before it starts: the voices, the person, and who is in its room already (``room``, or ``?room=``)."""
-    now = nova.room_now(nova.room_key(room if room is not None else request.query.get("room")))
+    now = room_now(room_key(room if room is not None else request.query.get("room")))
     if request.app["args"].sonic and "tts" in request.app:
         speaker = request.app["args"].speaker
         return web.json_response(
@@ -336,7 +337,7 @@ async def _runtime_socket(request: web.Request) -> web.WebSocketResponse:
     request.app["talking"] += 1
     try:
         await _voiced(request.app)
-        return await nova.socket(request)
+        return await socket(request)
     finally:
         request.app["talking"] -= 1
 
@@ -632,7 +633,7 @@ def application(args: argparse.Namespace) -> web.Application:
     app.on_startup.append(_start)
     app.on_cleanup.append(_stop)
     # The pages' socket is at /ws whichever engine talks: the address AgentCore Runtime asks for.
-    app.add_routes([web.get("/ws", _runtime_socket if args.runtime else nova.socket)])
+    app.add_routes([web.get("/ws", _runtime_socket if args.runtime else socket)])
     if args.runtime:
         app.add_routes([web.get("/ping", _ping), web.post("/invocations", _invocations)])
     if not (args.live or args.sonic):

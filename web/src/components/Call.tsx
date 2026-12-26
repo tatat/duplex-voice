@@ -55,7 +55,7 @@ function Edge({ set }: { set: (width: number | null) => void }) {
   );
 }
 
-const LONGEST = 4000; // characters at a time: the server takes no more (nova/session.py)
+const LONGEST = 4000; // characters at a time: the server takes no more (room/session.py)
 
 // Where the person writes to the voice, and attaches files. Enter sends (not the one that settles a conversion of the
 // input method's), Shift+Enter begins a new line. What could not be sent stays written.

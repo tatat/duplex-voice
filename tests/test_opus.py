@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from duplex_voice.nova.opus import Packer, Unpacker
+from duplex_voice.room.opus import Packer, Unpacker
 
 
 def test_what_is_packed_comes_back_a_frame_for_a_frame_and_sounds_as_it_did():

@@ -382,7 +382,7 @@ def test_a_voicevox_started_here_leaves_the_pipeline_to_begin_conversations_and_
         monkeypatch.setattr(app["tts"], "version", version)
         app["shelf"] = None  # (its pages are not given out here)
         await server._start(app)
-        assert app["engine"] is make  # what a room makes its engine with (nova/handler.py)
+        assert app["engine"] is make  # what a room makes its engine with (room/handler.py)
         await server._stop(app)
 
     monkeypatch.setattr(server.subprocess, "Popen", Process)
@@ -466,7 +466,7 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
     import aiohttp
     from aiohttp.test_utils import TestClient, TestServer
 
-    from duplex_voice.nova import handler
+    from duplex_voice.room import handler
 
     class Session:
         """Stands in for the conversation: goes on until it is cancelled."""
