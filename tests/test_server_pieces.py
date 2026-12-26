@@ -342,7 +342,7 @@ def test_what_the_server_began_is_ended_with_it(monkeypatch):
                 self.killed = True
 
         engine = Engine()
-        app: dict = {"clips": {3: asyncio.ensure_future(going("clips"))}, "engine": engine}
+        app: dict = {"clips": {3: asyncio.ensure_future(going("clips"))}, "voicevox": engine}
         for name in ("watchdog", "engine_wait", "warm"):
             app[name] = asyncio.ensure_future(going(name))
         await asyncio.sleep(0)
@@ -351,6 +351,45 @@ def test_what_the_server_began_is_ended_with_it(monkeypatch):
         assert engine.asked == 1 and engine.killed  # asked to end, and made to when it did not
 
     asyncio.run(scenario())
+
+
+@pytest.mark.filterwarnings("ignore::aiohttp.web.NotAppKeyWarning")
+def test_a_voicevox_started_here_leaves_the_pipeline_to_begin_conversations_and_is_ended_with_the_server(tmp_path, monkeypatch):
+    began: list[Any] = []
+
+    class Process:
+        def __init__(self, command, **_) -> None:
+            self.command, self.ended = command, False
+            began.append(self)
+
+        def poll(self):
+            return None
+
+        def terminate(self) -> None:
+            self.ended = True
+
+        def wait(self, within=None):
+            return 0
+
+    async def version() -> str:
+        if not began:
+            raise ConnectionError("not running")
+        return "0.25"
+
+    async def scenario(*argv: str) -> None:
+        app = server.application(server.arguments(["--asr", "transcribe", "--pages", str(tmp_path), *argv]))
+        make = app["engine"]
+        monkeypatch.setattr(app["tts"], "version", version)
+        app["shelf"] = None  # (its pages are not given out here)
+        await server._start(app)
+        assert app["engine"] is make  # what a room makes its engine with (nova/handler.py)
+        await server._stop(app)
+
+    monkeypatch.setattr(server.subprocess, "Popen", Process)
+    asyncio.run(scenario("--engine", "/voicevox/run"))
+    assert [(one.command[0], one.ended) for one in began] == [("/voicevox/run", True)]
+    asyncio.run(scenario())  # answering already: none is started, and there is none to end
+    assert len(began) == 1
 
 
 def test_a_room_that_closes_takes_the_creatures_question_with_it(monkeypatch):

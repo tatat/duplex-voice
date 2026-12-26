@@ -137,7 +137,7 @@ async def _start(app: web.Application) -> None:
             if not args.engine:
                 raise SystemExit(f"VOICEVOX does not answer at {args.tts_url}: start it, or pass --engine PATH") from None
             where = urlsplit(args.tts_url)
-            app["engine"] = subprocess.Popen(  # noqa: ASYNC220 - started, not waited for
+            app["voicevox"] = subprocess.Popen(  # noqa: ASYNC220 - started, not waited for
                 [args.engine, "--host", str(where.hostname), "--port", str(where.port)],
                 cwd=Path(args.engine).parent,
                 stdout=subprocess.DEVNULL,
@@ -154,7 +154,7 @@ async def _start(app: web.Application) -> None:
                 else:
                     raise SystemExit("VOICEVOX did not start") from None
             except BaseException:
-                await _reap(app.pop("engine"))  # started here, and nothing after this will stop it
+                await _reap(app.pop("voicevox"))  # started here, and nothing after this will stop it
                 raise
         print(f"VOICEVOX {version}", flush=True)
     if args.asr == "transcribe":
@@ -192,8 +192,8 @@ async def _stop(app: web.Application) -> None:
     await llm.close()
     if "shelf_runner" in app:
         await app["shelf_runner"].cleanup()
-    if "engine" in app:
-        await _reap(app["engine"])
+    if "voicevox" in app:
+        await _reap(app["voicevox"])
 
 
 async def _clips(app: web.Application, speaker: int):
