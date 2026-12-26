@@ -27,7 +27,7 @@ flowchart LR
 
 ## 部屋と参加者
 
-ページの WebSocket は [handler.py](../duplex_voice/nova/handler.py) が部屋に割り当てる。会話は [session.py](../duplex_voice/nova/session.py) の `Session`、部屋と参加者は [rooms.py](../duplex_voice/nova/rooms.py) の `Room` と `Participant`。
+ページの WebSocket は [handler.py](../duplex_voice/room/handler.py) が部屋に割り当てる。会話は [session.py](../duplex_voice/room/session.py) の `Session`、部屋と参加者は [rooms.py](../duplex_voice/room/rooms.py) の `Room` と `Participant`。
 
 | 部屋（会話ごとに 1 つ） | 参加者（接続ごとに 1 つ） |
 |---|---|
@@ -98,7 +98,7 @@ WebRTC の GPT-Live では、ミュート中はページがマイクのトラッ
 
 24 kHz・16 bit の非圧縮では 384 kbps になるため、ページがブラウザーの WebCodecs で Opus（48 kbps。無音の区間はさらに小さい）に圧縮する（[opus.ts](../web/src/opus.ts)）。
 
-- **送信側**：最初のメッセージに `opus: true` を付けたページは、マイクのフレームを Opus のパケットで送る。サーバーはデコードして（[opus.py](../duplex_voice/nova/opus.py)、PyAV に含まれる libopus）、Sonic と Transcribe にサンプルで渡す。
+- **送信側**：最初のメッセージに `opus: true` を付けたページは、マイクのフレームを Opus のパケットで送る。サーバーはデコードして（[opus.py](../duplex_voice/room/opus.py)、PyAV に含まれる libopus）、Sonic と Transcribe にサンプルで渡す。
 - **受信側**：デコードできるページは `voices: "opus"` で要求し、送信側のページが作ったパケットをそのまま受け取る（サーバーは再圧縮しない）。送信側がサンプルで送っている場合は、サンプルを受け取る。デコードできないページ（`voices: true`）には、サーバーがデコードしたサンプルを送る。
 - **圧縮できないブラウザー**：サンプルで送る。途中で圧縮できなくなったページは `session.packs`（`on: false`）で通知し、以降はサンプルで送る。
 

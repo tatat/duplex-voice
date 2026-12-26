@@ -52,7 +52,7 @@ sequenceDiagram
 - **ユーザープール**：ユーザーは管理者が作成する。セルフサインアップは無効。
 - **Runtime は 2 つ**：1 つの Runtime が受け付ける認証は、JWT と SigV4 のどちらか一方。そのため、利用者向けの JWT 認証の Runtime と、スクリプトでの確認に使う IAM 認証の Runtime（[main.tf](../deploy/terraform/main.tf)）を、同じイメージで動かしている。JWT 認証の Runtime は、トークンのない接続と SigV4 署名の接続に 403 を返す。
 - **トークンの検証**：Cognito のアクセストークンには `aud` がなく、`client_id` が入る。そのため `allowed_clients` にアプリクライアント ID を指定している。
-- **名前**：コンテナがトークンからユーザー名を読み取り、部屋での名前に使う（`nova.handler.signed_in`）。
+- **名前**：コンテナがトークンからユーザー名を読み取り、部屋での名前に使う（`room.handler.signed_in`）。
   - Runtime のエンドポイントは、サブプロトコルで受け取ったトークンを `Authorization` ヘッダーに変換してコンテナに渡す。このために、ヘッダーの許可リスト（`request_header_configuration`）に `Authorization` を入れている。
   - コンテナはトークンの署名を再検証しない。コンテナへの経路は Runtime のエンドポイントだけで、エンドポイントが検証済みのため。
   - IAM 認証の Runtime はこのヘッダーを渡さない。スクリプトからの接続では、最初のメッセージで指定した名前を使う。

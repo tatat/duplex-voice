@@ -5,7 +5,8 @@ import asyncio
 import pytest
 from conftest import RUNTIME
 
-from duplex_voice import nova, server
+from duplex_voice import server
+from duplex_voice.room import handler
 
 
 @pytest.fixture(autouse=True)
@@ -81,9 +82,9 @@ def test_an_engine_is_started_where_the_address_says(capsys):
 @pytest.mark.parametrize(
     ("argv", "socket", "there", "not_there"),
     [
-        ([], nova.socket, set(), {"/invocations", "/ping"}),
-        (["--live"], nova.socket, set(), {"/invocations", "/ping"}),
-        (["--sonic"], nova.socket, set(), {"/invocations", "/ping"}),
+        ([], handler.socket, set(), {"/invocations", "/ping"}),
+        (["--live"], handler.socket, set(), {"/invocations", "/ping"}),
+        (["--sonic"], handler.socket, set(), {"/invocations", "/ping"}),
         (RUNTIME, server._runtime_socket, {"/ping", "/invocations"}, set()),
     ],
 )

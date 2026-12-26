@@ -37,7 +37,7 @@ import numpy as np
 from yarl import URL
 
 from duplex_voice import remote
-from duplex_voice.nova.opus import Packer
+from duplex_voice.room.opus import Packer
 
 RATE, FRAME = 24_000, 480  # 20 ms frames, as the page's worklet sends them
 VOICES = [8, 2, 13, 14]  # VOICEVOX speakers for the pages: not the room's own voice

@@ -1,5 +1,5 @@
 // What the server and the page say to each other, as the server sends and expects it. Nothing here is checked as it
-// arrives: these are the shapes the Python side writes (server.py, nova/session.py, live.py, character.py).
+// arrives: these are the shapes the Python side writes (server.py, room/session.py, live.py, character.py).
 
 /** What `api/speakers` answers (or the Runtime's `op: speakers`), before a conversation. */
 export interface Speakers {
@@ -48,7 +48,7 @@ export interface Present {
   gate?: boolean;
 }
 
-// --- A conversation in a room (nova/session.py, whichever engine talks in it), over /ws; and GPT-Live over
+// --- A conversation in a room (room/session.py, whichever engine talks in it), over /ws; and GPT-Live over
 // WebRTC's data channel.
 
 export interface Transcript {

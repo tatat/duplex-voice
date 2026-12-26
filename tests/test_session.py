@@ -10,12 +10,12 @@ import pytest
 from conftest import room, shelf
 
 from duplex_voice import character, expert, pages, server
-from duplex_voice.nova import session as session_module
 from duplex_voice.nova import sonic as sonic_module
 from duplex_voice.nova import wire
-from duplex_voice.nova.opus import Packer
-from duplex_voice.nova.rooms import Participant, Room
-from duplex_voice.nova.session import FRAME, Session
+from duplex_voice.room import session as session_module
+from duplex_voice.room.opus import Packer
+from duplex_voice.room.rooms import Participant, Room
+from duplex_voice.room.session import FRAME, Session
 from duplex_voice.speaker import Speaker
 
 

@@ -16,15 +16,15 @@ import numpy as np
 from .. import files, llm, pages, sandbox, transcript, voice
 from ..live import VOICES as LIVE_VOICES
 from ..live import Live
+from ..nova import prompts, speech, wire
+from ..nova.sonic import Sonic, why
 from ..recognizers import TranscribeSession
 from ..speaker import Brief, Listener, Speaker, Unsupported
 from ..stretch import Stretch
 from ..talk import Talk
-from . import prompts, speech, wire
 from .asides import Asides, is_loud
 from .opus import Unpacker
 from .rooms import OPUS, ROOMS, Participant, Room
-from .sonic import Sonic, why
 
 DIGEST, KEEP = 40, 20  # with more turns than DIGEST not yet summarized, all but the last KEEP are
 RECENT = 10  # turns a page coming into a room is shown word for word; what came before, it is given as a summary

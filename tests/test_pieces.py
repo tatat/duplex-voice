@@ -6,7 +6,7 @@ import json
 import numpy as np
 
 from duplex_voice.nova import speech, wire
-from duplex_voice.nova.asides import Asides, is_loud
+from duplex_voice.room.asides import Asides, is_loud
 
 
 def frame(level: float, ms: int = 20) -> bytes:
