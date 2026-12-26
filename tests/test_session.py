@@ -14,8 +14,9 @@ from duplex_voice.nova import sonic as sonic_module
 from duplex_voice.nova import wire
 from duplex_voice.room import session as session_module
 from duplex_voice.room.opus import Packer
+from duplex_voice.room.playback import FRAME
 from duplex_voice.room.rooms import Participant, Room
-from duplex_voice.room.session import FRAME, Session
+from duplex_voice.room.session import Session
 from duplex_voice.speaker import Speaker
 
 
@@ -78,11 +79,11 @@ def opened(monkeypatch, tmp_path):
     return links
 
 
-async def begun(*flags: str) -> tuple[Session, Socket]:
-    """A conversation on its first stream, with one page in the room."""
+async def begun(*flags: str, tts: Any = None) -> tuple[Session, Socket]:
+    """A conversation on its first stream, with one page in the room (``tts``: the voice that reads what the model writes)."""
     room, socket = Room("r"), Socket()
     room.members.append(Participant(cast(Any, socket), "A"))
-    session = Session(room, {}, server.arguments(["--sonic", *flags]), None, shelf())
+    session = Session(room, {}, server.arguments(["--sonic", *flags]), tts, shelf())
     session.sonic.current = await session.sonic.connect([], "")
     session.sonic.pumps[id(session.sonic.current)] = asyncio.ensure_future(session.sonic.pump(session.sonic.current))
     return session, socket
@@ -241,10 +242,10 @@ def test_a_voice_cut_in_on_between_two_frames_sends_no_more(opened):
 
         def cut_in():  # as the first frame goes out
             socket.on_bytes = None
-            session.state["cut"] += 1
+            session.playback.cut += 1
 
         socket.on_bytes = cut_in
-        await session.play(bytes(FRAME * 3))
+        await session.playback.play(bytes(FRAME * 3))
         assert [len(data) for data in socket.got if isinstance(data, bytes)] == [FRAME]
 
     asyncio.run(run())
@@ -1122,12 +1123,12 @@ def test_a_voice_cut_short_while_asides_are_talked_over_is_still_played_to_its_e
 
     async def run():
         session, _ = await begun()
-        session.faster, played = cast(Any, Faster()), []
+        session.playback.faster, played = cast(Any, Faster()), []
 
         async def play(pcm: bytes, unit: object = None) -> None:
             played.append(pcm)
 
-        session.play = play  # type: ignore[method-assign]
+        session.playback.play = play  # type: ignore[method-assign]
         await session.sonic.content_ended(cast(Any, opened[0]), {"stopReason": "INTERRUPTED", "type": "AUDIO"})
         assert played == [b"\x01\x00" * 4]
         session.over, played[:] = False, []
@@ -1172,7 +1173,6 @@ def test_a_model_whose_stream_ends_is_given_another_once_and_then_cannot_go_on(o
 def test_the_pages_say_what_they_play_and_what_none_began_to_play_is_not_kept_as_said(opened):
     async def run():
         session, socket = await begun()
-        one = session.members[0]
         reported: list[tuple] = []
         session.engine.played = lambda unit, done: reported.append((unit, done))  # type: ignore[method-assign]
         await session.saying("まえに", unit="z")  # before any page said what it plays
@@ -1187,30 +1187,30 @@ def test_the_pages_say_what_they_play_and_what_none_began_to_play_is_not_kept_as
         await asyncio.sleep(0.05)
         marks = [(event["id"], event.get("end", False)) for event in socket.got if isinstance(event, dict) and event.get("type") == "voice.unit"]
         assert marks == [(1, False), (1, True), (2, False), (2, True), (3, False)]  # where each begins, and those all given
-        session.played(one, {"type": "played", "id": 2, "done": False})
-        session.played(one, {"type": "played", "id": 2, "done": True})
-        session.played(one, {"type": "played", "id": 2, "done": True})  # said twice, by a second page: once
-        session.played(one, {"type": "played", "id": 9, "done": True})  # of nothing given
+        session.playback.played({"type": "played", "id": 2, "done": False})
+        session.playback.played({"type": "played", "id": 2, "done": True})
+        session.playback.played({"type": "played", "id": 2, "done": True})  # said twice, by a second page: once
+        session.playback.played({"type": "played", "id": 9, "done": True})  # of nothing given
         assert reported == [("a", False), ("a", True)] and session.playing()  # more is on its way
         said = session.turns[-1]
         assert said["text"] == "まえに やあ お茶にする そのあとでね "
-        await session.hush()  # cut in on before any page began to play the rest
+        await session.playback.hush()  # cut in on before any page began to play the rest
         # What was said before a page first reported stays (nothing is known of it either way), as does what was heard.
-        assert said["text"] == "まえに やあ " and not session.units and not session.playing()
+        assert said["text"] == "まえに やあ " and not session.playback.units and not session.playing()
         # A unit a page drops by itself (too far behind) is done with, and was not begun.
         await session.saying("それで", unit="d")
         await session.voice(bytes(960), "d")
-        session.played(one, {"type": "played", "id": 4, "done": True})
+        session.playback.played({"type": "played", "id": 4, "done": True})
         assert reported[-1] == ("d", True) and ("d", False) not in reported
-        await session.hush()
+        await session.playback.hush()
         assert said["text"] == "まえに やあ "
         # Dropped by one page, and played by another after all: begun, and so heard.
         await session.saying("ところで", unit="e")
         await session.voice(bytes(960), "e")
-        session.played(one, {"type": "played", "id": 5, "done": True})
-        session.played(one, {"type": "played", "id": 5, "done": False})
-        assert reported[-2:] == [("e", True), ("e", False)] and not session.units
-        await session.hush()
+        session.playback.played({"type": "played", "id": 5, "done": True})
+        session.playback.played({"type": "played", "id": 5, "done": False})
+        assert reported[-2:] == [("e", True), ("e", False)] and not session.playback.units
+        await session.playback.hush()
         assert said["text"] == "まえに やあ ところで "
 
     asyncio.run(run())
@@ -1293,7 +1293,7 @@ def test_what_the_creature_takes_up_by_itself_is_written_to_the_model_in_a_quiet
         assert not directed  # its body is already at what it speaks of: nothing is read into the words
         assert [event["wait_ms"] for event in told if event["type"] == "session.output_transcript.delta"] == [None]
         quiet_since(time.monotonic() - sonic.QUIET - 1)
-        session.state["until"] = 0
+        session.playback.until = 0
         session.talk.happened("the creature went to the sofa to doze, of its own accord", "whim")
         await asyncio.sleep(0.01)
         assert len(notes(link)) == 1  # not again so soon
@@ -1325,7 +1325,7 @@ def test_what_is_typed_is_a_turn_of_its_own_and_is_put_to_the_model_as_said_now(
         session.give(p)
         link.role, link.fresh = "USER", True
         await session.sonic.written(link, {"content": "ねえ"})
-        session.state["until"] = time.monotonic() + 5  # it is speaking: cut in on
+        session.playback.until = time.monotonic() + 5  # it is speaking: cut in on
         await session.typed(p, "  A0042 を調べて\n")
         await asyncio.sleep(0.01)  # the page's own writer
         assert put(link) == ["A0042 を調べて"] and not link.fresh and {"type": "clear"} in socket.got
