@@ -5,7 +5,7 @@
 // themselves: the page's offer goes to the room, the model's answer comes back from it, and so does all that is said.
 
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
-import type { Conversation, Setup } from "../conversation";
+import type { Conversation, Setup, Turn } from "../conversation";
 import { directReady, directSocket } from "../direct";
 import type { Attachment, LiveEvent, LiveStart, StageEvent, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
@@ -92,6 +92,12 @@ export class Live implements Engine {
     return this.setup.webrtc && !this.setup.inRoom;
   }
 
+  // Who said something, as its line has it. By the name, which is all the room tells of who it was (and which is the
+  // same again for one who left and came back): of two by one name, each page takes the other's words for its own.
+  private who(name: string | undefined): Pick<Turn, "name" | "theirs"> {
+    return { name, theirs: name != null && this.me != null && name !== this.me };
+  }
+
   private said(role: Said["role"], event: Transcript): void {
     const { c } = this;
     const last = this.turns.at(-1);
@@ -123,7 +129,7 @@ export class Live implements Engine {
       turn.text = turn.only = "";
     }
     turn.text += event.delta ?? "";
-    c.patchTurn(turn.key, { text: turn.text, models: turn.models, name: turn.name, ...(other == null ? {} : { other }) });
+    c.patchTurn(turn.key, { text: turn.text, models: turn.models, ...this.who(turn.name), ...(other == null ? {} : { other }) });
     if (role === "assistant") c.scene.said(turn.key, turn.text, (turn.models ?? "").includes("opus"));
     else c.scene.heard(turn.key, turn.text, turn.name);
     if (role === "user") this.status.hears();
@@ -151,7 +157,7 @@ export class Live implements Engine {
     if (event.name) turn.name = event.name;
     if (!turn.text || turn.only) turn.only = turn.text = event.text;
     // Where the two differ, both are shown: neither is the better one throughout, and opus is given both.
-    c.patchTurn(turn.key, { text: turn.text, name: turn.name, other: event.same || turn.only ? "" : `Transcribe: ${event.text}` });
+    c.patchTurn(turn.key, { text: turn.text, ...this.who(turn.name), other: event.same || turn.only ? "" : `Transcribe: ${event.text}` });
   }
 
   // The talk so far, for one who comes into a room where it has been going on: the last few turns,
@@ -163,7 +169,7 @@ export class Live implements Engine {
       if ("note" in past) this.wrote(past.note);
       else if ("file" in past) this.attached(past.file);
       else {
-        this.turns.push({ role: past.role, text: past.text, key: c.addTurn(past.role, past.text, { name: past.name }), id: past.id });
+        this.turns.push({ role: past.role, text: past.text, key: c.addTurn(past.role, past.text, this.who(past.name)), id: past.id, name: past.name });
         this.broken = false; // the last line is of words said again: more of them goes on with it
       }
     }
@@ -176,7 +182,7 @@ export class Live implements Engine {
   }
 
   private attached(file: Attachment): void {
-    this.c.addTurn("file", file.name, { file, name: file.by || undefined });
+    this.c.addTurn("file", file.name, { file, ...this.who(file.by || undefined) });
     this.broken = true;
   }
 

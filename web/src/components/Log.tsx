@@ -34,6 +34,9 @@ const show = (dialog: HTMLDialogElement | null) => {
   if (dialog && !dialog.open) dialog.showModal();
 };
 
+/** The name over a line: whose it is, but for this page's own; or what a summary is of. */
+const label = (turn: Turn) => (turn.theirs || turn.kind === "summary" ? turn.name : undefined);
+
 // A file attached: a picture is shown, anything else is a name to take it by. A picture shown opens large over the
 // page, and closes on a click anywhere, or with Escape.
 //
@@ -77,7 +80,7 @@ function Attached({ turn }: { turn: Turn }) {
     void link(file.id).then((url) => setShown({ url, tries: shown.tries + 1 }), () => undefined).finally(() => (asking.current = false));
   };
   return (
-    <div className={`turn file ${file.by ? "user" : "assistant"}`} data-name={turn.name}>
+    <div className={`turn file ${file.by ? "user" : "assistant"}${turn.theirs ? " theirs" : ""}`} data-name={label(turn)}>
       {picture && (
         <button type="button" className="picture" aria-label={`${file.name} を拡大`} onClick={() => setLarge(true)}>
           <img key={shown.tries} src={shown.url} alt={file.name} loading="lazy" onError={again} />
@@ -105,7 +108,7 @@ function Line({ turn }: { turn: Turn }) {
   if (turn.kind === "note") return <Note text={turn.text} />;
   if (turn.kind === "file") return <Attached turn={turn} />;
   return (
-    <div className={`turn ${turn.kind}`} data-name={turn.name}>
+    <div className={`turn ${turn.kind}${turn.theirs ? " theirs" : ""}`} data-name={label(turn)}>
       <span>{turn.text}</span>
       {turn.other != null && <span className="other">{turn.other}</span>}
     </div>
@@ -172,9 +175,15 @@ function Behind({ stretch, open, toggle }: { stretch: Stretch; open: boolean; to
   );
 }
 
+const NEAR = 40; // px from the end of the log that are still at its end
+
 export function Log({ turns, doings, empty, link }: { turns: Turn[]; doings: Doing[]; empty?: string; link?: Link }) {
   const log = useRef<HTMLElement>(null);
   const latest = useRef(true); // whether the latest is in sight: then it is kept there
+  // Scrolled back: the last line there was then. What has come since is told on the button that goes to the latest.
+  const [left, setLeft] = useState<number | null>(null);
+  const last = turns.at(-1)?.key ?? 0;
+  const seen = useRef({ at: 0, last: 0 }); // where the log was when last looked at, and the last line while the latest was in sight
   // Which lines are open: all or none, but for those the person has opened or closed since saying which.
   const [all, setAll] = useState(false);
   const [each, setEach] = useState<ReadonlyMap<number, boolean>>(new Map());
@@ -183,11 +192,32 @@ export function Log({ turns, doings, empty, link }: { turns: Turn[]; doings: Doi
   const isOpen = (stretch: Stretch) => each.get(stretch.key) ?? all;
   const every = folds.length > 0 && folds.every(isOpen);
   const settle = () => {
-    if (log.current && latest.current) log.current.scrollTop = log.current.scrollHeight;
+    const at = log.current;
+    if (!at || !latest.current) return;
+    // Scrolled back, and more has come before the browser told of the scrolling: it is not taken back to the end.
+    if (at.scrollTop < seen.current.at - NEAR) return;
+    at.scrollTop = at.scrollHeight;
   };
-  useEffect(settle, [lines, all, each]);
+  // Whether the latest is in sight now: as the person scrolls, and as the log becomes longer or shorter by itself.
+  const look = () => {
+    const at = log.current!;
+    latest.current = at.scrollHeight - at.scrollTop - at.clientHeight < NEAR;
+    seen.current.at = at.scrollTop;
+    if (latest.current) seen.current.last = last;
+    const { last: before } = seen.current;
+    setLeft((was) => (latest.current ? null : was ?? before));
+  };
   useEffect(() => {
-    const resized = new ResizeObserver(settle); // the column made narrower is longer
+    settle();
+    look();
+  }, [lines, all, each]);
+  const resize = useRef(() => {});
+  resize.current = () => {
+    settle();
+    look();
+  };
+  useEffect(() => {
+    const resized = new ResizeObserver(() => resize.current()); // the column made narrower is longer
     resized.observe(log.current!);
     return () => resized.disconnect();
   }, []);
@@ -205,11 +235,8 @@ export function Log({ turns, doings, empty, link }: { turns: Turn[]; doings: Doi
         </button>
       </div>
       <section
-        id="log" className="log" aria-live="polite" ref={log}
-        onScroll={(event) => {
-          const at = event.currentTarget;
-          latest.current = at.scrollHeight - at.scrollTop - at.clientHeight < 40;
-        }}
+        id="log" className="log" aria-live="polite" aria-label="発言" tabIndex={0} ref={log}
+        onScroll={look} onLoadCapture={() => resize.current()} // (a picture that has come makes the log longer)
       >
         {!lines.length && empty && <p className="empty">{empty}</p>}
         {lines.map((line) => "doings" in line
@@ -219,6 +246,20 @@ export function Log({ turns, doings, empty, link }: { turns: Turn[]; doings: Doi
           ]
           : <Line key={line.key} turn={line} />)}
       </section>
+      {left != null && (
+        <div className="latest">
+          <button
+            type="button" className={last > left ? "fresh" : undefined}
+            onClick={() => {
+              log.current!.scrollTop = log.current!.scrollHeight;
+              look();
+              log.current?.focus({ preventScroll: true }); // (this button goes, and would take the focus with it)
+            }}
+          >
+            {last > left ? "新しい発言へ" : "最新へ"} ↓
+          </button>
+        </div>
+      )}
     </Links.Provider>
   );
 }
