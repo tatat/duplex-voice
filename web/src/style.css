@@ -108,7 +108,7 @@ body:not([data-screen="call"]) .incall { display: none; }
 /* what the voice lives in: a page in a frame (stage.ts), with what is said in bubbles over it */
 /* as large as the stage lets it be, keeping its shape (680 by 400) */
 .room { flex: none; position: relative; width: min(100cqw - 24px, 100cqh * 1.7); }
-.room iframe { display: block; width: 100%; aspect-ratio: 680 / 400; border: 0; }
+.room iframe { display: block; width: 100%; aspect-ratio: 680 / 400; border: 0; pointer-events: none; } /* (a file dropped into the frame would be out of this page's reach, and the browser would open it) */
 .room-bubble { position: absolute; max-width: min(24em, 70%); padding: .55em .85em; border-radius: 12px; font-size: clamp(13px, 1.7cqw, 18px); line-height: 1.5;
   background: #ffffff; color: #2c2c2a; border: 1px solid #b4b2a9; pointer-events: none; opacity: 0; transition: opacity .25s;
   display: flex; flex-direction: column; justify-content: flex-end; max-height: calc(4.5em + 1.1em + 2px); overflow: hidden; overflow-wrap: anywhere; }
@@ -152,16 +152,29 @@ body:not([data-screen="call"]) .incall { display: none; }
 .turn.file dialog img { max-width: 94vw; max-height: 86vh; border-radius: 4px; }
 .turn.file dialog button { display: block; margin: 0 0 8px auto; padding: 4px 10px; border: 1px solid #fff8; border-radius: 8px; background: none; color: #fff; cursor: pointer; }
 .turn.file .size { font-size: 11px; color: var(--muted); }
-.compose { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); font-size: 13px; }
-.compose textarea { resize: none; max-height: 30vh; overflow-y: auto; font-size: 16px; line-height: 1.5; } /* (smaller, a phone zooms in on it) */
-.compose .row { display: flex; align-items: center; gap: 10px; }
-.compose .row button { margin-left: auto; font: inherit; font-weight: 600; padding: 4px 14px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent); color: var(--panel); cursor: pointer; }
-.compose .row button:disabled { opacity: .5; cursor: default; }
-.compose .pick { position: relative; cursor: pointer; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; }
-.compose .pick:hover { background: var(--soft); }
-.compose .pick:focus-within { outline: 2px solid var(--text); outline-offset: 1px; }
-.compose .pick input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-.compose .sending { color: var(--muted); }
+.compose { flex: none; padding: 10px 12px; border-top: 1px solid var(--line); }
+.compose .sending { padding: 0 6px 6px; font-size: 12px; color: var(--muted); }
+.compose .sending:empty { padding: 0; }
+.compose .box { display: flex; align-items: flex-end; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 23px; background: var(--bg); }
+.compose .box:has(textarea:focus) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.compose textarea { flex: 1; width: auto; min-width: 0; max-height: 30vh; padding: 7px 4px; border: 0; outline: 0; resize: none; overflow-y: auto; background: none; font-size: 16px; line-height: 24px; } /* (smaller, a phone zooms in on it) */
+.compose textarea:first-child { padding-left: 14px; } /* no files here: nothing before it */
+.compose .icon { position: relative; flex: none; width: 38px; height: 38px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); cursor: pointer; }
+.compose .icon:hover { background: var(--soft); color: var(--text); }
+.compose .icon:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.compose .icon input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.compose .icon.send { background: var(--accent); color: var(--panel); }
+.compose .icon.send:disabled { background: var(--soft); color: var(--muted); cursor: default; }
+:is(.compose, .drop) svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@media (pointer: coarse) {
+  .compose .box { border-radius: 26px; }
+  .compose .icon { width: 44px; height: 44px; }
+  .compose textarea { padding-top: 10px; padding-bottom: 10px; }
+}
+/* files are dragged over the column (which goes on being what they are over) */
+.drop { position: absolute; inset: 8px; z-index: 3; display: grid; place-content: center; justify-items: center; gap: 4px; border: 2px dashed var(--accent); border-radius: 14px; background: color-mix(in srgb, var(--panel) 92%, transparent); color: var(--accent); font-weight: 600; text-align: center; pointer-events: none; }
+.drop svg { width: 32px; height: 32px; }
+.drop small { font-weight: 400; color: var(--muted); }
 .turn .other { display: block; font-size: 12px; color: var(--muted); }
 .turn .other:empty { display: none; }
 

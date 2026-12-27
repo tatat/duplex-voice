@@ -2,8 +2,9 @@
 // The room takes most of the screen, with who is in it over its corner; what is said runs down the side, as wide as
 // the person makes it.
 
-import { type CSSProperties, type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Conversation, View } from "../conversation";
+import { carries, dropped } from "../dropped";
 import { Log } from "./Log";
 import { People } from "./People";
 
@@ -55,6 +56,10 @@ function Edge({ set }: { set: (width: number | null) => void }) {
   );
 }
 
+function Icon({ d }: { d: string }) {
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d={d} /></svg>;
+}
+
 const LONGEST = 4000; // characters at a time: the server takes no more (room/session.py)
 
 // Where the person writes to the voice, and attaches files. Enter sends (not the one that settles a conversion of the
@@ -89,16 +94,13 @@ export function Compose({ c, view }: { c: Conversation; view: View }) {
   };
   return (
     <form className="compose" onSubmit={(event) => { event.preventDefault(); send(); }}>
-      <textarea
-        id="write" ref={field} rows={1} maxLength={LONGEST} aria-label="メッセージ" placeholder="メッセージを書く"
-        value={text} onChange={(event) => setText(event.target.value)} onKeyDown={key}
-      />
-      <div className="row">
+      <div className="sending" role="status">{view.sending > 0 && `${view.sending} 件を送信中…`}</div>
+      <div className="box">
         {view.setup?.files && (
-          <label className="pick">
-            ファイルを添付
+          <label className="icon" title="ファイルを添付">
+            <Icon d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" />
             <input
-              type="file" multiple
+              type="file" multiple aria-label="ファイルを添付"
               onChange={(event) => {
                 c.attach(event.target.files ?? []);
                 event.target.value = ""; // the same file may be attached again
@@ -106,14 +108,64 @@ export function Compose({ c, view }: { c: Conversation; view: View }) {
             />
           </label>
         )}
-        {view.sending > 0 && <span className="sending">{view.sending} 件を送信中…</span>}
-        <button type="submit" disabled={!text.trim()}>送信</button>
+        <textarea
+          id="write" ref={field} rows={1} maxLength={LONGEST} aria-label="メッセージ" placeholder="メッセージを書く"
+          value={text} onChange={(event) => setText(event.target.value)} onKeyDown={key}
+        />
+        <button type="submit" className="icon send" aria-label="送信" title="送信" disabled={!text.trim()}>
+          <Icon d="M12 19V5M5 12l7-7 7 7" />
+        </button>
       </div>
     </form>
   );
 }
 
+const LARGEST = 10; // MB of one file: the server takes no more (files.py)
+const STILL = 600; // ms: a drag over the page is told of again well within this, moving or not
+
+// Files dragged from outside the page and dropped on `on`: attached, as those picked are. Whether they are over it now.
+// Anywhere else (or where none can be attached) they are turned away: left to itself, the browser would open the file
+// in place of the page, and the conversation would be over.
+function useDropped(c: Conversation, on: RefObject<HTMLElement | null>, taken: boolean): boolean {
+  const [over, setOver] = useState(false);
+  useEffect(() => {
+    let gone = 0;
+    // (A picture opened large lies in the column too, but covers the page, and what says where to drop.)
+    const here = (event: DragEvent) =>
+      taken && on.current!.contains(event.target as Node) && !on.current!.querySelector("dialog[open]");
+    const drag = (event: DragEvent) => {
+      if (!carries(event.dataTransfer)) return; // (words dragged into the field are the browser's to put there)
+      event.preventDefault();
+      event.dataTransfer!.dropEffect = here(event) ? "copy" : "none";
+      setOver(here(event));
+      clearTimeout(gone); // (that it has left the page is not told of alike by every browser)
+      gone = window.setTimeout(() => setOver(false), STILL);
+    };
+    const drop = (event: DragEvent) => {
+      if (!carries(event.dataTransfer)) return;
+      event.preventDefault();
+      clearTimeout(gone);
+      setOver(false);
+      if (!here(event)) return;
+      const { files, folders } = dropped(event.dataTransfer!);
+      for (const name of folders) c.error(`「${name}」を添付できませんでした: フォルダーは添付できません。`);
+      c.attach(files);
+    };
+    window.addEventListener("dragover", drag);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", drag);
+      window.removeEventListener("drop", drop);
+      clearTimeout(gone);
+      setOver(false);
+    };
+  }, [c, on, taken]);
+  return over;
+}
+
 export function Call({ c, view }: { c: Conversation; view: View }) {
+  const side = useRef<HTMLDivElement>(null);
+  const over = useDropped(c, side, !!view.setup?.files);
   const [width, setWidth] = useState<number | null>(() => Number(localStorage.side) || null);
   const set = (to: number | null) => {
     setWidth(to);
@@ -132,10 +184,17 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
         </div>
         <Room c={c} />
       </div>
-      <div className="side" style={width ? ({ "--side": `${width}px` } as CSSProperties) : undefined}>
+      <div className="side" ref={side} style={width ? ({ "--side": `${width}px` } as CSSProperties) : undefined}>
         <Edge set={set} />
         <Log turns={view.turns} doings={view.doings} link={c.link} empty="話しかけるか、下の欄に書いてください。イヤホンの利用をおすすめします。" />
         <Compose c={c} view={view} />
+        {over && (
+          <div className="drop">
+            <Icon d="M12 15V3M7 8l5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+            ここにドロップして添付
+            <small>1 件 {LARGEST} MB まで</small>
+          </div>
+        )}
       </div>
     </div>
   );
