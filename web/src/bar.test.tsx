@@ -8,9 +8,9 @@ import type { Conversation, View } from "./conversation";
 
 vi.stubGlobal("location", { origin: "http://x", pathname: "/" }); // (the room's link is made of it)
 
-function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; call?: View["call"] }) {
-  const { muted = false, state = "idle", gate = false, call = "off" } = view;
-  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics: [], using: "", inCall: true, timing: "", muted, state, call };
+function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; extra?: string; mics?: View["mics"]; used?: View["used"] }) {
+  const { muted = false, state = "idle", gate = false, extra = "", mics = [], used = { id: "", group: "" } } = view;
+  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics, using: "", used, inCall: true, timing: "", muted, state, extra };
   return renderToStaticMarkup(<Bar c={{ room: "r", mic: "" } as unknown as Conversation} view={all as unknown as View} />);
 }
 
@@ -28,12 +28,17 @@ test("the button for the rest says that the meeting mode is on, which a narrow w
   expect(drawn({})).toContain('aria-label="そのほかの設定"');
 });
 
-test("the sound of a call is offered only where this page's own can be kept out of it, and once the room is there", () => {
-  expect(drawn({})).not.toContain("call-sound");
+test("a second input is any device but the microphone, or the shared sound where this page's own can be kept out of it", () => {
+  const mics = [["default", "Default - Mic", "1"], ["communications", "Communications - Mic", "1"], ["m", "Mic", "1"], ["b", "USB", "2"], ["d", "USB", "3"]].map(([id, label, group]) => ({ id: id!, label: label!, group: group! }));
+  const choice = (view: Parameters<typeof drawn>[0]) => drawn({ mics, used: { id: "default", group: "1" }, ...view }).match(/<select[^>]*id="extra-call".*?<\/select>/)![0];
+  const values = (html: string) => [...html.matchAll(/value="([^"]*)"/g)].map(([, value]) => value);
+  expect(values(choice({}))).toEqual(["", "b", "d"]);
+  expect(values(choice({ used: { id: "communications", group: "1" } }))).toEqual(["", "b", "d"]);
+  expect(values(choice({ used: { id: "b", group: "2" } }))).toEqual(["", "m", "d"]); // (two of one name are two)
   vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia: () => {}, getSupportedConstraints: () => ({ restrictOwnAudio: true }) } });
-  const box = (html: string) => html.match(/<input[^>]*id="call-sound"[^>]*>/)?.[0];
-  expect(box(drawn({}))).not.toMatch(/disabled|checked/);
-  expect(box(drawn({ state: "connecting" }))).toContain("disabled");
-  expect(box(drawn({ call: "on" }))).toContain("checked");
+  expect(values(choice({}))).toEqual(["", "shared", "b", "d"]);
+  expect(choice({})).not.toContain("disabled");
+  expect(choice({ state: "connecting" })).toContain("disabled"); // there is no room to bring it into yet
+  expect(choice({ extra: "b" })).toMatch(/value="b" selected/);
   vi.unstubAllGlobals();
 });

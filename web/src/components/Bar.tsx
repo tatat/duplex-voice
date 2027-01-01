@@ -1,7 +1,7 @@
 // The bar every screen shares. In a conversation it also says how it is going, and ends it.
 
 import { useEffect, useRef, useState } from "react";
-import { canTakeCall } from "../audio";
+import { ALIASES, canShare, isSame, SHARED } from "../audio";
 import type { Conversation, StateName, View } from "../conversation";
 import { CopyLink } from "./CopyLink";
 
@@ -55,13 +55,15 @@ function useMuteKey({ c, view }: { c: Conversation; view: View }) {
 }
 
 export function Bar({ c, view }: { c: Conversation; view: View }) {
-  const { setup, settings, mics, using } = view;
+  const { setup, settings, mics, using, used } = view;
   // In a narrow window, what is seldom changed in a conversation ("extra") is shown only when asked for.
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [view.inCall]);
   useMuteKey({ c, view });
   // (The browser's own microphone is whichever it gives: said by name, once there is one.)
   const own = using && !c.mic ? `既定のマイク（${using}）` : "既定のマイク";
+  // What the microphone is not already (an alias stands for one of the others).
+  const others = mics.filter((mic) => mic.id === view.extra || (!ALIASES.includes(mic.id) && !isSame(mic, used)));
   return (
     <header className={more ? "bar more-open" : "bar"}>
       <h1>Duplex Voice</h1>
@@ -88,21 +90,21 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
         <option value="">{own}</option>
         {mics.map((mic) => <option key={mic.id} value={mic.id}>{mic.label}</option>)}
       </select>
+      {setup?.inRoom && (
+        <select
+          id="extra-call" className="mic incall extra" aria-label="追加の入力" title="マイクのほかに入力する音（ほかのアプリの通話の相手など）"
+          value={view.extra} disabled={!view.extra && view.state === "connecting"} onChange={(event) => c.setExtra(event.target.value)}
+        >
+          <option value="">追加の入力なし</option>
+          {canShare() && <option value={SHARED}>追加：画面共有の音</option>}
+          {others.map((mic) => <option key={mic.id} value={mic.id}>追加：{mic.label}</option>)}
+        </select>
+      )}
       <label className="toggle incall extra" id="gate-call-row" hidden={!setup?.gate} title={setup?.gate ? `「${setup.gate}」と呼ばれたときだけ答える` : ""}>
         <input type="checkbox" id="gate-call" checked={settings.gate} onChange={(event) => c.choose({ gate: event.target.checked })} />
         <span className="switch" />
         会議モード
       </label>
-      {setup?.inRoom && canTakeCall() && (
-        <label className="toggle incall extra" id="call-row" title="ほかのアプリの通話の音を「通話の相手」として入力する（画面全体とシステム音声を共有）">
-          <input
-            type="checkbox" id="call-sound" checked={view.call !== "off"} disabled={view.call === "off" && view.state === "connecting"}
-            onChange={(event) => c.takeCall(event.target.checked)}
-          />
-          <span className="switch" />
-          通話の音
-        </label>
-      )}
       <button
         id="mute" className="mute incall" type="button" aria-label="ミュート" aria-pressed={view.muted} aria-keyshortcuts="M"
         title="マイクの音を、ほかの人にも AI にも送らない（M キー）" onClick={() => c.mute(!view.muted)}

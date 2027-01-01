@@ -2,10 +2,11 @@
 // conversation as it goes (what was said, who is in the room, what goes on behind the voice). The engines write to
 // it; the components draw what it holds.
 
-import { Call } from "./call";
+import { type Input, isSame } from "./audio";
 import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
+import { Extra } from "./extra";
 import type { ActivityEvent, Attachment, Present, Roster, Speakers } from "./protocol";
 import { Stage } from "./stage";
 import { Store } from "./store";
@@ -84,17 +85,19 @@ export interface View {
   voices: number[];
   /** Whose voices are not played here, as the person chose in the conversation, one by one. */
   hushed: string[];
-  /** The sound of a call being brought into the room by this page, and which of `ids` are such, in this conversation
-   *  (those that are over too: some of what they sent may still be on its way back). */
-  call: "off" | "opening" | "on";
-  calls: string[];
+  /** The second input this page brings into the room ("": none; else as `openExtra` takes it), and which of `ids` are
+   *  its own such, in this conversation (those that are over too: some of what they sent may still be on its way back). */
+  extra: string;
+  extras: string[];
   /** Which of `ids` this page is. */
   mine: string | null;
   floor: string | null;
   me: string | null;
-  mics: { id: string; label: string }[];
+  mics: Input[];
   /** In a conversation: the name of the microphone it is heard through, as the browser gives it. */
   using: string;
+  /** And which input that is. */
+  used: Pick<Input, "id" | "group">;
   /** A conversation is going on in the room, and whether it is a meeting is the room's: not to be chosen from outside. */
   held: boolean;
   /** How many files this page is sending to the conversation just now. */
@@ -110,7 +113,7 @@ export class Conversation {
   readonly scene = new Stage();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], call: "off", calls: [], mine: null, floor: null, me: null, mics: [], using: "", held: false, sending: 0,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], extra: "", extras: [], mine: null, floor: null, me: null, mics: [], using: "", used: { id: "", group: "" }, held: false, sending: 0,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -120,7 +123,7 @@ export class Conversation {
   onLevel: (peak: number) => void = () => {};
 
   private engine: Engine | null = null;
-  private call: Call | null = null;
+  private extra: Extra | null = null;
   private keys = 0;
   private doing = new Map<string, { id: number; began: number }>(); // what takes a while, and since when
   private tick: ReturnType<typeof setInterval> | null = null;
@@ -262,7 +265,17 @@ export class Conversation {
 
   /** The microphone the conversation is heard through from here on: its name is shown where it is chosen. */
   micNow(microphone: MediaStream): void {
-    this.store.set({ using: microphone.getAudioTracks()[0]?.label ?? "" });
+    const track = microphone.getAudioTracks()[0];
+    const { deviceId: id = "", groupId: group = "" } = track?.getSettings() ?? {};
+    this.store.set({ using: track?.label ?? "", used: { id, group } });
+    this.apart();
+  }
+
+  // One input is not both the microphone and the second one: muted as the one, it would still be heard as the other.
+  private apart(): void {
+    const { extra, mics, used } = this.view;
+    if (!extra || !(extra === used.id || mics.some((mic) => mic.id === extra && isSame(mic, used)))) return;
+    this.extra?.stop("マイクに使っているため、追加の入力を終えました。");
   }
 
   /** The conversation could not go over to the microphone chosen: the one it has is the one chosen again. */
@@ -273,7 +286,8 @@ export class Conversation {
 
   async listMics(): Promise<void> {
     const devices = (await navigator.mediaDevices?.enumerateDevices()) ?? [];
-    this.store.set({ mics: devices.filter((d) => d.kind === "audioinput" && d.label).map((d) => ({ id: d.deviceId, label: d.label })) });
+    this.store.set({ mics: devices.filter((d) => d.kind === "audioinput" && d.label).map((d) => ({ id: d.deviceId, label: d.label, group: d.groupId })) });
+    this.apart();
   }
 
   /** A browser names the microphones only once the page may use one: asked when the list is first reached for. */
@@ -302,7 +316,7 @@ export class Conversation {
     const { setup } = this.view;
     if (this.engine || !setup) return;
     this.store.set({
-      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0, using: "", calls: [],
+      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0, using: "", used: { id: "", group: "" }, extras: [],
       ...(setup.inRoom ? { members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null } : {}),
     });
     this.scene.start();
@@ -323,20 +337,21 @@ export class Conversation {
     this.engine?.setMuted(on);
   }
 
-  /** The sound of a call in another program is brought into the room from here on, or no longer. */
-  takeCall(on: boolean): void {
-    if (!on) return this.call?.stop();
-    if (this.call || !this.engine) return;
-    const call = (this.call = new Call(this.room, {
-      began: (id) => this.store.set({ call: "on", calls: [...this.view.calls, id] }),
+  /** What is heard beside the microphone from here on ("": nothing), in place of what was. */
+  setExtra(source: string): void {
+    this.extra?.stop();
+    if (!source || !this.engine) return;
+    const extra = (this.extra = new Extra(this.room, source, {
+      began: (id) => this.store.set({ extras: [...this.view.extras, id] }),
       ended: (why) => {
-        this.call = null;
-        this.store.set({ call: "off" });
+        this.extra = null;
+        this.store.set({ extra: "" });
         if (why) this.error(why);
       },
     }));
-    this.store.set({ call: "opening" });
-    void call.start();
+    this.store.set({ extra: source });
+    void extra.start();
+    this.apart();
   }
 
   /** The person writes to the voice, which answers aloud. Whether it was sent. */
@@ -366,7 +381,7 @@ export class Conversation {
 
   /** The person ends the conversation. */
   end(): void {
-    this.call?.stop();
+    this.extra?.stop();
     this.engine?.stop();
   }
 
@@ -374,7 +389,7 @@ export class Conversation {
   left(engine: Engine): void {
     if (this.engine !== engine) return;
     this.engine = null;
-    this.call?.stop();
+    this.extra?.stop();
     this.doing.clear(); // nothing goes on once the conversation is over
     this.store.set({ doings: this.view.doings.map((doing) => (doing.busy ? { ...doing, busy: false } : doing)) });
     this.ticking();
@@ -431,11 +446,11 @@ export class Conversation {
     this.store.set({ hushed: on ? [...new Set([...this.view.hushed, id])] : this.view.hushed.filter((one) => one !== id) });
   }
 
-  /** Whether the voice that comes marked `number` is left out here: as the person chose; or the call this page brings
-   *  in, which they hear where it comes from. */
+  /** Whether the voice that comes marked `number` is left out here: as the person chose; or a second input of this
+   *  page's own, which they hear where it comes from. */
   hushes(number: number): boolean {
     const id = this.view.ids[this.view.voices.indexOf(number)];
-    return id != null && (this.view.calls.includes(id) || this.view.hushed.includes(id));
+    return id != null && (this.view.extras.includes(id) || this.view.hushed.includes(id));
   }
 
   // What goes on behind the voice (a question to opus, a search, a summary, a new connection), as the server tells it:

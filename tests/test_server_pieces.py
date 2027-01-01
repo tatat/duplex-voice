@@ -506,19 +506,19 @@ def test_a_conversation_has_one_way_for_its_voice_and_a_page_that_brings_another
             assert still is shared and not shared.direct and shared.inbox.qsize() == 2
             offering, kept = await comes("w", sdp="an offer")  # and with an offer into a room that others share
             assert await refused(offering) and kept is shared and shared.inbox.qsize() == 2
-            # The sound of a call comes only into a room somebody is in, and is known as what it is, whoever brings it.
-            early, none = await comes("c", call=True)
+            # A page's second input comes only into a room somebody is in, and is known as what it is, whoever brings it.
+            early, none = await comes("c", extra=True)
             assert "会話が始まっている部屋" in (await early.receive_json())["error"]["message"] and none is None
             shared.members.append(shared.inbox.get_nowait()[0])
             another.members.append(another.inbox.get_nowait()[0])
-            posing, kept = await comes("r", call=True, sdp="an offer")  # nor does it begin one in another's place
+            posing, kept = await comes("r", extra=True, sdp="an offer")  # nor does it begin one in another's place
             assert "会話が始まっている部屋" in (await posing.receive_json())["error"]["message"] and kept is another
-            call, still = await comes("w", call=True, name="だれか")
+            extra, still = await comes("w", extra=True, name="だれか")
             joined = [shared.inbox.get_nowait()[0] for _ in range(2)][-1]
-            assert still is shared and joined.call and joined.name == handler.CALL and not shared.members[0].call
+            assert still is shared and joined.extra and joined.name == handler.EXTRA and not shared.members[0].extra
             for room in (direct, another, shared):
                 room.task.cancel()
-            for ws in (first, again, one, two, early, posing, call):
+            for ws in (first, again, one, two, early, posing, extra):
                 await ws.close()
 
     asyncio.run(scenario())

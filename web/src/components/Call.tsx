@@ -178,7 +178,7 @@ export function Call({ c, view }: { c: Conversation; view: View }) {
         <div id="peoplebar" className="peoplebar" hidden={!view.setup?.inRoom}>
           <People
             id="people" members={view.members} floor={view.floor} me={view.me} mutes={view.mutes}
-            voices={{ ids: view.ids, numbers: view.voices, mine: view.mine, calls: view.calls, hushed: view.hushed, hush: (id, on) => c.hush(id, on) }}
+            voices={{ ids: view.ids, numbers: view.voices, mine: view.mine, extras: view.extras, hushed: view.hushed, hush: (id, on) => c.hush(id, on) }}
           />
           <span className="hint">● いま聞かれている人</span>
         </div>

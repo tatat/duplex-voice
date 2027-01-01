@@ -363,8 +363,8 @@ class Session:
     async def admit(self, p: Participant) -> None:
         """A page comes into the room: it gets its own ears, the talk so far, and who else is there.
 
-        (The sound of a call gets ears, and is told that it is in: no more than that.)"""
-        if p.call and not self.room.pages():
+        (A page's second input gets ears, and is told that it is in: no more than that.)"""
+        if p.extra and not self.room.pages():
             p.leave()  # whoever brought it in has gone meanwhile
             return
         if self.args.sonic_transcribe:
@@ -403,14 +403,14 @@ class Session:
             if self.answer:  # for the page whose offer it answers: the first in
                 started["sdp"], self.answer = self.answer, None
             await self.room.send_json(started, to=[p])
-            if not p.call:
+            if not p.extra:
                 await self.room.send_json(self.avatar.state(), to=[p])  # where the creature is now, walking or not
-            if len(self.people) > 1 and not p.call:
+            if len(self.people) > 1 and not p.extra:
                 await self.room.send_json({"type": "room.history", "turns": past, "earlier": cut > 0}, to=[p])
         finally:
             await self.room.release(p)
         if len(self.people) > 1:
-            if cut and not p.call:
+            if cut and not p.extra:
                 self.spawn(self.catch_up(p, cut))
             self.tell(f"{p.name} came in (the voice and the persona stay as whoever began the room set them)")
         else:
@@ -449,8 +449,8 @@ class Session:
         if self.members:
             self.tell(f"{p.name} left")
             self.present()
-        if not p.call and not self.room.pages():
-            for one in list(self.members):  # a call is nobody's to bring in any more, and keeps no conversation going by itself
+        if not p.extra and not self.room.pages():
+            for one in list(self.members):  # a second input is nobody's any more, and keeps no conversation going by itself
                 await self.leave(one)  # at once: what of it is still waiting to be heard is not
                 one.leave()
 
@@ -556,11 +556,11 @@ class Session:
                     await self.hear(p, message.data)
             elif message.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
-                if p.call and event.get("type") not in ("session.close", "session.packs"):
+                if p.extra and event.get("type") not in ("session.close", "session.packs"):
                     continue  # the rest is for a person's page to ask
                 if event.get("type") == "session.close":
                     if self.room.pages() == [p]:
-                        return  # the last one (a call it brought in goes with it): the conversation is over
+                        return  # the last one (its second input goes with it): the conversation is over
                     await self.room.send_json({"type": "session.closed", "usage": {"seconds": int(time.monotonic() - self.began)}}, to=[p])
                     p.leave()  # and its socket's end takes it out of the room
                 if event.get("type") == "session.gate":

@@ -9,7 +9,7 @@ signed as the AWS profile, and the room's container is asked for the voices firs
 SCRIPT is a JSON list of steps, each one of:
 
     {"join": "名前"}                         a page comes into the room
-    {"join": "名前", "call": true}           the sound of a call comes into it, as a page brings it in (after somebody's page)
+    {"join": "名前", "extra": true}          a page's second input comes into it (after somebody's page)
     {"say": "名前", "text": "…"}             it says this (VOICEVOX makes the voice), and the step is over when it has
     {"quiet": 3.5}                           seconds in which nobody says anything
     {"wait": 20}                             until the voice has been quiet for 2 s (or this many seconds have gone)
@@ -240,8 +240,8 @@ async def main() -> None:
                 page = pages[step["join"]] = Page(step["join"], VOICES[len(pages) % len(VOICES)])
                 page.ws = await connect(http)
                 start = {"type": "start", "voice": "3", "room": args.room, "name": page.name, "gate": args.gate}
-                if step.get("call"):
-                    start = {"type": "start", "room": args.room, "call": True}
+                if step.get("extra"):
+                    start = {"type": "start", "room": args.room, "extra": True}
                 elif args.voices:
                     start["voices"] = "opus" if args.opus else True
                 if args.opus:
@@ -302,7 +302,7 @@ async def main() -> None:
         await asyncio.sleep(1)
         for page in pages.values():
             log(page.name, got(page))
-            with contextlib.suppress(ConnectionError):  # a call goes with the last of the people, and is gone by now
+            with contextlib.suppress(ConnectionError):  # a second input goes with the last of the people, and is gone by now
                 await page.ws.send_json({"type": "session.close"})
         await asyncio.sleep(2)
         for page in pages.values():
