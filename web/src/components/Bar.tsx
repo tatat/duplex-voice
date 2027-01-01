@@ -1,6 +1,7 @@
 // The bar every screen shares. In a conversation it also says how it is going, and ends it.
 
 import { useEffect, useRef, useState } from "react";
+import { canTakeCall } from "../audio";
 import type { Conversation, StateName, View } from "../conversation";
 import { CopyLink } from "./CopyLink";
 
@@ -92,6 +93,16 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
         <span className="switch" />
         会議モード
       </label>
+      {setup?.inRoom && canTakeCall() && (
+        <label className="toggle incall extra" id="call-row" title="ほかのアプリの通話の音を「通話の相手」として入力する（画面全体とシステム音声を共有）">
+          <input
+            type="checkbox" id="call-sound" checked={view.call !== "off"} disabled={view.call === "off" && view.state === "connecting"}
+            onChange={(event) => c.takeCall(event.target.checked)}
+          />
+          <span className="switch" />
+          通話の音
+        </label>
+      )}
       <button
         id="mute" className="mute incall" type="button" aria-label="ミュート" aria-pressed={view.muted} aria-keyshortcuts="M"
         title="マイクの音を、ほかの人にも AI にも送らない（M キー）" onClick={() => c.mute(!view.muted)}

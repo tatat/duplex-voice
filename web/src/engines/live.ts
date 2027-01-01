@@ -6,7 +6,7 @@
 
 import { mute, openMicrophone, openSound, toFloat } from "../audio";
 import type { Conversation, Setup, Turn } from "../conversation";
-import { directReady, directSocket } from "../direct";
+import { roomSocket } from "../direct";
 import type { Attachment, LiveEvent, LiveStart, StageEvent, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
 import { Status } from "../status";
@@ -330,8 +330,6 @@ export class Live implements Engine {
     session.meter = sound.context;
     session.rewire = sound.use;
     if (session.microphone !== microphone) sound.use(session.microphone); // or while the sound was being opened
-    const direct = await directReady;
-    if (gone()) return;
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
     // phrase at once, and says when what is waiting should be thrown away.
     // The others' voices come too: every frame then says first whose it is, and those the person has said not to
@@ -357,9 +355,7 @@ export class Live implements Engine {
     const unpacks = await canUnpack();
     if (gone()) return;
     const unpackers = new Map<number, Unpacker>(); // whose voice -> what unpacks it
-    const socket = direct
-      ? await directSocket(direct, c.room)
-      : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?room=${c.room}`);
+    const socket = await roomSocket(c.room);
     if (gone()) return socket.close(); // let go of while the socket's token was being got
     socket.binaryType = "arraybuffer";
     session.socket = socket;

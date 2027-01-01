@@ -2,6 +2,7 @@
 // conversation as it goes (what was said, who is in the room, what goes on behind the voice). The engines write to
 // it; the components draw what it holds.
 
+import { Call } from "./call";
 import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
@@ -83,6 +84,10 @@ export interface View {
   voices: number[];
   /** Whose voices are not played here, as the person chose in the conversation, one by one. */
   hushed: string[];
+  /** The sound of a call being brought into the room by this page, and which of `ids` are such, in this conversation
+   *  (those that are over too: some of what they sent may still be on its way back). */
+  call: "off" | "opening" | "on";
+  calls: string[];
   /** Which of `ids` this page is. */
   mine: string | null;
   floor: string | null;
@@ -105,7 +110,7 @@ export class Conversation {
   readonly scene = new Stage();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null, mics: [], using: "", held: false, sending: 0,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], call: "off", calls: [], mine: null, floor: null, me: null, mics: [], using: "", held: false, sending: 0,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -115,6 +120,7 @@ export class Conversation {
   onLevel: (peak: number) => void = () => {};
 
   private engine: Engine | null = null;
+  private call: Call | null = null;
   private keys = 0;
   private doing = new Map<string, { id: number; began: number }>(); // what takes a while, and since when
   private tick: ReturnType<typeof setInterval> | null = null;
@@ -296,7 +302,7 @@ export class Conversation {
     const { setup } = this.view;
     if (this.engine || !setup) return;
     this.store.set({
-      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0, using: "",
+      notice: "", timing: "", turns: [], past: false, doings: [], inCall: true, muted: false, sending: 0, using: "", calls: [],
       ...(setup.inRoom ? { members: [], mutes: [], ids: [], voices: [], hushed: [], mine: null, floor: null, me: null } : {}),
     });
     this.scene.start();
@@ -315,6 +321,22 @@ export class Conversation {
   mute(on: boolean): void {
     this.store.set({ muted: on });
     this.engine?.setMuted(on);
+  }
+
+  /** The sound of a call in another program is brought into the room from here on, or no longer. */
+  takeCall(on: boolean): void {
+    if (!on) return this.call?.stop();
+    if (this.call || !this.engine) return;
+    const call = (this.call = new Call(this.room, {
+      began: (id) => this.store.set({ call: "on", calls: [...this.view.calls, id] }),
+      ended: (why) => {
+        this.call = null;
+        this.store.set({ call: "off" });
+        if (why) this.error(why);
+      },
+    }));
+    this.store.set({ call: "opening" });
+    void call.start();
   }
 
   /** The person writes to the voice, which answers aloud. Whether it was sent. */
@@ -344,6 +366,7 @@ export class Conversation {
 
   /** The person ends the conversation. */
   end(): void {
+    this.call?.stop();
     this.engine?.stop();
   }
 
@@ -351,6 +374,7 @@ export class Conversation {
   left(engine: Engine): void {
     if (this.engine !== engine) return;
     this.engine = null;
+    this.call?.stop();
     this.doing.clear(); // nothing goes on once the conversation is over
     this.store.set({ doings: this.view.doings.map((doing) => (doing.busy ? { ...doing, busy: false } : doing)) });
     this.ticking();
@@ -407,10 +431,11 @@ export class Conversation {
     this.store.set({ hushed: on ? [...new Set([...this.view.hushed, id])] : this.view.hushed.filter((one) => one !== id) });
   }
 
-  /** Whether the voice that comes marked `number` is left out here. */
+  /** Whether the voice that comes marked `number` is left out here: as the person chose; or the call this page brings
+   *  in, which they hear where it comes from. */
   hushes(number: number): boolean {
     const id = this.view.ids[this.view.voices.indexOf(number)];
-    return id != null && this.view.hushed.includes(id);
+    return id != null && (this.view.calls.includes(id) || this.view.hushed.includes(id));
   }
 
   // What goes on behind the voice (a question to opus, a search, a summary, a new connection), as the server tells it:

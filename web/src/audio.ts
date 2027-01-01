@@ -35,6 +35,44 @@ export function mute(microphone: MediaStream | null | undefined, on: boolean): v
   microphone?.getAudioTracks().forEach((track) => (track.enabled = !on));
 }
 
+/** Whether this browser can take the computer's sound without what this page plays: with it, the model would hear its
+ *  own voice as the other end's. */
+export function canTakeCall(): boolean {
+  const devices = globalThis.navigator?.mediaDevices as Partial<MediaDevices> | undefined; // (a phone's has no getDisplayMedia)
+  return Boolean(devices?.getDisplayMedia && "restrictOwnAudio" in (devices.getSupportedConstraints?.() ?? {}));
+}
+
+/** The sound of the computer but this page's own, as the person shares it (a screen with its sound; or one tab, with
+ *  that tab's). The picture that comes with it is let go of at once: the sound goes on without it. */
+export async function openCall(): Promise<MediaStream> {
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { displaySurface: "monitor" },
+    // As it is: there is no echo of anything in it, and no noise of a room.
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true },
+    systemAudio: "include", monitorTypeSurfaces: "include", selfBrowserSurface: "exclude",
+  } as DisplayMediaStreamOptions); // (the last few are not in every version of the types)
+  stream.getVideoTracks().forEach((track) => track.stop());
+  if (!stream.getAudioTracks().length) throw new Error("音声が共有されていません。「画面全体」を選び、システム音声の共有をオンにしてください。");
+  return stream;
+}
+
+/** A sound into frames, as the microphone's are, for as long as the context given back is open. */
+export async function openFrames(stream: MediaStream, heard: (pcm: ArrayBuffer) => void): Promise<AudioContext> {
+  const context = new AudioContext({ sampleRate: 24000 });
+  try {
+    await running(context);
+    await context.audioWorklet.addModule("worklets.js");
+    // (Both sides of a stereo sound as one: the worklet takes the first channel it is given.)
+    const mic = new AudioWorkletNode(context, "mic", { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+    mic.port.onmessage = ({ data }: MessageEvent<MicFrame>) => heard(data.pcm);
+    context.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(mic);
+    return context;
+  } catch (error) {
+    void context.close();
+    throw error;
+  }
+}
+
 export interface Sound {
   context: AudioContext;
   /** Each frame of the microphone, as it is filled. */

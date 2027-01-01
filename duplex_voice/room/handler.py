@@ -12,6 +12,8 @@ from aiohttp import web
 from .rooms import ROOMS, Participant, Room, room_key
 from .session import Session
 
+CALL = "通話の相手"  # what the sound of a call is known by in the room: whoever is on the other end, all as one
+
 
 def signed_in(request: web.Request) -> str:
     """Who signed in, as the token says; "" when there is none.
@@ -44,6 +46,11 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
         await ws.send_json({"type": "error", "error": {"message": "この部屋の会話には、この接続方法では入れません。"}})
         await ws.close()
         return ws
+    call = asked.get("call") is True  # the sound of a call, brought in by a page that is in the room already
+    if call and (offers or not (room and there and room.pages())):
+        await ws.send_json({"type": "error", "error": {"message": "通話の音は、会話が始まっている部屋にだけ入力できます。"}})
+        await ws.close()
+        return ws
     if room is None or not there or offers:
         # (A page with an offer begins its own: the one this room had, whose page is the only one in it, is left to end.)
         room = ROOMS[key] = Room(key)
@@ -58,7 +65,8 @@ async def socket(request: web.Request) -> web.WebSocketResponse:
         if request.transport is not None:
             request.transport.abort()  # not closed: a close would wait behind what is not getting through
 
-    me = Participant(ws, (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}", cut)
+    me = Participant(ws, CALL if call else (signed or str(asked.get("name") or "").strip())[:20] or f"参加者{room.count}", cut)
+    me.call = call
     # The others' voices: asked for (true), or asked for as Opus where their pages make it ("opus"); and whether this
     # page's own microphone comes as Opus packets, and not as samples.
     me.voices, me.opus = asked.get("voices") in (True, "opus"), asked.get("voices") == "opus"

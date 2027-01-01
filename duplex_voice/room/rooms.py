@@ -61,6 +61,9 @@ class Participant:
         # Opus: whether this page takes the others' voices so (it can unpack them), and whether it sends its own
         # microphone so (then it is unpacked here, for the model and its ears: ``unpacker``, once there is a packet).
         self.opus = self.packs = False
+        # It is no person's page but the sound of a call that one of the pages brings in beside its own microphone: it
+        # is heard as anybody is, and is told nothing of the conversation (its page is, on its own connection).
+        self.call = False
         self.unpacker: Unpacker | None = None
         self.behind = 0  # how many frames of the others' voices are waiting to be written to it
         self.before: deque[bytes] = deque(maxlen=BEFORE)  # its microphone just now, while it is not being passed on
@@ -154,8 +157,12 @@ class Room:
         # Its one page exchanges its voice with the engine by itself (WebRTC): nobody else can come in, having no way to hear it.
         self.direct = False
 
+    def pages(self) -> list[Participant]:
+        """The people in it: everyone but the sound of a call."""
+        return [one for one in self.members if not one.call]
+
     async def send_json(self, data: dict, to: list[Participant] | None = None) -> None:
-        """To everyone in the room, or to those named (who get it at once, held or not).
+        """To everyone in the room (but the sound of a call), or to those named (who get it at once, held or not).
 
         Nothing is waited for here (nor in ``send_bytes`` and ``release``): each page is written to by its own task."""
         self.put_json(data, to)
@@ -163,7 +170,7 @@ class Room:
     def put_json(self, data: dict, to: list[Participant] | None = None) -> None:
         """``send_json``, synchronously: queued for each page before this returns."""
         text = json.dumps(data)
-        for one in list(self.members if to is None else to):
+        for one in self.pages() if to is None else list(to):
             if data.get("type") == "clear":  # what waits to be played is dropped: so is what waits to be sent
                 one.forget_voice()
             if to is None and one.held is not None:
@@ -173,7 +180,7 @@ class Room:
 
     async def send_bytes(self, data: bytes) -> None:
         """The model's voice, to everyone."""
-        for one in list(self.members):
+        for one in self.pages():
             mine = b"\0" + data if one.voices else data
             if one.held is not None:
                 one.held.append(mine)
@@ -188,7 +195,7 @@ class Room:
         Not to one that is still coming in: what it would be kept would be heard late."""
         if not speaker.number:
             return
-        for one in self.members:
+        for one in self.pages():
             if one is not speaker and one.voices and one.held is None and how == (OPUS if one.opus and speaker.packs else SAMPLES):
                 one.send(Heard(bytes([speaker.number, how]) + frame))
 

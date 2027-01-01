@@ -1,0 +1,95 @@
+// The sound of a call that goes on in another program, brought into the room beside this page's microphone: whoever is
+// on the other end is somebody in the room, heard and written down as such. It has a connection of its own, which only
+// sends; the voice, and all that is told of the conversation, come over the page's own (engines/live.ts).
+
+import { openCall, openFrames } from "./audio";
+import { roomSocket } from "./direct";
+import { openPacker, type Packer } from "./opus";
+import type { CallStart, LiveEvent } from "./protocol";
+
+const STARTED = 15_000; // the room is there already: one that has not answered by now will not
+
+export class Call {
+  private over = false;
+  private started = false;
+  private stream?: MediaStream;
+  private context?: AudioContext;
+  private packer: Packer | null = null;
+  private socket?: WebSocket;
+  private deadline?: ReturnType<typeof setTimeout>;
+
+  /** `began`: it is in the room, as `id`. `ended`: it is over, once; and why, where it was not asked to be. */
+  constructor(private room: string, private told: { began: (id: string) => void; ended: (why?: string) => void }) {}
+
+  /** Asks the person what is to be heard, and brings it in. (As they click: a browser asks at no other time.) */
+  async start(): Promise<void> {
+    try {
+      await this.open();
+    } catch (error) {
+      // Turned away by the person themselves, there is nothing to tell them.
+      const refused = error instanceof DOMException && error.name === "NotAllowedError";
+      if (!refused) this.stop(`通話の音を入力できません: ${error instanceof Error ? error.message : error}`);
+      else this.stop(/system/i.test(error.message) ? "通話の音を入力できません: OS の設定で、ブラウザーに画面とシステム音声の収録を許可してください。" : undefined);
+    }
+  }
+
+  private async open(): Promise<void> {
+    const stream = (this.stream = await openCall());
+    if (this.over) return this.release(); // the conversation ended while the person was being asked
+    for (const track of stream.getAudioTracks()) track.onended = () => this.stop(); // ended from the browser's own bar
+    this.packer = await openPacker(
+      (packet) => this.send(packet),
+      () => {
+        this.packer = null; // samples from here on, and the room is told so before the first of them
+        this.send(JSON.stringify({ type: "session.packs", on: false }));
+      },
+    );
+    if (this.over) return this.release();
+    this.context = await openFrames(stream, (pcm) => {
+      if (!this.started) return;
+      if (this.packer) this.packer.pack(pcm);
+      else this.send(pcm);
+    });
+    if (this.over) return this.release();
+    const socket = (this.socket = await roomSocket(this.room));
+    if (this.over) return this.release();
+    this.deadline = setTimeout(() => this.stop("通話の音を入力できません: サーバーが答えません。"), STARTED);
+    socket.onopen = () => socket.send(JSON.stringify({
+      type: "start", room: this.room, call: true, opus: this.packer !== null || undefined,
+    } satisfies CallStart));
+    socket.onmessage = ({ data }) => {
+      if (typeof data !== "string") return;
+      const event: LiveEvent = JSON.parse(data);
+      if (event.type === "session.started") {
+        clearTimeout(this.deadline);
+        this.told.began(event.id); // before any of it is sent: the page is not to play it when it comes back
+        this.started = true;
+      } else if (event.type === "session.closed") this.stop();
+      else if (event.type === "error") this.stop(`通話の音を入力できません: ${event.error?.message ?? data}`);
+    };
+    socket.onclose = () => this.stop(this.started ? "通話の音の入力が切れました。" : "通話の音を入力できません: 接続が閉じました。");
+  }
+
+  private send(data: string | ArrayBuffer | Uint8Array<ArrayBuffer>): void {
+    if (this.started && this.socket?.readyState === 1) this.socket.send(data);
+  }
+
+  stop(why?: string): void {
+    if (this.over) return;
+    this.send(JSON.stringify({ type: "session.close" }));
+    this.over = true;
+    this.release();
+    this.told.ended(why);
+  }
+
+  private release(): void {
+    clearTimeout(this.deadline);
+    this.stream?.getTracks().forEach((track) => track.stop());
+    void this.context?.close();
+    this.packer?.close();
+    if (this.socket) this.socket.onclose = this.socket.onmessage = this.socket.onopen = null;
+    this.socket?.close();
+    this.stream = this.context = this.socket = undefined;
+    this.packer = null;
+  }
+}

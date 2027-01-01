@@ -244,3 +244,9 @@ export async function directSocket(config: Runtime, room: string): Promise<WebSo
     [`base64UrlBearerAuthorization.${encoded}`, "base64UrlBearerAuthorization"],
   );
 }
+
+/** A connection to the room: straight to the Runtime, or through this page's own server. */
+export async function roomSocket(room: string): Promise<WebSocket> {
+  const direct = await directReady;
+  return direct ? directSocket(direct, room) : new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?room=${room}`);
+}

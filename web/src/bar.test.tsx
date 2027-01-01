@@ -8,9 +8,9 @@ import type { Conversation, View } from "./conversation";
 
 vi.stubGlobal("location", { origin: "http://x", pathname: "/" }); // (the room's link is made of it)
 
-function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean }) {
-  const { muted = false, state = "idle", gate = false } = view;
-  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics: [], using: "", inCall: true, timing: "", muted, state };
+function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; call?: View["call"] }) {
+  const { muted = false, state = "idle", gate = false, call = "off" } = view;
+  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics: [], using: "", inCall: true, timing: "", muted, state, call };
   return renderToStaticMarkup(<Bar c={{ room: "r", mic: "" } as unknown as Conversation} view={all as unknown as View} />);
 }
 
@@ -26,4 +26,14 @@ test("muted is said by the button and beside the state", () => {
 test("the button for the rest says that the meeting mode is on, which a narrow window does not show", () => {
   expect(drawn({ gate: true })).toContain('aria-label="そのほかの設定（会議モード中）"');
   expect(drawn({})).toContain('aria-label="そのほかの設定"');
+});
+
+test("the sound of a call is offered only where this page's own can be kept out of it, and once the room is there", () => {
+  expect(drawn({})).not.toContain("call-sound");
+  vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia: () => {}, getSupportedConstraints: () => ({ restrictOwnAudio: true }) } });
+  const box = (html: string) => html.match(/<input[^>]*id="call-sound"[^>]*>/)?.[0];
+  expect(box(drawn({}))).not.toMatch(/disabled|checked/);
+  expect(box(drawn({ state: "connecting" }))).toContain("disabled");
+  expect(box(drawn({ call: "on" }))).toContain("checked");
+  vi.unstubAllGlobals();
 });
