@@ -8,9 +8,9 @@ import type { Conversation, View } from "./conversation";
 
 vi.stubGlobal("location", { origin: "http://x", pathname: "/" }); // (the room's link is made of it)
 
-function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; extra?: string; extraMuted?: boolean; mics?: View["mics"]; used?: View["used"] }) {
-  const { muted = false, state = "idle", gate = false, extra = "", extraMuted = false, mics = [], used = { id: "", group: "" } } = view;
-  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics, using: "", used, inCall: true, timing: "", muted, state, extra, extraMuted };
+function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; extra?: string; extraMuted?: boolean; mics?: View["mics"]; used?: View["used"]; outputs?: View["outputs"]; output?: string; inRoom?: boolean }) {
+  const { muted = false, state = "idle", gate = false, extra = "", extraMuted = false, mics = [], used = { id: "", group: "" }, outputs = [], output = "", inRoom = true } = view;
+  const all = { setup: { label: "x", inRoom, gate: "ずんだもん", signed: "" }, settings: { gate }, mics, using: "", used, inCall: true, timing: "", muted, state, extra, extraMuted, outputs, output };
   return renderToStaticMarkup(<Bar c={{ room: "r", mic: "" } as unknown as Conversation} view={all as unknown as View} />);
 }
 
@@ -47,4 +47,22 @@ test("a second input has a mute of its own, while there is one", () => {
   expect(drawn({})).not.toContain("mute-extra");
   expect(drawn({ extra: "shared", muted: true })).toContain('aria-label="追加の入力をミュート" aria-pressed="false"');
   expect(drawn({ extra: "shared", extraMuted: true })).toMatch(/aria-label="ミュート" aria-pressed="false"/);
+});
+
+test("a call is given this end through any output but the one in use and those heard here; and a mute says it is still heard", () => {
+  const listed = (all: string[][]) => all.map(([id, label, group]) => ({ id: id!, label: label!, group: group! }));
+  const mics = listed([["m", "Mic", "1"], ["bi", "BlackHole", "2"], ["h", "Headset", "3"]]);
+  const outputs = listed([["default", "Default - Speakers", "9"], ["s", "Speakers", "9"], ["bo", "BlackHole", "2"], ["ho", "Headset", "3"]]);
+  const view = { mics, outputs, used: { id: "m", group: "1" } };
+  const values = (id: string, more: Parameters<typeof drawn>[0]) =>
+    [...(drawn({ ...view, ...more }).match(new RegExp(`<select[^>]*id="${id}".*?</select>`))?.[0] ?? "").matchAll(/value="([^"]*)"/g)].map(([, value]) => value);
+  expect(values("output-call", {})).toEqual(["", "bo", "ho"]);
+  expect(values("output-call", { used: { id: "h", group: "3" } })).toEqual(["", "bo"]);
+  expect(values("output-call", { extra: "bi" })).toEqual(["", "ho"]);
+  expect(values("extra-call", {})).toEqual(["", "bi", "h"]);
+  expect(values("extra-call", { output: "bo" })).toEqual(["", "h"]);
+  expect(values("output-call", { outputs: [] })).toEqual([]);
+  expect(drawn({ ...view, output: "bo", muted: true })).toContain("ミュート中（通話には出力）");
+  expect(drawn({ ...view, output: "bo", muted: true, inRoom: false })).not.toContain("通話には出力"); // (chosen, but not where it is done)
+  expect(drawn({ ...view, muted: true })).not.toContain("通話には出力");
 });

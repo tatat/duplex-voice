@@ -2,11 +2,12 @@
 // conversation as it goes (what was said, who is in the room, what goes on behind the voice). The engines write to
 // it; the components draw what it holds.
 
-import { type Input, isSame } from "./audio";
+import { ALIASES, type Input, isLoop, isSame } from "./audio";
 import { directLogout, directReady, directSpeakers, onSignIn } from "./direct";
 import type { Engine } from "./engines/engine";
 import { Live } from "./engines/live";
 import { Extra } from "./extra";
+import { canRoute } from "./output";
 import type { ActivityEvent, Attachment, Present, Roster, Speakers } from "./protocol";
 import { Stage } from "./stage";
 import { Store } from "./store";
@@ -96,6 +97,10 @@ export interface View {
   floor: string | null;
   me: string | null;
   mics: Input[];
+  /** What can be played into, and which of it a call in another app takes for its microphone ("": none): it is given
+   *  the voice and this page's microphone. Kept for the next conversation. */
+  outputs: Input[];
+  output: string;
   /** In a conversation: the name of the microphone it is heard through, as the browser gives it. */
   using: string;
   /** And which input that is. */
@@ -115,7 +120,7 @@ export class Conversation {
   readonly scene = new Stage();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], extra: "", extraMuted: false, extras: [], mine: null, floor: null, me: null, mics: [], using: "", used: { id: "", group: "" }, held: false, sending: 0,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], extra: "", extraMuted: false, extras: [], mine: null, floor: null, me: null, mics: [], outputs: [], output: localStorage.output ?? "", using: "", used: { id: "", group: "" }, held: false, sending: 0,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -281,10 +286,36 @@ export class Conversation {
   }
 
   // One input is not both the microphone and the second one: muted as the one, it would still be heard as the other.
-  private apart(): void {
+  // And what a call is given is not heard here again, as the microphone or as the second one.
+  // (`listed`: the devices have just been listed, so that one missing is gone.)
+  private apart(listed = false): void {
     const { extra, mics, used } = this.view;
-    if (!extra || !(extra === used.id || mics.some((mic) => mic.id === extra && isSame(mic, used)))) return;
-    this.extra?.stop("マイクに使っているため、追加の入力を終えました。");
+    if (extra && (extra === used.id || mics.some((mic) => mic.id === extra && isSame(mic, used)))) {
+      this.extra?.stop("マイクに使っているため、追加の入力を終えました。");
+    }
+    const { output, outputs } = this.view;
+    if (!this.engine || this.view.setup?.inRoom === false || !output || !used.id) return; // (none is given outside a room)
+    const given = outputs.find((one) => one.id === output);
+    if (!given) {
+      if (listed) this.endOutput("デバイスが見つからないため、通話への出力を終えました。");
+    } else if (isLoop(given, outputs.find((one) => one.id === "default"))) { // (the person would hear themselves)
+      this.endOutput("既定の出力と同じデバイスのため、通話への出力を終えました。");
+    } else if (isLoop(given, used) || isLoop(given, mics.find((mic) => mic.id === this.view.extra))) {
+      this.endOutput("同じデバイスを入力に使っているため、通話への出力を終えました。");
+    }
+  }
+
+  /** A call in another app is given the voice and the microphone through this device from here on ("": none is). */
+  setOutput(device: string): void {
+    this.store.set({ output: device });
+    localStorage.output = device;
+    this.engine?.setOutput?.(device);
+  }
+
+  /** It cannot be given them any more. */
+  endOutput(why: string): void {
+    this.setOutput("");
+    this.error(why);
   }
 
   /** The conversation could not go over to the microphone chosen: the one it has is the one chosen again. */
@@ -295,8 +326,14 @@ export class Conversation {
 
   async listMics(): Promise<void> {
     const devices = (await navigator.mediaDevices?.enumerateDevices()) ?? [];
-    this.store.set({ mics: devices.filter((d) => d.kind === "audioinput" && d.label).map((d) => ({ id: d.deviceId, label: d.label, group: d.groupId })) });
-    this.apart();
+    const named = (kind: MediaDeviceKind): Input[] =>
+      devices.filter((d) => d.kind === kind && d.label).map((d) => ({ id: d.deviceId, label: d.label, group: d.groupId }));
+    this.store.set({ mics: named("audioinput"), outputs: canRoute() ? named("audiooutput") : [] });
+    // A microphone known by an alias is the one the system now uses, which may be another than when it was opened.
+    const { mics, used } = this.view;
+    const now = ALIASES.includes(used.id) && mics.find((mic) => mic.id === used.id);
+    if (now) this.store.set({ used: { id: used.id, group: now.group } });
+    this.apart(!devices.length || devices.some((d) => d.label)); // (before the page may use a microphone, they come without names)
   }
 
   /** A browser names the microphones only once the page may use one: asked when the list is first reached for. */

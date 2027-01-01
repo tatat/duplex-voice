@@ -36,3 +36,22 @@ test("words said before this page came in stay whose they were when more is told
   expect(whose()).toEqual(["before: theirs"]);
   expect(turns[0]).toMatchObject({ name: "b", other: "Transcribe: be four" });
 });
+
+test("the conversation being ended, a call is given nothing more, and none of that is taken for a problem", async () => {
+  const endOutput = vi.fn();
+  const live = new Live({ endOutput } as unknown as Conversation, {} as Setup);
+  let fail = (_: Error) => {};
+  const output = { start: () => new Promise<void>((_, reject) => (fail = reject)), stop: vi.fn(() => fail(new Error("AbortError"))) };
+  const route = vi.fn(() => output);
+  (live as unknown as { live: object }).live = { route, socket: { readyState: 1, send: () => {} } };
+  live.setOutput("b");
+  vi.useFakeTimers();
+  live.stop();
+  live.setOutput("c");
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(output.stop).toHaveBeenCalledTimes(1);
+  expect(route).toHaveBeenCalledTimes(1);
+  expect(endOutput).not.toHaveBeenCalled();
+});
