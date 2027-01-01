@@ -2,12 +2,13 @@
 
 import { beforeEach, expect, test, vi } from "vitest";
 
-const track = { stop: vi.fn(), onended: null as (() => void) | null };
+const track = { stop: vi.fn(), enabled: true, onended: null as (() => void) | null };
 const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
 const context = { close: vi.fn() };
 const openExtra = vi.fn(async (_: string) => stream);
 let heard: (pcm: ArrayBuffer) => void = () => {};
 vi.mock("./audio", () => ({
+  mute: (of: typeof stream, on: boolean) => of.getAudioTracks().forEach((one) => (one.enabled = !on)),
   SHARED: "shared",
   openExtra: (source: string) => openExtra(source),
   openFrames: async (_: unknown, on: typeof heard) => ((heard = on), context),
@@ -48,6 +49,31 @@ test("it is sent once the room has said who it is, and ends when the person says
   expect(track.stop).toHaveBeenCalled();
   expect(context.close).toHaveBeenCalled();
   expect(socket.close).toHaveBeenCalled();
+});
+
+test("muted, nothing of it is sent, and the room is told; what is shared stays so", async () => {
+  const extra = await begun();
+  extra.setMuted(true);
+  heard(frame);
+  expect(track.enabled).toBe(false);
+  extra.setMuted(false);
+  heard(frame);
+  expect(track.enabled).toBe(true);
+  expect(socket.sent.slice(1).map((one: unknown) => (typeof one === "string" ? JSON.parse(one) : one))).toEqual([
+    { type: "session.mute", on: true }, { type: "session.mute", on: false }, frame,
+  ]);
+  expect(track.stop).not.toHaveBeenCalled();
+});
+
+test("muted before the room has let it in, it is told so then, before anything is sent", async () => {
+  const extra = new Extra("r", "shared", { began, ended });
+  extra.setMuted(true);
+  await extra.start();
+  expect(track.enabled).toBe(false);
+  socket.onopen();
+  socket.onmessage({ data: JSON.stringify({ type: "session.started", id: "x" }) });
+  heard(frame);
+  expect(socket.sent.slice(1).map((one: string) => JSON.parse(one))).toEqual([{ type: "session.mute", on: true }]);
 });
 
 test("sharing stopped from the browser's own bar ends it, with nothing to tell", async () => {

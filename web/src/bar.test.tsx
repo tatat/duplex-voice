@@ -8,9 +8,9 @@ import type { Conversation, View } from "./conversation";
 
 vi.stubGlobal("location", { origin: "http://x", pathname: "/" }); // (the room's link is made of it)
 
-function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; extra?: string; mics?: View["mics"]; used?: View["used"] }) {
-  const { muted = false, state = "idle", gate = false, extra = "", mics = [], used = { id: "", group: "" } } = view;
-  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics, using: "", used, inCall: true, timing: "", muted, state, extra };
+function drawn(view: { muted?: boolean; state?: View["state"]; gate?: boolean; extra?: string; extraMuted?: boolean; mics?: View["mics"]; used?: View["used"] }) {
+  const { muted = false, state = "idle", gate = false, extra = "", extraMuted = false, mics = [], used = { id: "", group: "" } } = view;
+  const all = { setup: { label: "x", inRoom: true, gate: "ずんだもん", signed: "" }, settings: { gate }, mics, using: "", used, inCall: true, timing: "", muted, state, extra, extraMuted };
   return renderToStaticMarkup(<Bar c={{ room: "r", mic: "" } as unknown as Conversation} view={all as unknown as View} />);
 }
 
@@ -40,5 +40,11 @@ test("a second input is any device but the microphone, or the shared sound where
   expect(choice({})).not.toContain("disabled");
   expect(choice({ state: "connecting" })).toContain("disabled"); // there is no room to bring it into yet
   expect(choice({ extra: "b" })).toMatch(/value="b" selected/);
-  vi.unstubAllGlobals();
+  vi.stubGlobal("navigator", undefined);
+});
+
+test("a second input has a mute of its own, while there is one", () => {
+  expect(drawn({})).not.toContain("mute-extra");
+  expect(drawn({ extra: "shared", muted: true })).toContain('aria-label="追加の入力をミュート" aria-pressed="false"');
+  expect(drawn({ extra: "shared", extraMuted: true })).toMatch(/aria-label="ミュート" aria-pressed="false"/);
 });

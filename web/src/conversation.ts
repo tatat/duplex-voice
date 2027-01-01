@@ -88,6 +88,8 @@ export interface View {
   /** The second input this page brings into the room ("": none; else as `openExtra` takes it), and which of `ids` are
    *  its own such, in this conversation (those that are over too: some of what they sent may still be on its way back). */
   extra: string;
+  /** It is heard by nobody, apart from whether the microphone is (one begins heard). */
+  extraMuted: boolean;
   extras: string[];
   /** Which of `ids` this page is. */
   mine: string | null;
@@ -113,7 +115,7 @@ export class Conversation {
   readonly scene = new Stage();
   readonly store = new Store<View>({
     setup: null, failed: false, signIn: null, inCall: false, muted: false, state: "off", timing: "", notice: "",
-    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], extra: "", extras: [], mine: null, floor: null, me: null, mics: [], using: "", used: { id: "", group: "" }, held: false, sending: 0,
+    turns: [], past: false, doings: [], members: [], mutes: [], ids: [], voices: [], hushed: [], extra: "", extraMuted: false, extras: [], mine: null, floor: null, me: null, mics: [], using: "", used: { id: "", group: "" }, held: false, sending: 0,
     settings: {
       persona: "", speaker: "", mic: localStorage.mic ?? "", backchannel: localStorage.backchannel !== "0", gate: false,
       transport: localStorage.transport === "webrtc" ? "webrtc" : "ws", name: "",
@@ -271,6 +273,13 @@ export class Conversation {
     this.apart();
   }
 
+  /** The second input is heard by nobody until it is unmuted. The microphone is as it was. */
+  muteExtra(on: boolean): void {
+    if (!this.extra) return;
+    this.store.set({ extraMuted: on });
+    this.extra.setMuted(on);
+  }
+
   // One input is not both the microphone and the second one: muted as the one, it would still be heard as the other.
   private apart(): void {
     const { extra, mics, used } = this.view;
@@ -349,7 +358,7 @@ export class Conversation {
         if (why) this.error(why);
       },
     }));
-    this.store.set({ extra: source });
+    this.store.set({ extra: source, extraMuted: false });
     void extra.start();
     this.apart();
   }

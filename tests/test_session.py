@@ -435,13 +435,15 @@ def test_the_last_page_ends_the_conversation_though_a_second_input_is_still_in_i
         page, extra = session.members[0], Participant(cast(Any, Socket()), "追加の入力")
         extra.extra = True
         session.members.append(extra)
-        gate = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "session.mute", "on": true}')
-        session.room.inbox.put_nowait((extra, gate))  # nor is it a person's page, to ask for things
+        mute = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "session.mute", "on": true}')
+        session.room.inbox.put_nowait((extra, mute))  # it is muted apart from the microphone
+        writes = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "chat.text", "text": "こんにちは"}')
+        session.room.inbox.put_nowait((extra, writes))  # but is no person's page, to write
         bye = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "session.close"}')
         session.room.inbox.put_nowait((extra, bye))  # the second input being over ends nothing
         session.room.inbox.put_nowait((page, bye))
         await asyncio.wait_for(session.up(), 1)
-        assert extra.leaving and not extra.muted and not page.leaving
+        assert extra.leaving and extra.muted and not page.leaving and not page.muted and not session.working
         await settled(session)
 
     asyncio.run(run())

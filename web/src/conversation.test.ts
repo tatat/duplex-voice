@@ -6,7 +6,7 @@ vi.stubGlobal("fetch", async () => new Response(null, { status: 404 })); // (run
 vi.stubGlobal("location", { search: "?room=r" });
 vi.stubGlobal("localStorage", {});
 let told: { began: (id: string) => void; ended: (why?: string) => void };
-vi.mock("./extra", () => ({ Extra: class { constructor(_: string, __: string, on: typeof told) { told = on; } start() {} stop(why?: string) { told.ended(why); } } }));
+vi.mock("./extra", () => ({ Extra: class { constructor(_: string, __: string, on: typeof told) { told = on; } start() {} setMuted() {} stop(why?: string) { told.ended(why); } } }));
 vi.mock("./stage", () => ({ Stage: class {} }));
 const { Conversation } = await import("./conversation");
 
@@ -41,4 +41,16 @@ test("an input that becomes the microphone is no longer a second one: muted, it 
   c.setExtra("a");
   c.micNow(microphone("default", "1")); // the same one, by another name
   expect(c.view.extra).toBe("");
+});
+
+test("a second input is muted apart from the microphone, and another begins heard", () => {
+  const c = new Conversation();
+  (c as unknown as { engine: object }).engine = {};
+  c.muteExtra(true);
+  expect(c.view.extraMuted).toBe(false); // (there is none)
+  c.setExtra("shared");
+  c.muteExtra(true);
+  expect([c.view.extraMuted, c.view.muted]).toEqual([true, false]);
+  c.setExtra("device");
+  expect(c.view.extraMuted).toBe(false);
 });

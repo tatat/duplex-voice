@@ -556,7 +556,7 @@ class Session:
                     await self.hear(p, message.data)
             elif message.type == aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
-                if p.extra and event.get("type") not in ("session.close", "session.packs"):
+                if p.extra and event.get("type") not in ("session.close", "session.packs", "session.mute"):
                     continue  # the rest is for a person's page to ask
                 if event.get("type") == "session.close":
                     if self.room.pages() == [p]:

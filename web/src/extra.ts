@@ -2,7 +2,7 @@
 // program, say. It is somebody in the room, heard and written down as such. It has a connection of its own, which only
 // sends; the voice, and all that is told of the conversation, come over the page's own (engines/live.ts).
 
-import { openExtra, openFrames, SHARED } from "./audio";
+import { mute, openExtra, openFrames, SHARED } from "./audio";
 import { roomSocket } from "./direct";
 import { openPacker, type Packer } from "./opus";
 import type { ExtraStart, LiveEvent } from "./protocol";
@@ -12,6 +12,7 @@ const STARTED = 15_000; // the room is there already: one that has not answered 
 export class Extra {
   private over = false;
   private started = false;
+  private muted = false;
   private stream?: MediaStream;
   private context?: AudioContext;
   private packer: Packer | null = null;
@@ -39,11 +40,12 @@ export class Extra {
   private async open(): Promise<void> {
     const stream = (this.stream = await openExtra(this.source));
     if (this.over) return this.release(); // the conversation ended while the person was being asked
+    mute(stream, this.muted);
     for (const track of stream.getAudioTracks()) {
       track.onended = () => this.stop(this.source === SHARED ? undefined : "追加の入力が切れました。"); // ended from the browser's own bar, or unplugged
     }
     this.packer = await openPacker(
-      (packet) => this.send(packet),
+      (packet) => !this.muted && this.send(packet),
       () => {
         this.packer = null; // samples from here on, and the room is told so before the first of them
         this.send(JSON.stringify({ type: "session.packs", on: false }));
@@ -51,7 +53,7 @@ export class Extra {
     );
     if (this.over) return this.release();
     this.context = await openFrames(stream, (pcm) => {
-      if (!this.started) return;
+      if (!this.started || this.muted) return; // (muted, the room has been told, and waits for nothing)
       if (this.packer) this.packer.pack(pcm);
       else this.send(pcm);
     });
@@ -69,6 +71,7 @@ export class Extra {
         clearTimeout(this.deadline);
         this.told.began(event.id); // before any of it is sent: the page is not to play it when it comes back
         this.started = true;
+        if (this.muted) this.setMuted(true); // muted while it was being begun: it is told now
       } else if (event.type === "session.closed") this.stop();
       else if (event.type === "error") this.stop(`追加の入力を始められません: ${event.error?.message ?? data}`);
     };
@@ -77,6 +80,13 @@ export class Extra {
 
   private send(data: string | ArrayBuffer | Uint8Array<ArrayBuffer>): void {
     if (this.started && this.socket?.readyState === 1) this.socket.send(data);
+  }
+
+  /** It is heard by nobody from here on, or again: what is shared stays so, and need not be chosen again. */
+  setMuted(on: boolean): void {
+    this.muted = on;
+    if (this.stream) mute(this.stream, on);
+    this.send(JSON.stringify({ type: "session.mute", on }));
   }
 
   stop(why?: string): void {

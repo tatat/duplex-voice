@@ -100,6 +100,15 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
           {others.map((mic) => <option key={mic.id} value={mic.id}>追加：{mic.label}</option>)}
         </select>
       )}
+      {view.extra && (
+        <button
+          id="mute-extra" className="mute incall extra" type="button" aria-label="追加の入力をミュート" aria-pressed={view.extraMuted}
+          title="追加の入力の音を、ほかの人にも AI にも送らない" onClick={() => c.muteExtra(!view.extraMuted)}
+        >
+          <MicIcon off={view.extraMuted} />
+          追加の入力をミュート
+        </button>
+      )}
       <label className="toggle incall extra" id="gate-call-row" hidden={!setup?.gate} title={setup?.gate ? `「${setup.gate}」と呼ばれたときだけ答える` : ""}>
         <input type="checkbox" id="gate-call" checked={settings.gate} onChange={(event) => c.choose({ gate: event.target.checked })} />
         <span className="switch" />
