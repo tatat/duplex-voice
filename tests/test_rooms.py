@@ -54,6 +54,25 @@ def test_everyone_is_told_and_one_named_alone():
     asyncio.run(run())
 
 
+def test_a_second_input_is_heard_by_the_others_and_told_nothing():
+    async def run():
+        room, (a, b, extra), (to_a, to_b, to_extra) = room_of("A", "B", "extra")
+        extra.extra = extra.voices = b.voices = True  # (whatever it asks for)
+        for one in (a, b, extra):
+            room.number(one)
+        await room.send_json({"n": 1})
+        await room.send_bytes(b"voice")
+        room.pass_on(extra, b"frame")
+        room.pass_on(a, b"frame")
+        await room.send_json({"n": 2}, to=[extra])  # but what is for it alone
+        await written(a, b, extra)
+        assert room.pages() == [a, b]
+        assert to_b.got == [{"n": 1}, b"\0voice", bytes([extra.number, 0]) + b"frame", bytes([a.number, 0]) + b"frame"]
+        assert to_a.got == [{"n": 1}, b"voice"] and to_extra.got == [{"n": 2}]
+
+    asyncio.run(run())
+
+
 def test_a_page_coming_in_gets_the_talk_so_far_before_what_is_said_meanwhile():
     async def run():
         room, (a, b), (to_a, to_b) = room_of("A", "B")

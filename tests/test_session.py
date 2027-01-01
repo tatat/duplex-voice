@@ -3,8 +3,10 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 
+import aiohttp
 import numpy as np
 import pytest
 from conftest import room, shelf
@@ -391,6 +393,57 @@ def test_a_room_is_made_a_meeting_the_first_time_a_second_page_comes_in_and_not_
         assert told == [
             "C came in (the voice and the persona stay as whoever began the room set them)"
         ]  # and not that the model is there, as the first page is told
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_a_second_input_is_somebody_the_model_can_be_named_by_and_goes_with_the_last_page(opened, monkeypatch):
+    async def run():
+        monkeypatch.setattr(session_module, "TranscribeSession", Ears)
+        session, first = await begun("--sonic-transcribe", "--sonic-gate", "ずんだもん", "--sonic-gate-start", "off")
+        page, line = session.members[0], Socket()
+        extra = Participant(cast(Any, line), "追加の入力")
+        extra.extra = True
+        await session.admit(extra)
+        await asyncio.gather(*session.working)
+        await asyncio.sleep(0.01)
+        assert session.room.gate is True and extra.ears is not None  # two to be told apart, as with any other who comes in
+        assert [m["type"] for m in line.got] == ["session.started"] and line.got[0]["id"] == extra.id
+        assert [m for m in first.got if m.get("type") == "room.members"][-1]["members"] == ["A", "追加の入力"]
+        session.meeting.heard(extra, 0.0, 1.0, "ずんだもん、聞こえる")
+        await asyncio.gather(*session.working)
+        assert session.floor.now is extra
+        await session.leave(page)
+        await extra.written(1)
+        assert line.closed and not session.members and session.floor.now is None  # it keeps no conversation going by itself
+        await session.leave(extra)  # (its socket's end, told after)
+        late = Socket()
+        other = Participant(cast(Any, late), "追加の入力")
+        other.extra = True
+        await session.admit(other)  # asked for while the page was still there
+        await other.written(1)
+        assert late.closed and not session.members
+        await settled(session)
+
+    asyncio.run(run())
+
+
+def test_the_last_page_ends_the_conversation_though_a_second_input_is_still_in_it(opened):
+    async def run():
+        session, _ = await begun()
+        page, extra = session.members[0], Participant(cast(Any, Socket()), "追加の入力")
+        extra.extra = True
+        session.members.append(extra)
+        mute = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "session.mute", "on": true}')
+        session.room.inbox.put_nowait((extra, mute))  # it is muted apart from the microphone
+        writes = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "chat.text", "text": "こんにちは"}')
+        session.room.inbox.put_nowait((extra, writes))  # but is no person's page, to write
+        bye = SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data='{"type": "session.close"}')
+        session.room.inbox.put_nowait((extra, bye))  # the second input being over ends nothing
+        session.room.inbox.put_nowait((page, bye))
+        await asyncio.wait_for(session.up(), 1)
+        assert extra.leaving and extra.muted and not page.leaving and not page.muted and not session.working
         await settled(session)
 
     asyncio.run(run())

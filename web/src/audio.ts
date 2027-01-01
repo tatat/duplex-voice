@@ -30,9 +30,74 @@ export async function openMicrophone(device: string, gone?: () => void): Promise
   }
 }
 
-/** A microphone muted is still open, and gives silence: whatever takes its frames goes on at the same pace. */
+/** A microphone (or a second input) muted is still open, and gives silence: whatever takes its frames goes on at the same pace. */
 export function mute(microphone: MediaStream | null | undefined, on: boolean): void {
   microphone?.getAudioTracks().forEach((track) => (track.enabled = !on));
+}
+
+/** An audio input, as the browser lists it. `group`: which machine it is of. */
+export interface Input {
+  id: string;
+  label: string;
+  group: string;
+}
+
+/** What some browsers list an input as once more, beside its own id: the one the system uses, for all or for calls. */
+export const ALIASES = ["default", "communications"];
+
+/** Whether `input` is what is heard through `used`, which may be known by an alias: it is then told by its group. */
+export function isSame(input: Input, used: Pick<Input, "id" | "group">): boolean {
+  return input.id === used.id || (ALIASES.includes(used.id) && input.group === used.group);
+}
+
+/** What is heard beside the microphone: the computer's sound as the browser shares it, or a device by its id. */
+export const SHARED = "shared";
+
+/** Whether this browser can take the computer's sound without what this page plays: with it, the model would hear its
+ *  own voice as somebody's. */
+export function canShare(): boolean {
+  const devices = globalThis.navigator?.mediaDevices as Partial<MediaDevices> | undefined; // (a phone's has no getDisplayMedia)
+  return Boolean(devices?.getDisplayMedia && "restrictOwnAudio" in (devices.getSupportedConstraints?.() ?? {}));
+}
+
+/** A second input, beside the microphone: SHARED, or a device. */
+export function openExtra(source: string): Promise<MediaStream> {
+  if (source === SHARED) return openShared();
+  // What this page plays may come back in it (another microphone hears the speakers): that is taken out as from the
+  // microphone. The rest is left as it is: it may be no voice in a room, but a call, clean already.
+  return navigator.mediaDevices.getUserMedia({
+    audio: { deviceId: { exact: source }, channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+  });
+}
+
+// The sound of the computer but this page's own, as the person shares it (a screen with its sound; or one tab, with
+// that tab's). The picture that comes with it is let go of at once: the sound goes on without it.
+async function openShared(): Promise<MediaStream> {
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { displaySurface: "monitor" },
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true },
+    systemAudio: "include", monitorTypeSurfaces: "include", selfBrowserSurface: "exclude",
+  } as DisplayMediaStreamOptions); // (the last few are not in every version of the types)
+  stream.getVideoTracks().forEach((track) => track.stop());
+  if (!stream.getAudioTracks().length) throw new Error("音声が共有されていません。「画面全体」を選び、システム音声の共有をオンにしてください。");
+  return stream;
+}
+
+/** A sound into frames, as the microphone's are, for as long as the context given back is open. */
+export async function openFrames(stream: MediaStream, heard: (pcm: ArrayBuffer) => void): Promise<AudioContext> {
+  const context = new AudioContext({ sampleRate: 24000 });
+  try {
+    await running(context);
+    await context.audioWorklet.addModule("worklets.js");
+    // (Both sides of a stereo sound as one: the worklet takes the first channel it is given.)
+    const mic = new AudioWorkletNode(context, "mic", { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+    mic.port.onmessage = ({ data }: MessageEvent<MicFrame>) => heard(data.pcm);
+    context.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(mic);
+    return context;
+  } catch (error) {
+    void context.close();
+    throw error;
+  }
 }
 
 export interface Sound {

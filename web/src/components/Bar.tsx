@@ -1,6 +1,7 @@
 // The bar every screen shares. In a conversation it also says how it is going, and ends it.
 
 import { useEffect, useRef, useState } from "react";
+import { ALIASES, canShare, isSame, SHARED } from "../audio";
 import type { Conversation, StateName, View } from "../conversation";
 import { CopyLink } from "./CopyLink";
 
@@ -54,13 +55,15 @@ function useMuteKey({ c, view }: { c: Conversation; view: View }) {
 }
 
 export function Bar({ c, view }: { c: Conversation; view: View }) {
-  const { setup, settings, mics, using } = view;
+  const { setup, settings, mics, using, used } = view;
   // In a narrow window, what is seldom changed in a conversation ("extra") is shown only when asked for.
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [view.inCall]);
   useMuteKey({ c, view });
   // (The browser's own microphone is whichever it gives: said by name, once there is one.)
   const own = using && !c.mic ? `既定のマイク（${using}）` : "既定のマイク";
+  // What the microphone is not already (an alias stands for one of the others).
+  const others = mics.filter((mic) => mic.id === view.extra || (!ALIASES.includes(mic.id) && !isSame(mic, used)));
   return (
     <header className={more ? "bar more-open" : "bar"}>
       <h1>Duplex Voice</h1>
@@ -87,6 +90,25 @@ export function Bar({ c, view }: { c: Conversation; view: View }) {
         <option value="">{own}</option>
         {mics.map((mic) => <option key={mic.id} value={mic.id}>{mic.label}</option>)}
       </select>
+      {setup?.inRoom && (
+        <select
+          id="extra-call" className="mic incall extra" aria-label="追加の入力" title="マイクのほかに入力する音（ほかのアプリの通話の相手など）"
+          value={view.extra} disabled={!view.extra && view.state === "connecting"} onChange={(event) => c.setExtra(event.target.value)}
+        >
+          <option value="">追加の入力なし</option>
+          {canShare() && <option value={SHARED}>追加：画面共有の音</option>}
+          {others.map((mic) => <option key={mic.id} value={mic.id}>追加：{mic.label}</option>)}
+        </select>
+      )}
+      {view.extra && (
+        <button
+          id="mute-extra" className="mute incall extra" type="button" aria-label="追加の入力をミュート" aria-pressed={view.extraMuted}
+          title="追加の入力の音を、ほかの人にも AI にも送らない" onClick={() => c.muteExtra(!view.extraMuted)}
+        >
+          <MicIcon off={view.extraMuted} />
+          追加の入力をミュート
+        </button>
+      )}
       <label className="toggle incall extra" id="gate-call-row" hidden={!setup?.gate} title={setup?.gate ? `「${setup.gate}」と呼ばれたときだけ答える` : ""}>
         <input type="checkbox" id="gate-call" checked={settings.gate} onChange={(event) => c.choose({ gate: event.target.checked })} />
         <span className="switch" />

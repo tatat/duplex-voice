@@ -127,6 +127,15 @@ export type LiveEvent =
   | { type: "session.closed"; usage?: { seconds?: number }; reason?: string }
   | { type: "error"; error?: { message?: string } };
 
+/** What the page sends to bring a second input into the room it is in, on a connection of its own: that is then
+ *  somebody in the room, and is told only that it is in (session.started) and that it is over. */
+export interface ExtraStart {
+  type: "start";
+  room: string;
+  extra: true;
+  opus?: boolean;
+}
+
 /** What the page sends as a conversation with such a model begins. */
 export interface LiveStart {
   type: "start";
