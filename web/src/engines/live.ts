@@ -9,6 +9,7 @@ import type { Conversation, Setup, Turn } from "../conversation";
 import { roomSocket } from "../direct";
 import type { Attachment, LiveEvent, LiveStart, StageEvent, Transcript } from "../protocol";
 import { canUnpack, openPacker, type Packer, Unpacker } from "../opus";
+import { CallOutput } from "../output";
 import { Status } from "../status";
 import { Units } from "../units";
 import type { Engine } from "./engine";
@@ -37,6 +38,9 @@ interface Session {
   switching?: boolean;
   /** How another microphone is put in its place. */
   rewire?: (microphone: MediaStream) => void | Promise<void>;
+  /** What gives a call in another app this end of it, once there is a sound to give; and the one that does. */
+  route?: () => CallOutput;
+  output?: CallOutput;
   /** The way to the room. */
   socket?: WebSocket;
   meter?: AudioContext;
@@ -328,8 +332,19 @@ export class Live implements Engine {
     const sound = await openSound(microphone);
     if (gone()) return void sound.context.close();
     session.meter = sound.context;
-    session.rewire = sound.use;
+    session.rewire = (next) => {
+      sound.use(next);
+      session.output?.use(next);
+    };
     if (session.microphone !== microphone) sound.use(session.microphone); // or while the sound was being opened
+    // (Once the devices are known, and so that the one kept from before is not heard here.)
+    void c.listMics().catch(() => {}).then(() => {
+      if (gone()) return;
+      session.route = () => new CallOutput(sound.context, sound.voice);
+      const { output, outputs } = c.view;
+      if (outputs.some((one) => one.id === output)) this.setOutput(output);
+      else if (output) c.endOutput("デバイスが見つからないため、通話への出力を終えました。");
+    });
     // GPT-Live sends its voice as it is to be heard, silence and all; Nova Sonic sends each
     // phrase at once, and says when what is waiting should be thrown away.
     // The others' voices come too: every frame then says first whose it is, and those the person has said not to
@@ -627,6 +642,19 @@ export class Live implements Engine {
     }
   }
 
+  setOutput(device: string): void {
+    const session = this.live;
+    if (!session?.route || this.closing) return; // (before there is a sound: it is seen to once there is)
+    session.output?.stop();
+    session.output = undefined;
+    if (!device) return;
+    const output = (session.output = session.route());
+    output.start(device, session.microphone).catch((error) => {
+      if (session.output !== output) return; // another by now, or none
+      this.c.endOutput(`通話への出力を始められません: ${error instanceof Error ? error.message : error}`);
+    });
+  }
+
   setMuted(on: boolean): void {
     mute(this.live?.microphone, on);
     mute(this.live?.coming, on);
@@ -641,6 +669,8 @@ export class Live implements Engine {
   stop(): void {
     const { live } = this;
     if (!live) return this.drop();
+    live.output?.stop(); // at once: the rest may wait for the other side's last word
+    live.output = undefined;
     if (live.peer) this.stats(live.peer).catch(() => {});
     if (live.socket?.readyState === 1 && !this.closing) {
       live.socket.send(JSON.stringify({ type: "session.close" }));
@@ -657,6 +687,8 @@ export class Live implements Engine {
     clearInterval(ended.frame);
     clearInterval(ended.stats);
     clearTimeout(ended.deadline);
+    ended.output?.stop();
+    ended.output = undefined;
     void ended.meter?.close();
     ended.codecs?.forEach((codec) => codec.close());
     ended.microphone.getTracks().forEach((track) => track.stop());

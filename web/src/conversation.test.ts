@@ -54,3 +54,55 @@ test("a second input is muted apart from the microphone, and another begins hear
   c.setExtra("device");
   expect(c.view.extraMuted).toBe(false);
 });
+
+test("what a call is given is kept, and ended when its device is heard here or is gone", async () => {
+  const at = (kind: string, deviceId: string, groupId: string) => ({ kind, deviceId, groupId, label: deviceId });
+  let devices = [at("audioinput", "m", "1"), at("audioinput", "bi", "2"), at("audiooutput", "bo", "2")];
+  vi.stubGlobal("navigator", { mediaDevices: { enumerateDevices: async () => devices } });
+  vi.stubGlobal("HTMLMediaElement", class { setSinkId() {} });
+  const microphone = (deviceId: string, groupId: string) => ({ getAudioTracks: () => [{ label: deviceId, getSettings: () => ({ deviceId, groupId }) }] }) as unknown as MediaStream;
+  const c = new Conversation();
+  const setOutput = vi.fn();
+  (c as unknown as { engine: object }).engine = { setOutput };
+  await c.listMics();
+  c.micNow(microphone("m", "1"));
+  c.setOutput("bo");
+  expect(setOutput).toHaveBeenLastCalledWith("bo");
+  expect(new Conversation().view.output).toBe("bo");
+  c.micNow(microphone("bi", "2"));
+  expect(c.view.output).toBe("");
+  expect(setOutput).toHaveBeenLastCalledWith("");
+  expect(new Conversation().view.output).toBe("");
+  expect(c.view.turns.at(-1)?.text).toContain("同じデバイス");
+
+  c.micNow(microphone("m", "1"));
+  c.setExtra("bi");
+  c.setOutput("bo");
+  await c.listMics();
+  expect([c.view.extra, c.view.output]).toEqual(["bi", ""]);
+
+  c.setExtra("");
+  c.setOutput("bo");
+  devices.push(at("audiooutput", "default", "2"));
+  await c.listMics();
+  expect(c.view.output).toBe("");
+  expect(c.view.turns.at(-1)?.text).toContain("既定の出力");
+
+  devices = [at("audioinput", "default", "1"), at("audiooutput", "bo", "2")];
+  c.micNow(microphone("default", "1"));
+  c.setOutput("bo");
+  await c.listMics();
+  expect(c.view.output).toBe("bo");
+  devices = [at("audioinput", "default", "2"), at("audiooutput", "bo", "2")]; // the system's microphone is another now
+  await c.listMics();
+  expect(c.view.output).toBe("");
+
+  c.setOutput("bo");
+  devices = [{ ...at("audiooutput", "", ""), label: "" }]; // (as listed before the page may use a microphone)
+  await c.listMics();
+  expect(c.view.output).toBe("bo");
+  devices = []; // the microphone went with it
+  await c.listMics();
+  expect(c.view.output).toBe("");
+  expect(c.view.turns.at(-1)?.text).toContain("見つからない");
+});

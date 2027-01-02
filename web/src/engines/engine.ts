@@ -16,6 +16,8 @@ export interface Engine {
   link?(id: string): Promise<string>;
   /** Another microphone from here on ("": the browser's own), the conversation going on as it is. */
   setMic(device: string): void;
+  /** A call in another app is given the voice and the microphone, through this device ("": none is). */
+  setOutput?(device: string): void;
   /** The microphone is heard by nobody from here on, or by everyone again. */
   setMuted(on: boolean): void;
 }

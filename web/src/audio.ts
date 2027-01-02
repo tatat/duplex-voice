@@ -35,7 +35,7 @@ export function mute(microphone: MediaStream | null | undefined, on: boolean): v
   microphone?.getAudioTracks().forEach((track) => (track.enabled = !on));
 }
 
-/** An audio input, as the browser lists it. `group`: which machine it is of. */
+/** An audio input (or output), as the browser lists it. `group`: which machine it is of. */
 export interface Input {
   id: string;
   label: string;
@@ -48,6 +48,12 @@ export const ALIASES = ["default", "communications"];
 /** Whether `input` is what is heard through `used`, which may be known by an alias: it is then told by its group. */
 export function isSame(input: Input, used: Pick<Input, "id" | "group">): boolean {
   return input.id === used.id || (ALIASES.includes(used.id) && input.group === used.group);
+}
+
+/** Whether an input and an output are of one machine: of a virtual one, what is played into the output is heard
+ *  from the input. */
+export function isLoop(one: Pick<Input, "group"> | undefined, other: Pick<Input, "group"> | undefined): boolean {
+  return Boolean(one?.group) && one?.group === other?.group;
 }
 
 /** What is heard beside the microphone: the computer's sound as the browser shares it, or a device by its id. */
@@ -102,6 +108,8 @@ export async function openFrames(stream: MediaStream, heard: (pcm: ArrayBuffer) 
 
 export interface Sound {
   context: AudioContext;
+  /** The model's voice, as it is played. */
+  voice: AudioNode;
   /** Each frame of the microphone, as it is filled. */
   onFrame: (heard: (frame: MicFrame) => void) => void;
   onPlayer: (said: (event: PlayerEvent) => void) => void;
@@ -127,6 +135,7 @@ export async function openSound(microphone: MediaStream): Promise<Sound> {
     voices.connect(context.destination);
     return {
       context,
+      voice: player,
       onFrame: (heard) => (mic.port.onmessage = ({ data }: MessageEvent<MicFrame>) => heard(data)),
       onPlayer: (said) => (player.port.onmessage = ({ data }: MessageEvent<PlayerEvent>) => said(data)),
       play: (order) => player.port.postMessage(order, order.type === "push" ? [order.samples.buffer] : []),
